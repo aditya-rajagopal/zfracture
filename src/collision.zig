@@ -2,7 +2,12 @@ const std = @import("std");
 
 const shapes = @import("shapes.zig");
 const AABB = shapes.AABB;
+const AnnularSector = shapes.AnnularSector;
+const Capsule = shapes.Capsule;
 const Circle = shapes.Circle;
+const OBB = shapes.OBB;
+const Segment = shapes.Segment;
+const assert = std.debug.assert;
 
 pub fn overlapCircleCircle(a: Circle, b: Circle) bool {
     const dx = a.centre_x - b.centre_x;
@@ -938,6 +943,448 @@ test sweepCircleAABB {
         errdefer std.debug.print("case {d}: {any}\n", .{ index + 1, case });
         const actual = sweepCircleAABB(case.moving, case.target, case.movement_x, case.movement_y);
         try expectContact(case.expected, actual);
+    }
+}
+
+/// True when `circle` touches or overlaps the finite line segment `segment`.
+pub fn overlapCircleSegment(circle: Circle, segment: Segment) bool {
+    assert(circle.radius >= 0);
+
+    const ab_x = segment.end_x - segment.start_x;
+    const ab_y = segment.end_y - segment.start_y;
+    const length_sq = ab_x * ab_x + ab_y * ab_y;
+    const t: f32 = if (length_sq > 0) blk: {
+        const projection = (circle.centre_x - segment.start_x) * ab_x +
+            (circle.centre_y - segment.start_y) * ab_y;
+        break :blk std.math.clamp(projection / length_sq, 0, 1);
+    } else 0;
+    const closest_x = segment.start_x + t * ab_x;
+    const closest_y = segment.start_y + t * ab_y;
+    const dx = circle.centre_x - closest_x;
+    const dy = circle.centre_y - closest_y;
+    return dx * dx + dy * dy <= circle.radius * circle.radius;
+}
+
+test overlapCircleSegment {
+    const cases = [_]struct { circle: Circle, segment: Segment, expected: bool }{
+        // Touching the middle of a horizontal segment counts as overlap.
+        .{
+            .circle = .{ .centre_x = 2, .centre_y = 1, .radius = 1 },
+            .segment = .{ .start_x = 0, .start_y = 0, .end_x = 4, .end_y = 0 },
+            .expected = true,
+        },
+        // Strictly outside the middle misses.
+        .{
+            .circle = .{ .centre_x = 2, .centre_y = 1.25, .radius = 1 },
+            .segment = .{ .start_x = 0, .start_y = 0, .end_x = 4, .end_y = 0 },
+            .expected = false,
+        },
+        // Touching an endpoint diagonally (3-4-5 triangle) counts as overlap.
+        .{
+            .circle = .{ .centre_x = 7, .centre_y = 4, .radius = 5 },
+            .segment = .{ .start_x = 0, .start_y = 0, .end_x = 4, .end_y = 0 },
+            .expected = true,
+        },
+        // Past the endpoint outside radius misses.
+        .{
+            .circle = .{ .centre_x = 7, .centre_y = 4.25, .radius = 5 },
+            .segment = .{ .start_x = 0, .start_y = 0, .end_x = 4, .end_y = 0 },
+            .expected = false,
+        },
+        // Degenerate zero-length segment reduces to point-in-circle.
+        .{
+            .circle = .{ .centre_x = 3, .centre_y = 4, .radius = 5 },
+            .segment = .{ .start_x = 0, .start_y = 0, .end_x = 0, .end_y = 0 },
+            .expected = true,
+        },
+        .{
+            .circle = .{ .centre_x = 3, .centre_y = 4.1, .radius = 5 },
+            .segment = .{ .start_x = 0, .start_y = 0, .end_x = 0, .end_y = 0 },
+            .expected = false,
+        },
+        // Tilted segment hit and miss.
+        .{
+            .circle = .{ .centre_x = 0, .centre_y = 2, .radius = 1.5 },
+            .segment = .{ .start_x = 0, .start_y = 0, .end_x = 2, .end_y = 2 },
+            .expected = true,
+        },
+        .{
+            .circle = .{ .centre_x = 0, .centre_y = 2, .radius = 1.4 },
+            .segment = .{ .start_x = 0, .start_y = 0, .end_x = 2, .end_y = 2 },
+            .expected = false,
+        },
+    };
+    for (cases, 0..) |case, index| {
+        errdefer std.debug.print("case {d}: {any}\n", .{ index + 1, case });
+        try std.testing.expectEqual(case.expected, overlapCircleSegment(case.circle, case.segment));
+    }
+}
+
+/// True when `circle` touches or overlaps `capsule` (a segment dilated by `capsule.radius`).
+pub fn overlapCircleCapsule(circle: Circle, capsule: Capsule) bool {
+    assert(circle.radius >= 0);
+    assert(capsule.radius >= 0);
+
+    return overlapCircleSegment(.{
+        .centre_x = circle.centre_x,
+        .centre_y = circle.centre_y,
+        .radius = circle.radius + capsule.radius,
+    }, capsule.segment);
+}
+
+test overlapCircleCapsule {
+    const capsule: Capsule = .{
+        .segment = .{ .start_x = 0, .start_y = 0, .end_x = 4, .end_y = 0 },
+        .radius = 0.5,
+    };
+    const cases = [_]struct { circle: Circle, expected: bool }{
+        // Touching the capsule flank counts as overlap.
+        .{ .circle = .{ .centre_x = 2, .centre_y = 1.5, .radius = 1.0 }, .expected = true },
+        // Outside the flank misses.
+        .{ .circle = .{ .centre_x = 2, .centre_y = 1.6, .radius = 1.0 }, .expected = false },
+        // Touching the rounded endcap counts as overlap.
+        .{ .circle = .{ .centre_x = 5.5, .centre_y = 0, .radius = 1.0 }, .expected = true },
+        // Outside the endcap misses.
+        .{ .circle = .{ .centre_x = 5.6, .centre_y = 0, .radius = 1.0 }, .expected = false },
+    };
+    for (cases, 0..) |case, index| {
+        errdefer std.debug.print("case {d}: {any}\n", .{ index + 1, case });
+        try std.testing.expectEqual(case.expected, overlapCircleCapsule(case.circle, capsule));
+    }
+}
+
+/// True when `circle` touches or overlaps the oriented bounding box `obb`.
+/// Inverse-rotates `circle` into `obb`'s axis-aligned local frame and delegates to
+/// `overlapCircleAABB`.
+pub fn overlapCircleOBB(circle: Circle, obb: OBB) bool {
+    assert(circle.radius >= 0);
+    assert(obb.half_width >= 0);
+    assert(obb.half_height >= 0);
+
+    const dx = circle.centre_x - obb.centre_x;
+    const dy = circle.centre_y - obb.centre_y;
+    const cos_angle = @cos(obb.angle_radians);
+    const sin_angle = @sin(obb.angle_radians);
+    const local_circle: Circle = .{
+        .centre_x = dx * cos_angle + dy * sin_angle,
+        .centre_y = -dx * sin_angle + dy * cos_angle,
+        .radius = circle.radius,
+    };
+    return overlapCircleAABB(local_circle, .{
+        .min_x = -obb.half_width,
+        .min_y = -obb.half_height,
+        .max_x = obb.half_width,
+        .max_y = obb.half_height,
+    });
+}
+
+test overlapCircleOBB {
+    const cases = [_]struct { circle: Circle, obb: OBB, expected: bool }{
+        // Unrotated OBB matches AABB.
+        .{
+            .circle = .{ .centre_x = 3, .centre_y = 0, .radius = 1 },
+            .obb = .{
+                .centre_x = 0,
+                .centre_y = 0,
+                .half_width = 2,
+                .half_height = 1,
+                .angle_radians = 0,
+            },
+            .expected = true,
+        },
+        .{
+            .circle = .{ .centre_x = 3.1, .centre_y = 0, .radius = 1 },
+            .obb = .{
+                .centre_x = 0,
+                .centre_y = 0,
+                .half_width = 2,
+                .half_height = 1,
+                .angle_radians = 0,
+            },
+            .expected = false,
+        },
+        // 90-degree clockwise rotation swaps width and height extents.
+        .{
+            .circle = .{ .centre_x = 0, .centre_y = 3.5, .radius = 0.6 },
+            .obb = .{
+                .centre_x = 0,
+                .centre_y = 0,
+                .half_width = 3,
+                .half_height = 0.5,
+                .angle_radians = std.math.pi / 2.0,
+            },
+            .expected = true,
+        },
+        .{
+            .circle = .{ .centre_x = 2, .centre_y = 0, .radius = 0.5 },
+            .obb = .{
+                .centre_x = 0,
+                .centre_y = 0,
+                .half_width = 3,
+                .half_height = 0.5,
+                .angle_radians = std.math.pi / 2.0,
+            },
+            .expected = false,
+        },
+        // 45-degree rotated box hits along its diagonal and misses off its flank.
+        .{
+            .circle = .{ .centre_x = 2, .centre_y = 2, .radius = 0.5 },
+            .obb = .{
+                .centre_x = 0,
+                .centre_y = 0,
+                .half_width = 3,
+                .half_height = 0.5,
+                .angle_radians = std.math.pi / 4.0,
+            },
+            .expected = true,
+        },
+        .{
+            .circle = .{ .centre_x = 2, .centre_y = -2, .radius = 0.5 },
+            .obb = .{
+                .centre_x = 0,
+                .centre_y = 0,
+                .half_width = 3,
+                .half_height = 0.5,
+                .angle_radians = std.math.pi / 4.0,
+            },
+            .expected = false,
+        },
+        // Translated OBB with circle centred inside it.
+        .{
+            .circle = .{ .centre_x = 10, .centre_y = -4, .radius = 0.25 },
+            .obb = .{
+                .centre_x = 10,
+                .centre_y = -4,
+                .half_width = 1,
+                .half_height = 2,
+                .angle_radians = 0.7,
+            },
+            .expected = true,
+        },
+    };
+    for (cases, 0..) |case, index| {
+        errdefer std.debug.print("case {d}: {any}\n", .{ index + 1, case });
+        try std.testing.expectEqual(case.expected, overlapCircleOBB(case.circle, case.obb));
+    }
+}
+
+/// True when `circle` touches or overlaps `sector` (an annular or filled circular wedge).
+/// Works across the full half-angle range `[0, pi]`, including degenerate rays (`half_angle == 0`),
+/// filled cones (`inner_radius == 0`), reflex wedges (`half_angle > pi / 2`), and full rings
+/// (`half_angle == pi`).
+pub fn overlapCircleAnnularSector(circle: Circle, sector: AnnularSector) bool {
+    assert(circle.radius >= 0);
+    assert(sector.inner_radius >= 0);
+    assert(sector.outer_radius >= sector.inner_radius);
+    assert(sector.half_angle_radians >= 0);
+    assert(sector.half_angle_radians <= std.math.pi);
+
+    const dx = circle.centre_x - sector.centre_x;
+    const dy = circle.centre_y - sector.centre_y;
+    const distance_sq = dx * dx + dy * dy;
+
+    const outer_reach = sector.outer_radius + circle.radius;
+    if (distance_sq > outer_reach * outer_reach) return false;
+    if (sector.inner_radius > circle.radius) {
+        const inner_gap = sector.inner_radius - circle.radius;
+        if (distance_sq < inner_gap * inner_gap) return false;
+    }
+
+    // A circle centred at the origin already passed the inner-hole check above, so it reaches
+    // the inner arc at every angle. A full 360-degree ring contains every angle.
+    if (distance_sq == 0 or sector.half_angle_radians == std.math.pi) return true;
+
+    const distance = @sqrt(distance_sq);
+    const mid_dot = dx * @cos(sector.mid_angle_radians) + dy * @sin(sector.mid_angle_radians);
+    if (mid_dot >= distance * @cos(sector.half_angle_radians)) return true;
+
+    // Outside the angular span, the closest point on the annular sector lies on one of its two
+    // radial boundary segments (distance to any arc point increases strictly with angular offset).
+    const start_edge = sector.mid_angle_radians - sector.half_angle_radians;
+    const end_edge = sector.mid_angle_radians + sector.half_angle_radians;
+    return overlapSectorEdge(circle, sector, start_edge) or
+        overlapSectorEdge(circle, sector, end_edge);
+}
+
+fn overlapSectorEdge(circle: Circle, sector: AnnularSector, edge_angle_radians: f32) bool {
+    const dir_x = @cos(edge_angle_radians);
+    const dir_y = @sin(edge_angle_radians);
+    return overlapCircleSegment(circle, .{
+        .start_x = sector.centre_x + sector.inner_radius * dir_x,
+        .start_y = sector.centre_y + sector.inner_radius * dir_y,
+        .end_x = sector.centre_x + sector.outer_radius * dir_x,
+        .end_y = sector.centre_y + sector.outer_radius * dir_y,
+    });
+}
+
+test overlapCircleAnnularSector {
+    const quarter_turn = std.math.pi / 2.0;
+    const sixth_turn = std.math.pi / 3.0;
+    const band: AnnularSector = .{
+        .centre_x = 0,
+        .centre_y = 0,
+        .inner_radius = 1,
+        .outer_radius = 3,
+        .mid_angle_radians = 0,
+        .half_angle_radians = sixth_turn / 2.0, // +-30 deg
+    };
+    const cases = [_]struct { circle: Circle, sector: AnnularSector, expected: bool }{
+        // Inside band and inside angular span.
+        .{
+            .circle = .{ .centre_x = 2, .centre_y = 0, .radius = 0.25 },
+            .sector = band,
+            .expected = true,
+        },
+        // Touching outer arc along midline.
+        .{
+            .circle = .{ .centre_x = 3.5, .centre_y = 0, .radius = 0.5 },
+            .sector = band,
+            .expected = true,
+        },
+        // Beyond outer arc.
+        .{
+            .circle = .{ .centre_x = 3.6, .centre_y = 0, .radius = 0.5 },
+            .sector = band,
+            .expected = false,
+        },
+        // Strictly inside inner hole.
+        .{
+            .circle = .{ .centre_x = 0.2, .centre_y = 0, .radius = 0.5 },
+            .sector = band,
+            .expected = false,
+        },
+        // Centred at origin with radius smaller than inner hole misses.
+        .{
+            .circle = .{ .centre_x = 0, .centre_y = 0, .radius = 0.9 },
+            .sector = band,
+            .expected = false,
+        },
+        // Centred at origin touching inner arc hits.
+        .{
+            .circle = .{ .centre_x = 0, .centre_y = 0, .radius = 1.0 },
+            .sector = band,
+            .expected = true,
+        },
+        // Outside angular span, touching upper (+30 deg) radial edge segment.
+        .{
+            .circle = .{ .centre_x = 1.5, .centre_y = 1.5, .radius = 0.6 },
+            .sector = band,
+            .expected = true,
+        },
+        // Outside angular span, clear of both radial edge segments.
+        .{
+            .circle = .{ .centre_x = 0, .centre_y = 2, .radius = 0.5 },
+            .sector = band,
+            .expected = false,
+        },
+        // Filled cone (inner_radius == 0) hits at origin and misses behind apex.
+        .{
+            .circle = .{ .centre_x = 0, .centre_y = 0, .radius = 0.2 },
+            .sector = .{
+                .centre_x = 0,
+                .centre_y = 0,
+                .inner_radius = 0,
+                .outer_radius = 2,
+                .mid_angle_radians = 0,
+                .half_angle_radians = sixth_turn / 2.0,
+            },
+            .expected = true,
+        },
+        .{
+            .circle = .{ .centre_x = -0.6, .centre_y = 0, .radius = 0.5 },
+            .sector = .{
+                .centre_x = 0,
+                .centre_y = 0,
+                .inner_radius = 0,
+                .outer_radius = 2,
+                .mid_angle_radians = 0,
+                .half_angle_radians = sixth_turn / 2.0,
+            },
+            .expected = false,
+        },
+        // Full 360-degree ring hits opposite midline and misses inside hole.
+        .{
+            .circle = .{ .centre_x = -2, .centre_y = 0, .radius = 0.25 },
+            .sector = .{
+                .centre_x = 0,
+                .centre_y = 0,
+                .inner_radius = 1.5,
+                .outer_radius = 2.5,
+                .mid_angle_radians = 0,
+                .half_angle_radians = std.math.pi,
+            },
+            .expected = true,
+        },
+        .{
+            .circle = .{ .centre_x = -0.5, .centre_y = 0, .radius = 0.5 },
+            .sector = .{
+                .centre_x = 0,
+                .centre_y = 0,
+                .inner_radius = 1.5,
+                .outer_radius = 2.5,
+                .mid_angle_radians = 0,
+                .half_angle_radians = std.math.pi,
+            },
+            .expected = false,
+        },
+        // Reflex wedge (270 degrees, gap centered at -x).
+        .{
+            .circle = .{ .centre_x = 0, .centre_y = 2, .radius = 0.25 },
+            .sector = .{
+                .centre_x = 0,
+                .centre_y = 0,
+                .inner_radius = 1,
+                .outer_radius = 3,
+                .mid_angle_radians = 0,
+                .half_angle_radians = 3.0 * quarter_turn / 2.0,
+            },
+            .expected = true,
+        },
+        .{
+            .circle = .{ .centre_x = -2, .centre_y = 0, .radius = 0.5 },
+            .sector = .{
+                .centre_x = 0,
+                .centre_y = 0,
+                .inner_radius = 1,
+                .outer_radius = 3,
+                .mid_angle_radians = 0,
+                .half_angle_radians = 3.0 * quarter_turn / 2.0,
+            },
+            .expected = false,
+        },
+        // Degenerate zero-width sector acts as a radial segment.
+        .{
+            .circle = .{ .centre_x = 2, .centre_y = 0.5, .radius = 0.5 },
+            .sector = .{
+                .centre_x = 0,
+                .centre_y = 0,
+                .inner_radius = 1,
+                .outer_radius = 3,
+                .mid_angle_radians = 0,
+                .half_angle_radians = 0,
+            },
+            .expected = true,
+        },
+        // Angle wrapping across the +-pi seam.
+        .{
+            .circle = .{ .centre_x = -2, .centre_y = -0.2, .radius = 0.2 },
+            .sector = .{
+                .centre_x = 0,
+                .centre_y = 0,
+                .inner_radius = 1,
+                .outer_radius = 3,
+                .mid_angle_radians = std.math.pi,
+                .half_angle_radians = 0.3,
+            },
+            .expected = true,
+        },
+    };
+    for (cases, 0..) |case, index| {
+        errdefer std.debug.print("case {d}: {any}\n", .{ index + 1, case });
+        try std.testing.expectEqual(
+            case.expected,
+            overlapCircleAnnularSector(case.circle, case.sector),
+        );
     }
 }
 
