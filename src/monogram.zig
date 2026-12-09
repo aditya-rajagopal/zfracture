@@ -7,7 +7,10 @@ pub fn glyphOrigin(character: u8) struct { x: u16, y: u16 } {
     const ascii = if (character >= ' ' and character <= '~') character else '?';
     const index: u16 = ascii - ' ';
     const columns = width / cell_width;
-    return .{ .x = index % columns * cell_width, .y = index / columns * cell_height };
+    return .{
+        .x = (index % columns) * cell_width,
+        .y = @divTrunc(index, columns) * cell_height,
+    };
 }
 
 pub const pixel_count = @as(usize, width) * height;

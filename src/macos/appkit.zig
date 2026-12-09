@@ -74,7 +74,7 @@ pub const NSEventType = enum(usize) {
 // AppKit's NS_OPTIONS use 64-bit NSUInteger on arm64. Keep these layouts in
 // sync with NSWindow.h, NSView.h, NSApplication.h, and NSEvent.h in the SDK.
 // Convert to/from usize at the Objective-C boundary, preserving reserved bits.
-pub const NSWindowStyleMask = packed struct(usize) {
+pub const NSWindowStyleMask = bitpack struct(usize) {
     titled: bool = false,
     closable: bool = false,
     miniaturizable: bool = false,
@@ -94,7 +94,7 @@ pub const NSWindowStyleMask = packed struct(usize) {
     pub const borderless: NSWindowStyleMask = .{};
 };
 
-pub const NSWindowCollectionBehavior = packed struct(usize) {
+pub const NSWindowCollectionBehavior = bitpack struct(usize) {
     can_join_all_spaces: bool = false,
     move_to_active_space: bool = false,
     managed: bool = false,
@@ -115,7 +115,7 @@ pub const NSWindowCollectionBehavior = packed struct(usize) {
     _19: u45 = 0,
 };
 
-pub const NSAutoresizingMask = packed struct(usize) {
+pub const NSAutoresizingMask = bitpack struct(usize) {
     min_x_margin: bool = false,
     width_sizable: bool = false,
     max_x_margin: bool = false,
@@ -125,7 +125,7 @@ pub const NSAutoresizingMask = packed struct(usize) {
     _6: u58 = 0,
 };
 
-pub const NSApplicationPresentationOptions = packed struct(usize) {
+pub const NSApplicationPresentationOptions = bitpack struct(usize) {
     auto_hide_dock: bool = false,
     hide_dock: bool = false,
     auto_hide_menu_bar: bool = false,
@@ -142,8 +142,8 @@ pub const NSApplicationPresentationOptions = packed struct(usize) {
     _13: u51 = 0,
 };
 
-pub const NSEventModifierFlags = packed struct(usize) {
-    device: packed struct(u16) {
+pub const NSEventModifierFlags = bitpack struct(usize) {
+    device: bitpack struct(u16) {
         // NX_DEVICE*KEYMASK from IOKit/hidsystem/IOLLEvent.h.
         left_control: bool = false,
         left_shift: bool = false,

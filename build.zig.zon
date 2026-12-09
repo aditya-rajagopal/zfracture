@@ -2,16 +2,19 @@
     .fingerprint = 0x83dd75e65d5ab678,
     .name = .fracture,
     .version = "0.0.1",
-    .minimum_zig_version = "0.18.0-dev.349+d924f83bf",
+    .minimum_zig_version = "0.18.0-dev.1708+99ab0934a",
     .dependencies = .{
         .stdx = .{
             .url = "git+https://github.com/aditya-rajagopal/stdx.git#df2b1f4d99164a61706cd25a4e6b09725651e3cc",
             .hash = "stdx-0.0.0-JEHEYeErAgBDqPKnwCZB3CVVXC6xC94hNN0DtEpfd1je",
         },
-        .zig_objc = .{
-            .url = "git+https://github.com/aditya-rajagopal/zig-objc.git#6693ed14324cdbf5ac443970920de0b138ba5ddb",
-            .hash = "zig_objc-0.0.0-Ir_Sp2kuAQCXK9tAbHUXe8fwY8ZTAbrWpM-BsNfz3Q6K",
-            .lazy = true,
+        .vulkan_headers = .{
+            .url = "https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.363.tar.gz",
+            .hash = "N-V-__8AAGluhwIkfWs_S_i5ctSYH58cXuq_SYTNZ0nVUUlN",
+        },
+        .vulkan = .{
+            .url = "https://github.com/Snektron/vulkan-zig/archive/refs/heads/master.tar.gz",
+            .hash = "vulkan-0.0.0-r7YtxymKAwDvXfD6Ygw7u_28882fl5ggpCN896hcMPuV",
         },
     },
     .paths = .{

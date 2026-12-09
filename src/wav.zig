@@ -81,7 +81,7 @@ const MasterRIFFChunk = extern struct {
     pub const format_id: FourCC = .{ .byte_1 = 'W', .byte_2 = 'A', .byte_3 = 'V', .byte_4 = 'E' };
 };
 
-const FourCC = packed struct(u32) {
+const FourCC = bitpack struct(u32) {
     byte_1: u8,
     byte_2: u8,
     byte_3: u8,

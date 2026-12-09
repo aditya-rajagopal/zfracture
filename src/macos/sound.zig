@@ -2,7 +2,7 @@
 //! for thread ownership, stable-address and sample-buffer lifetime requirements.
 const std = @import("std");
 const SoundSystem = @import("../sound.zig");
-const c = @import("audio-c");
+const c = @import("audiotoolbox.zig");
 
 pub const InitError = error{
     OutputComponentUnavailable,
@@ -104,7 +104,7 @@ pub fn stop(self: *SoundSystem, handle: SoundSystem.PlaybackHandle) void {
 fn render(
     context: ?*anyopaque,
     _: [*c]c.AudioUnitRenderActionFlags,
-    _: [*c]const c.AudioTimeStamp,
+    _: ?*const c.AudioTimeStamp,
     _: c.UInt32,
     frames: c.UInt32,
     buffers: [*c]c.AudioBufferList,

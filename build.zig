@@ -10,10 +10,10 @@ pub fn build(b: *std.Build) !void {
     }
     // ==================================== VULKAN ==================================/
 
-    // const registry = b.dependency("vulkan_headers", .{}).path("registry/vk.xml");
-    // const vulkan = b.dependency("vulkan", .{
-    //     .registry = registry,
-    // }).module("vulkan-zig");
+    const registry = b.dependency("vulkan_headers", .{}).path("registry/vk.xml");
+    const vulkan = b.dependency("vulkan", .{
+        .registry = registry,
+    }).module("vulkan-zig");
 
     // ====================================== Shader Compile =======================/
 
@@ -26,15 +26,24 @@ pub fn build(b: *std.Build) !void {
     // Bake in the build runner so edits to an example can reuse the prepared atlas.
     const atlas = comptime @import("src/bake_monogram.zig").bake(@embedFile("assets/fonts/monogram-bitmap.png"));
     const atlas_file = b.addWriteFiles().add("monogram.bgra", &atlas);
-    const font_assets = [_]std.Build.Module.Import{.{
-        .name = "monogram_pixels",
-        .module = b.createModule(.{ .root_source_file = atlas_file }),
-    }};
+    const font_assets = [_]std.Build.Module.Import{
+        .{
+            .name = "monogram_pixels",
+            .module = b.createModule(.{ .root_source_file = atlas_file }),
+        },
+    };
+    const fracture_imports = font_assets ++ [_]std.Build.Module.Import{
+        .{
+            .name = "vulkan",
+            .module = vulkan,
+        },
+    };
+
     const fracture = b.addModule("fracture", .{
         .root_source_file = b.path("src/fracture.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &font_assets,
+        .imports = &fracture_imports,
     });
     try addAudioDependencies(b, fracture);
     try addPlatformDependencies(b, fracture);
@@ -48,7 +57,7 @@ pub fn build(b: *std.Build) !void {
 
     // ==================================== TESTBED ==================================/
 
-    const examples = [_][]const u8{ "entrypoint", "triangle", "font" };
+    const examples = [_][]const u8{ "entrypoint", "triangle", "font", "gpu" };
     for (examples) |example| {
         var buffer: [1024]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
@@ -176,37 +185,21 @@ pub fn build(b: *std.Build) !void {
 fn addPlatformDependencies(b: *std.Build, module: *std.Build.Module) !void {
     const target = module.resolved_target.?;
     if (target.result.os.tag != .macos) return;
-    const dep = b.lazyDependency("zig_objc", .{
-        .target = target,
-        .optimize = module.optimize.?,
-    }) orelse return;
-    module.addImport("objc", dep.module("objc"));
-    module.linkFramework("AppKit", .{});
-    module.linkFramework("CoreGraphics", .{});
-
-    // zig-objc supplies the runtime bindings and SDK paths for linking.
-    // Our CoreGraphics C calls and modifier masks need separate header
-    // translation; translate-c does not inherit the imported module's paths.
     const sdk_path = std.zig.system.darwin.getSdk(
         b.allocator,
         b.graph.io,
         &target.result,
     ) orelse return error.MacOSSDKNotFound;
-    const sdk_include = b.pathJoin(&.{ sdk_path, "usr/include" });
-    const sdk_frameworks = b.pathJoin(&.{ sdk_path, "System/Library/Frameworks" });
-    const headers = b.addWriteFiles();
-    const cg_header = headers.add("macos-c.h",
-        \\#include <CoreGraphics/CoreGraphics.h>
-        \\#include <IOKit/hidsystem/IOLLEvent.h>
-    );
-    const cg = b.addTranslateC(.{
-        .root_source_file = cg_header,
-        .target = target,
-        .optimize = module.optimize.?,
-    });
-    cg.addSystemIncludePath(.{ .cwd_relative = sdk_include });
-    cg.addSystemFrameworkPath(.{ .cwd_relative = sdk_frameworks });
-    module.addImport("macos-c", cg.createModule());
+    module.addSystemFrameworkPath(b.graph.cwdRelativePath(b.pathJoin(&.{
+        sdk_path,
+        "System/Library/Frameworks",
+    })));
+    module.addLibraryPath(b.graph.cwdRelativePath(b.pathJoin(&.{ sdk_path, "usr/lib" })));
+    module.linkSystemLibrary("objc", .{});
+    module.linkFramework("Foundation", .{});
+    module.linkFramework("AppKit", .{});
+    module.linkFramework("CoreGraphics", .{});
+    module.linkFramework("CoreFoundation", .{});
 }
 
 fn addAudioDependencies(b: *std.Build, module: *std.Build.Module) !void {
@@ -217,20 +210,10 @@ fn addAudioDependencies(b: *std.Build, module: *std.Build.Module) !void {
         b.graph.io,
         &target.result,
     ) orelse return error.MacOSSDKNotFound;
-    const sdk_frameworks = b.pathJoin(&.{ sdk_path, "System/Library/Frameworks" });
-    const header = b.addWriteFiles().add("audio-c.h",
-        \\#include <AudioToolbox/AudioComponent.h>
-        \\#include <AudioToolbox/AudioUnit.h>
-    );
-    const audio = b.addTranslateC(.{
-        .root_source_file = header,
-        .target = target,
-        .optimize = module.optimize.?,
-    });
-    audio.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk_path, "usr/include" }) });
-    audio.addSystemFrameworkPath(.{ .cwd_relative = sdk_frameworks });
-    module.addImport("audio-c", audio.createModule());
-    module.addSystemFrameworkPath(.{ .cwd_relative = sdk_frameworks });
+    module.addSystemFrameworkPath(b.graph.cwdRelativePath(b.pathJoin(&.{
+        sdk_path,
+        "System/Library/Frameworks",
+    })));
     module.linkFramework("AudioToolbox", .{});
 }
 

@@ -26,7 +26,7 @@ pub const DIB_USAGE = enum(u32) {
 pub const DIB_RGB_COLORS = DIB_USAGE.RGB_COLORS;
 pub const DIB_PAL_COLORS = DIB_USAGE.PAL_COLORS;
 
-pub const ROP_CODE = packed struct(u32) {
+pub const ROP_CODE = bitpack struct(u32) {
     _0: u1 = 0,
     _1: u1 = 0,
     _2: u1 = 0,
@@ -195,7 +195,7 @@ pub const WHITENESS = ROP_CODE{
 };
 pub const CAPTUREBLT = ROP_CODE{ .CAPTUREBLT = 1 };
 pub const NOMIRRORBITMAP = ROP_CODE{ .NOMIRRORBITMAP = 1 };
-pub const PEEK_MESSAGE_REMOVE_TYPE = packed struct(u32) {
+pub const PEEK_MESSAGE_REMOVE_TYPE = bitpack struct(u32) {
     REMOVE: u1 = 0,
     NOYIELD: u1 = 0,
     _2: u1 = 0,
@@ -230,7 +230,7 @@ pub const PEEK_MESSAGE_REMOVE_TYPE = packed struct(u32) {
     _31: u1 = 0,
 };
 
-pub const SHOW_WINDOW_CMD = packed struct(u32) {
+pub const SHOW_WINDOW_CMD = bitpack struct(u32) {
     SHOWNORMAL: u1 = 0,
     SHOWMINIMIZED: u1 = 0,
     SHOWNOACTIVATE: u1 = 0,
@@ -272,7 +272,7 @@ pub const SHOW_WINDOW_CMD = packed struct(u32) {
     // ERASE (bit index 2) conflicts with SHOWNOACTIVATE
 };
 
-pub const WINDOW_EX_STYLE = packed struct(u32) {
+pub const WINDOW_EX_STYLE = bitpack struct(u32) {
     DLGMODALFRAME: u1 = 0,
     _1: u1 = 0,
     NOPARENTNOTIFY: u1 = 0,
@@ -307,7 +307,7 @@ pub const WINDOW_EX_STYLE = packed struct(u32) {
     _31: u1 = 0,
 };
 
-pub const WINDOW_STYLE = packed struct(u32) {
+pub const WINDOW_STYLE = bitpack struct(u32) {
     ACTIVECAPTION: u1 = 0,
     _1: u1 = 0,
     _2: u1 = 0,
@@ -363,7 +363,7 @@ pub const MESSAGEBOX_RESULT = enum(i32) {
     TIMEOUT = 32000,
 };
 
-pub const MESSAGEBOX_STYLE = packed struct(u32) {
+pub const MESSAGEBOX_STYLE = bitpack struct(u32) {
     OKCANCEL: u1 = 0,
     ABORTRETRYIGNORE: u1 = 0,
     YESNO: u1 = 0,
@@ -402,7 +402,7 @@ pub const MESSAGEBOX_STYLE = packed struct(u32) {
     // SERVICE_NOTIFICATION_NT3X (bit index 18) conflicts with TOPMOST
 };
 
-pub const WNDCLASS_STYLES = packed struct(u32) {
+pub const WNDCLASS_STYLES = bitpack struct(u32) {
     VREDRAW: u1 = 0,
     HREDRAW: u1 = 0,
     _2: u1 = 0,
@@ -493,7 +493,7 @@ pub const KeyScanCode = enum(u8) {
 
 // WM_KEYDOWN/UP and WM_SYSKEYDOWN/UP share this layout.
 // https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-keydown
-pub const KeyMessageLParam = packed struct(usize) {
+pub const KeyMessageLParam = bitpack struct(usize) {
     repeat_count: u16 = 1,
     scan_code: KeyScanCode = @fromBackingInt(0),
     is_extended: bool = false,
@@ -506,14 +506,14 @@ pub const KeyMessageLParam = packed struct(usize) {
 
 // Coordinates are signed client coordinates for mouse movement/button messages.
 // https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-mousemove
-pub const MousePositionLParam = packed struct(usize) {
+pub const MousePositionLParam = bitpack struct(usize) {
     x: i16 = 0,
     y: i16 = 0,
     _upper: MessageParamUpperBits = 0,
 };
 
 // MK_* key/button flags in the low word of mouse-message WPARAM values.
-pub const MouseKeyState = packed struct(u16) {
+pub const MouseKeyState = bitpack struct(u16) {
     left_button: bool = false,
     right_button: bool = false,
     shift: bool = false,
@@ -525,7 +525,7 @@ pub const MouseKeyState = packed struct(u16) {
 };
 
 // https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-mousewheel
-pub const MouseWheelWParam = packed struct(usize) {
+pub const MouseWheelWParam = bitpack struct(usize) {
     keys: MouseKeyState = .{},
     delta: i16 = 0,
     _upper: MessageParamUpperBits = 0,
@@ -538,7 +538,7 @@ pub const XButton = enum(u16) {
 };
 
 // https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-xbuttondown
-pub const XButtonWParam = packed struct(usize) {
+pub const XButtonWParam = bitpack struct(usize) {
     keys: MouseKeyState = .{},
     button: XButton,
     _upper: MessageParamUpperBits = 0,
@@ -1157,7 +1157,7 @@ pub const GWL_USERDATA = WINDOW_LONG_PTR_INDEX.P_USERDATA;
 pub const GWL_WNDPROC = WINDOW_LONG_PTR_INDEX.P_WNDPROC;
 pub const GWL_HWNDPARENT = WINDOW_LONG_PTR_INDEX.P_HWNDPARENT;
 
-pub const WINDOWPLACEMENT_FLAGS = packed struct(u32) {
+pub const WINDOWPLACEMENT_FLAGS = bitpack struct(u32) {
     SETMINPOSITION: u1 = 0,
     RESTORETOMAXIMIZED: u1 = 0,
     ASYNCWINDOWPLACEMENT: u1 = 0,
@@ -1195,7 +1195,7 @@ pub const WPF_ASYNCWINDOWPLACEMENT = WINDOWPLACEMENT_FLAGS{ .ASYNCWINDOWPLACEMEN
 pub const WPF_RESTORETOMAXIMIZED = WINDOWPLACEMENT_FLAGS{ .RESTORETOMAXIMIZED = 1 };
 pub const WPF_SETMINPOSITION = WINDOWPLACEMENT_FLAGS{ .SETMINPOSITION = 1 };
 
-pub const SET_WINDOW_POS_FLAGS = packed struct(u32) {
+pub const SET_WINDOW_POS_FLAGS = bitpack struct(u32) {
     NOSIZE: u1 = 0,
     NOMOVE: u1 = 0,
     NOZORDER: u1 = 0,

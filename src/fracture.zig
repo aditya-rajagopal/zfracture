@@ -19,6 +19,7 @@ pub const profile = @import("profiling.zig");
 
 pub const wav = @import("wav.zig");
 pub const event = @import("event.zig");
+pub const vk = @import("vulkan");
 
 pub const Renderer = @import("renderer.zig");
 pub const SoftwareRenderer = @import("software_renderer.zig");

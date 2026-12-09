@@ -479,7 +479,7 @@ const WAVEFORMATEX = extern struct {
     };
 };
 
-pub const FLAGS = packed struct(c_uint) {
+pub const FLAGS = bitpack struct(c_uint) {
     DEBUG_ENGINE: bool = false,
     VOICE_NOPITCH: bool = false,
     VOICE_NOSRC: bool = false,

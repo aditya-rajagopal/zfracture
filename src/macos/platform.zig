@@ -1,10 +1,10 @@
 const std = @import("std");
 pub const WaitError = std.Io.Cancelable;
 
-const c = @import("macos-c");
+const c = @import("coregraphics.zig");
 const Rect = c.CGRect;
 const Point = c.CGPoint;
-const objc = @import("objc");
+const objc = @import("objc.zig");
 const Object = objc.Object;
 
 const event_types = @import("../event.zig");
