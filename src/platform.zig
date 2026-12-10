@@ -22,6 +22,15 @@ pub const empty: Platform = .{
     .window_live = false,
 };
 
+pub const NativeSurface = switch (builtin.os.tag) {
+    .macos => struct { metal_layer: *const anyopaque },
+    .windows => struct {
+        hinstance: std.os.windows.HINSTANCE,
+        hwnd: std.os.windows.HWND,
+    },
+    else => @compileError("Unsupported platform"),
+};
+
 pub const PixelSize = struct { width: u16, height: u16 };
 
 pub const WindowConfig = struct {
@@ -70,6 +79,11 @@ pub fn deinit(self: *Platform) void {
 pub fn showWindow(self: *Platform) void {
     self.assertWindow();
     self.native.showWindow();
+}
+
+pub fn nativeSurface(self: *Platform) backend.State.NativeSurfaceError!NativeSurface {
+    self.assertWindow();
+    return self.native.nativeSurface();
 }
 
 pub fn drawableSize(self: *Platform) PixelSize {

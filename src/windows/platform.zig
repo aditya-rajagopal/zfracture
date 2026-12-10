@@ -358,6 +358,14 @@ pub const State = struct {
             );
         }
     }
+
+    pub const NativeSurfaceError = error{WindowDoesNotExist};
+    pub fn nativeSurface(self: *Self) NativeSurfaceError!Platform.NativeSurface {
+        return .{
+            .hinstance = self.instance,
+            .hwnd = self.window orelse return error.WindowDoesNotExist,
+        };
+    }
 };
 
 fn relativeDueTime(nanoseconds: i128) error{InvalidFrameDuration}!i64 {

@@ -6,6 +6,11 @@ const fr = @import("fracture");
 
 pub fn main(init: std.process.Init) !void {
     _ = init;
+
+    var platform: fr.Platform = .empty;
+    try platform.init(.{ .title = "GPU testbed", .width = 1280, .height = 720 });
+    defer platform.deinit();
+
     var vk = try fr.Platform.DynamicLibrary.open(switch (builtin.os.tag) {
         .macos => "/usr/local/lib/libvulkan.1.dylib",
         .windows => "vulkan-1.dll",
@@ -39,34 +44,8 @@ pub fn main(init: std.process.Init) !void {
         },
     } ++ debug_extensions;
 
-    var buffer_layers: [64]fr.vk.LayerProperties = undefined;
-    const layers = try enumerateLayers(vk_base, &buffer_layers);
-
-    search: for (requested_layers) |layer_name| {
-        for (layers) |layer| {
-            const name: []const u8 = std.mem.sliceTo(&layer.layer_name, 0);
-            if (std.mem.eql(u8, std.mem.sliceTo(layer_name, 0), name)) {
-                std.log.debug("Layer found: {s}", .{name});
-                continue :search;
-            }
-        }
-        std.log.err("Could not find Layer: {s}", .{layer_name});
-        return error.MissingLayer;
-    }
-
-    var buffer_extensions: [64]fr.vk.ExtensionProperties = undefined;
-    const extensions = try enumerateExtensions(vk_base, null, &buffer_extensions);
-
-    search: for (requested_extensions) |extension_name| {
-        for (extensions) |extension| {
-            const name: []const u8 = std.mem.sliceTo(&extension.extension_name, 0);
-            if (std.mem.eql(u8, std.mem.sliceTo(extension_name, 0), name)) {
-                std.log.debug("Extension found: {s}", .{name});
-                continue :search;
-            }
-        }
-        std.log.err("Could not find extension: {s}", .{extension_name});
-        return error.MissingExtension;
+    if (!try validateRequestedLayersAndExtensions(vk_base, requested_layers, requested_extensions)) {
+        return error.MissingLayerOrExtension;
     }
 
     const debug_utils_messenger_create_info = fr.vk.DebugUtilsMessengerCreateInfoEXT{
@@ -104,40 +83,1250 @@ pub fn main(init: std.process.Init) !void {
         ) else null;
     defer if (debug_utils_messenger) |ptr| vk_instance.destroyDebugUtilsMessengerEXT(instance, ptr, null);
 
-    var count: u32 = 0;
-    var result = try vk_instance.enumeratePhysicalDevices(instance, &count, null);
-    assert(result == .success);
+    const native = try platform.nativeSurface();
 
-    var buffer_devices: [8]fr.vk.PhysicalDevice = undefined;
-    var written: u32 = @min(count, buffer_devices.len);
-    result = try vk_instance.enumeratePhysicalDevices(instance, &written, &buffer_devices);
-    assert(result == .success);
+    const surface = switch (builtin.os.tag) {
+        .macos => try vk_instance.createMetalSurfaceEXT(instance, &.{
+            .p_layer = @ptrCast(native.metal_layer),
+        }, null),
+        .windows => try vk_instance.createWin32SurfaceKHR(instance, &.{
+            .hinstance = native.hinstance,
+            .hwnd = native.hwnd,
+        }, null),
+        else => comptime unreachable,
+    };
+    defer vk_instance.destroySurfaceKHR(instance, surface, null);
 
-    for (buffer_devices[0..written]) |device| {
-        var driver_props: fr.vk.PhysicalDeviceDriverProperties = .{
-            .driver_id = undefined,
-            .driver_name = undefined,
-            .driver_info = undefined,
-            .conformance_version = undefined,
+    const selected_device = try selectPhysicalDevice(vk_instance, instance, surface);
+    logSelectedDevice(selected_device);
+
+    const surface_support = try SurfaceSupport.query(
+        vk_instance,
+        selected_device.handle,
+        surface,
+    );
+    surface_support.logDetails();
+
+    var queue_create_infos: [4]fr.vk.DeviceQueueCreateInfo = undefined;
+
+    var queue_count: u32 = 0;
+    queue_create_infos[queue_count] = .{
+        .queue_family_index = selected_device.graphics_queue_family,
+        .queue_count = 1,
+        .p_queue_priorities = &[_]f32{1.0},
+    };
+    queue_count += 1;
+
+    if (selected_device.graphics_queue_family != selected_device.present_queue_family) {
+        queue_create_infos[queue_count] = .{
+            .queue_family_index = selected_device.present_queue_family,
+            .queue_count = 1,
+            .p_queue_priorities = &[_]f32{1.0},
         };
-        var props2: fr.vk.PhysicalDeviceProperties2 = .{
-            .p_next = &driver_props,
-            .properties = undefined,
-        };
-        vk_instance.getPhysicalDeviceProperties2(device, &props2);
-
-        std.log.info(
-            "Device[{d}]: {s}",
-            .{ props2.properties.device_id, std.mem.sliceTo(&props2.properties.device_name, 0) },
-        );
-        std.log.info("    API version: {}", .{@as(fr.vk.Version, @bitCast(props2.properties.api_version))});
-        std.log.info("    Device type: {t}", .{props2.properties.device_type});
-        std.log.info(
-            "    Driver name: {s}, id: {t}",
-            .{ std.mem.sliceTo(&driver_props.driver_name, 0), driver_props.driver_id },
-        );
-        std.log.info("    Driver info: {s}", .{std.mem.sliceTo(&driver_props.driver_info, 0)});
+        queue_count += 1;
     }
+
+    var features_14: fr.vk.PhysicalDeviceVulkan14Features = .{ .push_descriptor = .true };
+    var features_13: fr.vk.PhysicalDeviceVulkan13Features = .{
+        .p_next = &features_14,
+        .dynamic_rendering = .true,
+        .synchronization_2 = .true,
+    };
+    var features_12: fr.vk.PhysicalDeviceVulkan12Features = .{
+        .p_next = &features_13,
+        .scalar_block_layout = .true,
+    };
+
+    const logical_device_create_info = fr.vk.DeviceCreateInfo{
+        .p_next = &features_12,
+        .flags = .{},
+        .queue_create_info_count = queue_count,
+        .p_queue_create_infos = &queue_create_infos,
+        .enabled_layer_count = 0,
+        .pp_enabled_layer_names = null,
+        .enabled_extension_count = required_device_extensions.len,
+        .pp_enabled_extension_names = &required_device_extensions,
+        .p_enabled_features = null,
+    };
+
+    const logical_device = try vk_instance.createDevice(
+        selected_device.handle,
+        &logical_device_create_info,
+        null,
+    );
+    const vk_device = fr.vk.DeviceWrapper.load(
+        logical_device,
+        vk_instance.dispatch.vkGetDeviceProcAddr.?,
+    );
+    defer vk_device.destroyDevice(logical_device, null);
+
+    const graphics_queue = vk_device.getDeviceQueue(
+        logical_device,
+        selected_device.graphics_queue_family,
+        0,
+    );
+    _ = graphics_queue;
+    const present_queue = vk_device.getDeviceQueue(
+        logical_device,
+        selected_device.present_queue_family,
+        0,
+    );
+    _ = present_queue;
+
+    var swapchain = try Swapchain.init(vk_instance, vk_device, .{
+        .physical_device = selected_device.handle,
+        .logical_device = logical_device,
+        .surface = surface,
+        .graphics_queue_family = selected_device.graphics_queue_family,
+        .present_queue_family = selected_device.present_queue_family,
+        .drawable_size = platform.drawableSize(),
+        .preferred_present_mode = .fifo_khr,
+        .image_usage = .{ .color_attachment = true },
+    });
+    defer swapchain.deinit(vk_device, logical_device);
+
+    var frames = try FrameSync.initAll(
+        vk_device,
+        logical_device,
+        selected_device.graphics_queue_family,
+    );
+    defer FrameSync.deinitAll(vk_device, logical_device, &frames);
+
+    swapchain.logSummary();
+    platform.showWindow();
+
+    // Drain in-flight GPU submissions before destroying frame sync objects or the swapchain.
+    defer vk_device.deviceWaitIdle(logical_device) catch |err| {
+        std.log.err("vkDeviceWaitIdle failed during teardown: {t}", .{err});
+    };
+}
+
+const FrameSync = struct {
+    command_pool: fr.vk.CommandPool,
+    command_buffer: fr.vk.CommandBuffer,
+    image_available: fr.vk.Semaphore,
+    in_flight_fence: fr.vk.Fence,
+
+    const count_max: u32 = 2;
+
+    const InitError =
+        fr.vk.DeviceWrapper.CreateCommandPoolError ||
+        fr.vk.DeviceWrapper.AllocateCommandBuffersError ||
+        fr.vk.DeviceWrapper.CreateSemaphoreError ||
+        fr.vk.DeviceWrapper.CreateFenceError;
+
+    fn init(
+        vk_device: fr.vk.DeviceWrapper,
+        logical_device: fr.vk.Device,
+        graphics_queue_family: u32,
+    ) InitError!FrameSync {
+        // Reset the pool once per frame so transient command buffer memory is reclaimed in bulk.
+        const command_pool = try vk_device.createCommandPool(logical_device, &.{
+            .flags = .{ .transient = true },
+            .queue_family_index = graphics_queue_family,
+        }, null);
+        errdefer vk_device.destroyCommandPool(logical_device, command_pool, null);
+        assert(command_pool != .null);
+
+        var command_buffers: [1]fr.vk.CommandBuffer = undefined;
+        try vk_device.allocateCommandBuffers(logical_device, &.{
+            .command_pool = command_pool,
+            .level = .primary,
+            .command_buffer_count = command_buffers.len,
+        }, &command_buffers);
+        const command_buffer = command_buffers[0];
+
+        const image_available = try vk_device.createSemaphore(logical_device, &.{
+            .flags = .{},
+        }, null);
+        errdefer vk_device.destroySemaphore(logical_device, image_available, null);
+        assert(image_available != .null);
+
+        // Start signaled so frame 0 does not deadlock on the initial waitForFences.
+        const in_flight_fence = try vk_device.createFence(logical_device, &.{
+            .flags = .{ .signaled = true },
+        }, null);
+        errdefer vk_device.destroyFence(logical_device, in_flight_fence, null);
+        assert(in_flight_fence != .null);
+
+        return .{
+            .command_pool = command_pool,
+            .command_buffer = command_buffer,
+            .image_available = image_available,
+            .in_flight_fence = in_flight_fence,
+        };
+    }
+
+    fn deinit(
+        self: *FrameSync,
+        vk_device: fr.vk.DeviceWrapper,
+        logical_device: fr.vk.Device,
+    ) void {
+        assert(self.command_pool != .null);
+        assert(self.image_available != .null);
+        assert(self.in_flight_fence != .null);
+
+        vk_device.destroyFence(logical_device, self.in_flight_fence, null);
+        vk_device.destroySemaphore(logical_device, self.image_available, null);
+        vk_device.destroyCommandPool(logical_device, self.command_pool, null);
+
+        self.command_pool = .null;
+        self.command_buffer = undefined;
+        self.image_available = .null;
+        self.in_flight_fence = .null;
+
+        assert(self.command_pool == .null);
+        assert(self.image_available == .null);
+        assert(self.in_flight_fence == .null);
+    }
+
+    fn initAll(
+        vk_device: fr.vk.DeviceWrapper,
+        logical_device: fr.vk.Device,
+        graphics_queue_family: u32,
+    ) InitError![count_max]FrameSync {
+        comptime assert(count_max > 0);
+
+        var frames: [count_max]FrameSync = undefined;
+        var frame_count_initialized: u32 = 0;
+        errdefer deinitSlice(
+            vk_device,
+            logical_device,
+            frames[0..@as(usize, frame_count_initialized)],
+        );
+
+        for (&frames) |*frame| {
+            frame.* = try init(vk_device, logical_device, graphics_queue_family);
+            frame_count_initialized += 1;
+        }
+
+        assert(frame_count_initialized == count_max);
+        return frames;
+    }
+
+    fn deinitAll(
+        vk_device: fr.vk.DeviceWrapper,
+        logical_device: fr.vk.Device,
+        frames: *[count_max]FrameSync,
+    ) void {
+        deinitSlice(vk_device, logical_device, frames);
+    }
+
+    fn deinitSlice(
+        vk_device: fr.vk.DeviceWrapper,
+        logical_device: fr.vk.Device,
+        frames: []FrameSync,
+    ) void {
+        assert(frames.len <= count_max);
+
+        var frame_index: u32 = @intCast(frames.len);
+        while (frame_index > 0) {
+            frame_index -= 1;
+            const frame = &frames[@as(usize, frame_index)];
+            assert(frame.command_pool != .null);
+            frame.deinit(vk_device, logical_device);
+            assert(frame.command_pool == .null);
+        }
+    }
+};
+
+const SurfaceSupport = struct {
+    capabilities: fr.vk.SurfaceCapabilitiesKHR,
+    surface_formats: [surface_format_count_max]fr.vk.SurfaceFormatKHR,
+    surface_format_count: u32,
+    present_modes: [present_mode_count_max]fr.vk.PresentModeKHR,
+    present_mode_count: u32,
+
+    const surface_format_count_max: u32 = 64;
+    const present_mode_count_max: u32 = 16;
+
+    const QueryError =
+        error{ NoSurfaceFormats, NoPresentModes } ||
+        fr.vk.InstanceWrapper.GetPhysicalDeviceSurfaceCapabilitiesKHRError ||
+        fr.vk.InstanceWrapper.GetPhysicalDeviceSurfaceFormatsKHRError ||
+        fr.vk.InstanceWrapper.GetPhysicalDeviceSurfacePresentModesKHRError;
+
+    fn query(
+        vk_instance: fr.vk.InstanceWrapper,
+        physical_device: fr.vk.PhysicalDevice,
+        surface: fr.vk.SurfaceKHR,
+    ) QueryError!SurfaceSupport {
+        assert(surface != .null);
+
+        const capabilities = try vk_instance.getPhysicalDeviceSurfaceCapabilitiesKHR(
+            physical_device,
+            surface,
+        );
+
+        var surface_format_count_available: u32 = 0;
+        var result = try vk_instance.getPhysicalDeviceSurfaceFormatsKHR(
+            physical_device,
+            surface,
+            &surface_format_count_available,
+            null,
+        );
+        assert(result == .success);
+        if (surface_format_count_available == 0) return error.NoSurfaceFormats;
+
+        var surface_formats: [surface_format_count_max]fr.vk.SurfaceFormatKHR = undefined;
+        var surface_format_count: u32 = @min(
+            surface_format_count_available,
+            surface_format_count_max,
+        );
+        result = try vk_instance.getPhysicalDeviceSurfaceFormatsKHR(
+            physical_device,
+            surface,
+            &surface_format_count,
+            &surface_formats,
+        );
+        assert(result == .success or result == .incomplete);
+        assert(surface_format_count > 0);
+        assert(surface_format_count <= surface_format_count_max);
+
+        var present_mode_count_available: u32 = 0;
+        result = try vk_instance.getPhysicalDeviceSurfacePresentModesKHR(
+            physical_device,
+            surface,
+            &present_mode_count_available,
+            null,
+        );
+        assert(result == .success);
+        if (present_mode_count_available == 0) return error.NoPresentModes;
+
+        var present_modes: [present_mode_count_max]fr.vk.PresentModeKHR = undefined;
+        var present_mode_count: u32 = @min(
+            present_mode_count_available,
+            present_mode_count_max,
+        );
+        result = try vk_instance.getPhysicalDeviceSurfacePresentModesKHR(
+            physical_device,
+            surface,
+            &present_mode_count,
+            &present_modes,
+        );
+        assert(result == .success or result == .incomplete);
+        assert(present_mode_count > 0);
+        assert(present_mode_count <= present_mode_count_max);
+
+        return .{
+            .capabilities = capabilities,
+            .surface_formats = surface_formats,
+            .surface_format_count = surface_format_count,
+            .present_modes = present_modes,
+            .present_mode_count = present_mode_count,
+        };
+    }
+
+    fn formatSlice(self: *const SurfaceSupport) []const fr.vk.SurfaceFormatKHR {
+        assert(self.surface_format_count > 0);
+        assert(self.surface_format_count <= surface_format_count_max);
+        return self.surface_formats[0..@as(usize, self.surface_format_count)];
+    }
+
+    fn presentModeSlice(self: *const SurfaceSupport) []const fr.vk.PresentModeKHR {
+        assert(self.present_mode_count > 0);
+        assert(self.present_mode_count <= present_mode_count_max);
+        return self.present_modes[0..@as(usize, self.present_mode_count)];
+    }
+
+    fn logDetails(self: *const SurfaceSupport) void {
+        assert(self.surface_format_count > 0);
+        assert(self.present_mode_count > 0);
+
+        std.log.info(
+            "Surface: extent={d}x{d}, images={d}..{d}",
+            .{
+                self.capabilities.current_extent.width,
+                self.capabilities.current_extent.height,
+                self.capabilities.min_image_count,
+                self.capabilities.max_image_count,
+            },
+        );
+
+        for (self.formatSlice(), 0..) |surface_format, index| {
+            std.log.info(
+                "    Format[{d}]: {t} ({t})",
+                .{ index, surface_format.format, surface_format.color_space },
+            );
+        }
+
+        for (self.presentModeSlice(), 0..) |present_mode, index| {
+            std.log.info("    PresentMode[{d}]: {t}", .{ index, present_mode });
+        }
+    }
+};
+
+const Swapchain = struct {
+    handle: fr.vk.SwapchainKHR = .null,
+    surface_format: fr.vk.SurfaceFormatKHR = .{
+        .format = .undefined,
+        .color_space = .srgb_nonlinear_khr,
+    },
+    present_mode: fr.vk.PresentModeKHR = .fifo_khr,
+    extent: fr.vk.Extent2D = .{ .width = 0, .height = 0 },
+    image_count: u32 = 0,
+    images: [image_count_max]fr.vk.Image = @splat(.null),
+    image_views: [image_count_max]fr.vk.ImageView = @splat(.null),
+    render_finished: [image_count_max]fr.vk.Semaphore = @splat(.null),
+
+    const image_count_max: u32 = 8;
+
+    const Config = struct {
+        physical_device: fr.vk.PhysicalDevice,
+        logical_device: fr.vk.Device,
+        surface: fr.vk.SurfaceKHR,
+        graphics_queue_family: u32,
+        present_queue_family: u32,
+        drawable_size: fr.Platform.PixelSize,
+        preferred_present_mode: fr.vk.PresentModeKHR = .fifo_khr,
+        image_usage: fr.vk.ImageUsageFlags = .{ .color_attachment = true },
+    };
+
+    const InitError =
+        error{
+            ZeroSwapchainExtent,
+            UnsupportedSwapchainImageUsage,
+            UnsupportedSwapchainArrayLayers,
+            UnsupportedCompositeAlpha,
+            NoSwapchainImages,
+            TooManySwapchainImages,
+        } ||
+        SurfaceSupport.QueryError ||
+        fr.vk.DeviceWrapper.CreateSwapchainKHRError ||
+        fr.vk.DeviceWrapper.GetSwapchainImagesKHRError ||
+        fr.vk.DeviceWrapper.CreateImageViewError ||
+        fr.vk.DeviceWrapper.CreateSemaphoreError;
+
+    fn init(
+        vk_instance: fr.vk.InstanceWrapper,
+        vk_device: fr.vk.DeviceWrapper,
+        config: Config,
+    ) InitError!Swapchain {
+        return create(vk_instance, vk_device, config, .null);
+    }
+
+    /// Rebuilds the swapchain after resize or suboptimal/out-of-date presentation.
+    /// Caller must ensure all GPU work referencing the old swapchain has finished first.
+    /// If creation fails after `createSwapchainKHR`, the old handle is retired by Vulkan
+    /// but remains owned by `self` so `deinit` still destroys it cleanly.
+    fn recreate(
+        self: *Swapchain,
+        vk_instance: fr.vk.InstanceWrapper,
+        vk_device: fr.vk.DeviceWrapper,
+        config: Config,
+    ) InitError!void {
+        assert(self.handle != .null);
+        assert(self.image_count > 0);
+
+        const replacement = try create(vk_instance, vk_device, config, self.handle);
+        self.deinit(vk_device, config.logical_device);
+        self.* = replacement;
+
+        assert(self.handle != .null);
+        assert(self.image_count > 0);
+    }
+
+    fn deinit(
+        self: *Swapchain,
+        vk_device: fr.vk.DeviceWrapper,
+        logical_device: fr.vk.Device,
+    ) void {
+        assert(self.handle != .null);
+        assert(self.image_count > 0);
+        assert(self.image_count <= image_count_max);
+
+        destroySemaphores(
+            vk_device,
+            logical_device,
+            self.render_finished[0..@as(usize, self.image_count)],
+        );
+        destroyImageViews(
+            vk_device,
+            logical_device,
+            self.image_views[0..@as(usize, self.image_count)],
+        );
+        vk_device.destroySwapchainKHR(logical_device, self.handle, null);
+        self.* = .{};
+
+        assert(self.handle == .null);
+        assert(self.image_count == 0);
+        assert(self.render_finished[0] == .null);
+    }
+
+    fn imageSlice(self: *const Swapchain) []const fr.vk.Image {
+        assert(self.handle != .null);
+        assert(self.image_count > 0);
+        assert(self.image_count <= image_count_max);
+        return self.images[0..@as(usize, self.image_count)];
+    }
+
+    fn imageViewSlice(self: *const Swapchain) []const fr.vk.ImageView {
+        assert(self.handle != .null);
+        assert(self.image_count > 0);
+        assert(self.image_count <= image_count_max);
+        return self.image_views[0..@as(usize, self.image_count)];
+    }
+
+    fn renderFinishedSlice(self: *const Swapchain) []const fr.vk.Semaphore {
+        assert(self.handle != .null);
+        assert(self.image_count > 0);
+        assert(self.image_count <= image_count_max);
+        return self.render_finished[0..@as(usize, self.image_count)];
+    }
+
+    fn logSummary(self: *const Swapchain) void {
+        assert(self.handle != .null);
+        assert(self.image_count > 0);
+
+        std.log.info(
+            "Swapchain: format={t} ({t}), present_mode={t}, extent={d}x{d}, images={d}",
+            .{
+                self.surface_format.format,
+                self.surface_format.color_space,
+                self.present_mode,
+                self.extent.width,
+                self.extent.height,
+                self.image_count,
+            },
+        );
+    }
+
+    fn create(
+        vk_instance: fr.vk.InstanceWrapper,
+        vk_device: fr.vk.DeviceWrapper,
+        config: Config,
+        old_swapchain: fr.vk.SwapchainKHR,
+    ) InitError!Swapchain {
+        assert(config.surface != .null);
+        assert(config.image_usage.toInt() != 0);
+
+        const surface_support = try SurfaceSupport.query(
+            vk_instance,
+            config.physical_device,
+            config.surface,
+        );
+
+        const capabilities = surface_support.capabilities;
+
+        if (!capabilities.supported_usage_flags.contains(config.image_usage)) {
+            return error.UnsupportedSwapchainImageUsage;
+        }
+        if (capabilities.max_image_array_layers < 1) {
+            return error.UnsupportedSwapchainArrayLayers;
+        }
+
+        const surface_format = chooseSurfaceFormat(surface_support.formatSlice());
+        const present_mode = choosePresentMode(
+            surface_support.presentModeSlice(),
+            config.preferred_present_mode,
+        );
+        const requested_image_count = try chooseImageCount(capabilities);
+        const extent = try chooseExtent(capabilities, config.drawable_size);
+        const composite_alpha = try chooseCompositeAlpha(capabilities.supported_composite_alpha);
+
+        const shared_queue_family = config.graphics_queue_family == config.present_queue_family;
+        const queue_family_indices = [_]u32{
+            config.graphics_queue_family,
+            config.present_queue_family,
+        };
+        const image_sharing_mode: fr.vk.SharingMode = if (shared_queue_family)
+            .exclusive
+        else
+            .concurrent;
+
+        const create_info = fr.vk.SwapchainCreateInfoKHR{
+            .surface = config.surface,
+            .min_image_count = requested_image_count,
+            .image_format = surface_format.format,
+            .image_color_space = surface_format.color_space,
+            .image_extent = extent,
+            .image_array_layers = 1,
+            .image_usage = config.image_usage,
+            .image_sharing_mode = image_sharing_mode,
+            .queue_family_index_count = if (shared_queue_family) 0 else queue_family_indices.len,
+            .p_queue_family_indices = if (shared_queue_family) null else &queue_family_indices,
+            .pre_transform = capabilities.current_transform,
+            .composite_alpha = composite_alpha,
+            .present_mode = present_mode,
+            .clipped = .true,
+            .old_swapchain = old_swapchain,
+        };
+
+        const handle = try vk_device.createSwapchainKHR(
+            config.logical_device,
+            &create_info,
+            null,
+        );
+        errdefer vk_device.destroySwapchainKHR(config.logical_device, handle, null);
+
+        var image_count: u32 = 0;
+        var result = try vk_device.getSwapchainImagesKHR(
+            config.logical_device,
+            handle,
+            &image_count,
+            null,
+        );
+        assert(result == .success);
+        if (image_count == 0) return error.NoSwapchainImages;
+        if (image_count > image_count_max) return error.TooManySwapchainImages;
+
+        var images: [image_count_max]fr.vk.Image = @splat(.null);
+        var image_count_written: u32 = image_count;
+        result = try vk_device.getSwapchainImagesKHR(
+            config.logical_device,
+            handle,
+            &image_count_written,
+            &images,
+        );
+        assert(result == .success);
+        assert(image_count_written == image_count);
+
+        var image_views: [image_count_max]fr.vk.ImageView = @splat(.null);
+        var view_count_created: u32 = 0;
+        errdefer destroyImageViews(
+            vk_device,
+            config.logical_device,
+            image_views[0..@as(usize, view_count_created)],
+        );
+
+        for (0..@as(usize, image_count)) |image_index| {
+            const image = images[image_index];
+            assert(image != .null);
+
+            const view_create_info = fr.vk.ImageViewCreateInfo{
+                .image = image,
+                .view_type = .@"2d",
+                .format = surface_format.format,
+                .components = .{
+                    .r = .identity,
+                    .g = .identity,
+                    .b = .identity,
+                    .a = .identity,
+                },
+                .subresource_range = .{
+                    .aspect_mask = .{ .color = true },
+                    .base_mip_level = 0,
+                    .level_count = 1,
+                    .base_array_layer = 0,
+                    .layer_count = 1,
+                },
+            };
+
+            const view = try vk_device.createImageView(
+                config.logical_device,
+                &view_create_info,
+                null,
+            );
+            assert(view != .null);
+            image_views[image_index] = view;
+            view_count_created += 1;
+        }
+
+        // Index render-finished semaphores per swapchain image so recreation and presentation
+        // never reuse a semaphore that the presentation engine is still waiting on.
+        var render_finished: [image_count_max]fr.vk.Semaphore = @splat(.null);
+        var semaphore_count_created: u32 = 0;
+        errdefer destroySemaphores(
+            vk_device,
+            config.logical_device,
+            render_finished[0..@as(usize, semaphore_count_created)],
+        );
+
+        const semaphore_create_info = fr.vk.SemaphoreCreateInfo{
+            .flags = .{},
+        };
+        for (0..@as(usize, image_count)) |image_index| {
+            const semaphore = try vk_device.createSemaphore(
+                config.logical_device,
+                &semaphore_create_info,
+                null,
+            );
+            assert(semaphore != .null);
+            render_finished[image_index] = semaphore;
+            semaphore_count_created += 1;
+        }
+
+        assert(handle != .null);
+        assert(view_count_created == image_count);
+        assert(semaphore_count_created == image_count);
+        assert(extent.width > 0);
+        assert(extent.height > 0);
+
+        return .{
+            .handle = handle,
+            .surface_format = surface_format,
+            .present_mode = present_mode,
+            .extent = extent,
+            .image_count = image_count,
+            .images = images,
+            .image_views = image_views,
+            .render_finished = render_finished,
+        };
+    }
+
+    fn destroyImageViews(
+        vk_device: fr.vk.DeviceWrapper,
+        logical_device: fr.vk.Device,
+        image_views: []fr.vk.ImageView,
+    ) void {
+        assert(image_views.len <= image_count_max);
+
+        var index: u32 = @intCast(image_views.len);
+        while (index > 0) {
+            index -= 1;
+            const view = image_views[@as(usize, index)];
+            assert(view != .null);
+            vk_device.destroyImageView(logical_device, view, null);
+            image_views[@as(usize, index)] = .null;
+        }
+    }
+
+    fn destroySemaphores(
+        vk_device: fr.vk.DeviceWrapper,
+        logical_device: fr.vk.Device,
+        semaphores: []fr.vk.Semaphore,
+    ) void {
+        assert(semaphores.len <= image_count_max);
+
+        var semaphore_index: u32 = @intCast(semaphores.len);
+        while (semaphore_index > 0) {
+            semaphore_index -= 1;
+            const semaphore = semaphores[@as(usize, semaphore_index)];
+            assert(semaphore != .null);
+            vk_device.destroySemaphore(logical_device, semaphore, null);
+            semaphores[@as(usize, semaphore_index)] = .null;
+            assert(semaphores[@as(usize, semaphore_index)] == .null);
+        }
+    }
+
+    fn chooseSurfaceFormat(
+        surface_formats: []const fr.vk.SurfaceFormatKHR,
+    ) fr.vk.SurfaceFormatKHR {
+        assert(surface_formats.len > 0);
+
+        // Prefer hardware-encoded sRGB output so linear shader math and alpha blending convert
+        // automatically.
+        // TODO(hdr): When adding bloom, SSGI, or emissive HDR lighting, render the scene into an
+        // offscreen `r16g16b16a16_sfloat` color target (`color_attachment` + `sampled`) and
+        // tone-map into the swapchain. Keep `_srgb` for a fragment-shader tone-map + linear UI
+        // pass, or switch to `_unorm` if a compute shader writes directly to the swapchain.
+        var rgba_srgb_fallback: ?fr.vk.SurfaceFormatKHR = null;
+        for (surface_formats) |candidate| {
+            if (candidate.color_space != .srgb_nonlinear_khr) continue;
+            if (candidate.format == .b8g8r8a8_srgb) {
+                return candidate;
+            }
+            if (candidate.format == .r8g8b8a8_srgb and rgba_srgb_fallback == null) {
+                rgba_srgb_fallback = candidate;
+            }
+        }
+        if (rgba_srgb_fallback) |fallback| {
+            assert(fallback.format == .r8g8b8a8_srgb);
+            return fallback;
+        }
+
+        assert(surface_formats[0].format != .undefined);
+        return surface_formats[0];
+    }
+
+    fn choosePresentMode(
+        present_modes: []const fr.vk.PresentModeKHR,
+        preferred_present_mode: fr.vk.PresentModeKHR,
+    ) fr.vk.PresentModeKHR {
+        assert(present_modes.len > 0);
+
+        var fifo_supported = false;
+        for (present_modes) |candidate| {
+            if (candidate == preferred_present_mode) return candidate;
+            if (candidate == .fifo_khr) fifo_supported = true;
+        }
+
+        // The Vulkan specification guarantees FIFO presentation on every swapchain surface.
+        assert(fifo_supported);
+        return .fifo_khr;
+    }
+
+    fn chooseImageCount(
+        capabilities: fr.vk.SurfaceCapabilitiesKHR,
+    ) error{TooManySwapchainImages}!u32 {
+        assert(capabilities.min_image_count > 0);
+        if (capabilities.max_image_count > 0) {
+            assert(capabilities.min_image_count <= capabilities.max_image_count);
+        }
+        if (capabilities.min_image_count > image_count_max) {
+            return error.TooManySwapchainImages;
+        }
+
+        // Request one image beyond the minimum to avoid stalling on the display compositor.
+        var image_count: u32 = capabilities.min_image_count +| 1;
+        if (capabilities.max_image_count > 0) {
+            image_count = @min(image_count, capabilities.max_image_count);
+        }
+        image_count = @min(image_count, image_count_max);
+
+        assert(image_count >= capabilities.min_image_count);
+        assert(image_count <= image_count_max);
+        return image_count;
+    }
+
+    fn chooseExtent(
+        capabilities: fr.vk.SurfaceCapabilitiesKHR,
+        drawable_size: fr.Platform.PixelSize,
+    ) error{ZeroSwapchainExtent}!fr.vk.Extent2D {
+        assert(capabilities.min_image_extent.width <= capabilities.max_image_extent.width);
+        assert(capabilities.min_image_extent.height <= capabilities.max_image_extent.height);
+
+        const special_extent = std.math.maxInt(u32);
+        const current_extent = capabilities.current_extent;
+        const extent: fr.vk.Extent2D = if (current_extent.width != special_extent) blk: {
+            assert(current_extent.height != special_extent);
+            break :blk current_extent;
+        } else .{
+            .width = std.math.clamp(
+                @as(u32, drawable_size.width),
+                capabilities.min_image_extent.width,
+                capabilities.max_image_extent.width,
+            ),
+            .height = std.math.clamp(
+                @as(u32, drawable_size.height),
+                capabilities.min_image_extent.height,
+                capabilities.max_image_extent.height,
+            ),
+        };
+
+        if (extent.width == 0 or extent.height == 0) return error.ZeroSwapchainExtent;
+        assert(extent.width > 0);
+        assert(extent.height > 0);
+        return extent;
+    }
+
+    fn chooseCompositeAlpha(
+        supported: fr.vk.CompositeAlphaFlagsKHR,
+    ) error{UnsupportedCompositeAlpha}!fr.vk.CompositeAlphaFlagsKHR {
+        const candidates = [_]fr.vk.CompositeAlphaFlagsKHR{
+            .{ .opaque_khr = true },
+            .{ .inherit_khr = true },
+            .{ .pre_multiplied_khr = true },
+            .{ .post_multiplied_khr = true },
+        };
+        for (candidates) |candidate| {
+            if (supported.contains(candidate)) {
+                assert(candidate.toInt() != 0);
+                return candidate;
+            }
+        }
+        return error.UnsupportedCompositeAlpha;
+    }
+};
+
+const SelectedDevice = struct {
+    handle: fr.vk.PhysicalDevice,
+    graphics_queue_family: u32,
+    present_queue_family: u32,
+    supports_compute_on_graphics_queue: bool,
+    supports_device_local_host_visible: bool,
+    properties: fr.vk.PhysicalDeviceProperties,
+    driver_properties: fr.vk.PhysicalDeviceDriverProperties,
+    score: u32,
+};
+
+const QueueSelection = struct {
+    graphics_family: u32,
+    present_family: u32,
+    supports_compute: bool,
+};
+
+const required_device_extensions = [_][*:0]const u8{
+    fr.vk.device_extensions.khr_swapchain.name,
+};
+
+fn selectPhysicalDevice(
+    vk_instance: fr.vk.InstanceWrapper,
+    instance: fr.vk.Instance,
+    surface: fr.vk.SurfaceKHR,
+) !SelectedDevice {
+    assert(surface != .null);
+
+    var device_count: u32 = 0;
+    var result = try vk_instance.enumeratePhysicalDevices(instance, &device_count, null);
+    assert(result == .success);
+    if (device_count == 0) return error.NoPhysicalDevicesFound;
+
+    var device_buffer: [16]fr.vk.PhysicalDevice = undefined;
+    if (device_count > device_buffer.len) return error.TooManyPhysicalDevices;
+    var written: u32 = device_count;
+    result = try vk_instance.enumeratePhysicalDevices(instance, &written, &device_buffer);
+    assert(result == .success);
+    assert(written == device_count);
+
+    var best_device: ?SelectedDevice = null;
+    for (device_buffer[0..written]) |physical_device| {
+        const candidate = try evaluatePhysicalDevice(vk_instance, physical_device, surface) orelse
+            continue;
+        if (best_device == null or candidate.score > best_device.?.score) {
+            best_device = candidate;
+        }
+    }
+
+    const selected = best_device orelse return error.NoSuitablePhysicalDevice;
+    assert(selected.score >= 100);
+    return selected;
+}
+
+fn evaluatePhysicalDevice(
+    vk_instance: fr.vk.InstanceWrapper,
+    physical_device: fr.vk.PhysicalDevice,
+    surface: fr.vk.SurfaceKHR,
+) !?SelectedDevice {
+    assert(surface != .null);
+
+    var driver_properties: fr.vk.PhysicalDeviceDriverProperties = .{
+        .driver_id = undefined,
+        .driver_name = undefined,
+        .driver_info = undefined,
+        .conformance_version = undefined,
+    };
+    var properties2: fr.vk.PhysicalDeviceProperties2 = .{
+        .p_next = &driver_properties,
+        .properties = undefined,
+    };
+    vk_instance.getPhysicalDeviceProperties2(physical_device, &properties2);
+
+    const properties = properties2.properties;
+    const device_name = std.mem.sliceTo(&properties.device_name, 0);
+    const driver_name = std.mem.sliceTo(&driver_properties.driver_name, 0);
+    const driver_info = std.mem.sliceTo(&driver_properties.driver_info, 0);
+    const api_version: fr.vk.Version = @bitCast(properties.api_version);
+
+    std.log.info("Candidate GPU [{d}]: {s}", .{ properties.device_id, device_name });
+    std.log.info(
+        "    API: {d}.{d}.{d}, Type: {t}, Driver: {s} ({t}) [{s}]",
+        .{
+            api_version.major,
+            api_version.minor,
+            api_version.patch,
+            properties.device_type,
+            driver_name,
+            driver_properties.driver_id,
+            driver_info,
+        },
+    );
+
+    if (properties.api_version < fr.vk.API_VERSION_1_4.toU32()) {
+        std.log.info("    Skipped: requires Vulkan 1.4 or newer", .{});
+        return null;
+    }
+
+    if (!supportsRequiredVulkan14Features(vk_instance, physical_device)) {
+        std.log.info("    Skipped: missing required Vulkan 1.4 core features", .{});
+        return null;
+    }
+
+    if (!try hasRequiredDeviceExtensions(
+        vk_instance,
+        physical_device,
+        &required_device_extensions,
+    )) {
+        std.log.info("    Skipped: missing required device extensions", .{});
+        return null;
+    }
+
+    const queues = try selectQueueFamilies(vk_instance, physical_device, surface) orelse {
+        std.log.info("    Skipped: missing graphics or present queue family", .{});
+        return null;
+    };
+
+    if (!try hasSwapchainSupport(vk_instance, physical_device, surface)) {
+        std.log.info("    Skipped: swapchain has no surface formats or present modes", .{});
+        return null;
+    }
+
+    const supports_device_local_host_visible = supportsDeviceLocalHostVisibleMemory(
+        vk_instance,
+        physical_device,
+    );
+    const score = scorePhysicalDevice(
+        properties,
+        driver_properties,
+        queues,
+        supports_device_local_host_visible,
+    );
+    std.log.info("    Qualified with score {d}", .{score});
+
+    return .{
+        .handle = physical_device,
+        .graphics_queue_family = queues.graphics_family,
+        .present_queue_family = queues.present_family,
+        .supports_compute_on_graphics_queue = queues.supports_compute,
+        .supports_device_local_host_visible = supports_device_local_host_visible,
+        .properties = properties,
+        .driver_properties = driver_properties,
+        .score = score,
+    };
+}
+
+fn supportsRequiredVulkan14Features(
+    vk_instance: fr.vk.InstanceWrapper,
+    physical_device: fr.vk.PhysicalDevice,
+) bool {
+    var features_14: fr.vk.PhysicalDeviceVulkan14Features = .{};
+    var features_13: fr.vk.PhysicalDeviceVulkan13Features = .{ .p_next = &features_14 };
+    var features_12: fr.vk.PhysicalDeviceVulkan12Features = .{ .p_next = &features_13 };
+    var features2: fr.vk.PhysicalDeviceFeatures2 = .{
+        .p_next = &features_12,
+        .features = .{},
+    };
+    vk_instance.getPhysicalDeviceFeatures2(physical_device, &features2);
+
+    const has_scalar_block_layout = features_12.scalar_block_layout == .true;
+    const has_dynamic_rendering = features_13.dynamic_rendering == .true;
+    const has_synchronization_2 = features_13.synchronization_2 == .true;
+    const has_push_descriptor = features_14.push_descriptor == .true;
+    std.log.debug(
+        "    Vulkan 1.4 features: scalar_block_layout={}, dynamic_rendering={}, " ++
+            "synchronization_2={}, push_descriptor={}",
+        .{
+            has_scalar_block_layout,
+            has_dynamic_rendering,
+            has_synchronization_2,
+            has_push_descriptor,
+        },
+    );
+
+    return has_scalar_block_layout and
+        has_dynamic_rendering and
+        has_synchronization_2 and
+        has_push_descriptor;
+}
+
+fn hasRequiredDeviceExtensions(
+    vk_instance: fr.vk.InstanceWrapper,
+    physical_device: fr.vk.PhysicalDevice,
+    requested_extensions: []const [*:0]const u8,
+) !bool {
+    assert(requested_extensions.len > 0);
+
+    var extension_count: u32 = 0;
+    var result = try vk_instance.enumerateDeviceExtensionProperties(
+        physical_device,
+        null,
+        &extension_count,
+        null,
+    );
+    assert(result == .success);
+
+    // Desktop Vulkan drivers routinely expose 200+ device extensions.
+    var extension_buffer: [512]fr.vk.ExtensionProperties = undefined;
+    if (extension_count > extension_buffer.len) return error.TooManyDeviceExtensions;
+    var written: u32 = extension_count;
+    result = try vk_instance.enumerateDeviceExtensionProperties(
+        physical_device,
+        null,
+        &written,
+        &extension_buffer,
+    );
+    assert(result == .success);
+    assert(written == extension_count);
+
+    const available_extensions = extension_buffer[0..written];
+    search: for (requested_extensions) |requested_name| {
+        const requested_slice = std.mem.sliceTo(requested_name, 0);
+        for (available_extensions) |available| {
+            const available_slice = std.mem.sliceTo(&available.extension_name, 0);
+            if (std.mem.eql(u8, requested_slice, available_slice)) {
+                continue :search;
+            }
+        }
+        std.log.debug("    Missing device extension: {s}", .{requested_slice});
+        return false;
+    }
+
+    return true;
+}
+
+fn selectQueueFamilies(
+    vk_instance: fr.vk.InstanceWrapper,
+    physical_device: fr.vk.PhysicalDevice,
+    surface: fr.vk.SurfaceKHR,
+) !?QueueSelection {
+    assert(surface != .null);
+
+    var family_count: u32 = 0;
+    vk_instance.getPhysicalDeviceQueueFamilyProperties(physical_device, &family_count, null);
+    if (family_count == 0) return null;
+
+    var family_buffer: [32]fr.vk.QueueFamilyProperties = undefined;
+    if (family_count > family_buffer.len) return error.TooManyQueueFamilies;
+    var written: u32 = family_count;
+    vk_instance.getPhysicalDeviceQueueFamilyProperties(
+        physical_device,
+        &written,
+        &family_buffer,
+    );
+    assert(written == family_count);
+
+    // Prefer a single family that handles graphics, present, and compute so swapchain images
+    // stay in exclusive sharing mode with no queue-family ownership transfers.
+    var combined_family: ?u32 = null;
+    var combined_has_compute = false;
+    var fallback_graphics: ?u32 = null;
+    var fallback_present: ?u32 = null;
+
+    for (family_buffer[0..written], 0..) |family, index| {
+        const family_index: u32 = @intCast(index);
+        if (family.queue_count == 0) continue;
+
+        const has_graphics = family.queue_flags.graphics;
+        const has_compute = family.queue_flags.compute;
+        const has_transfer = family.queue_flags.transfer;
+        const has_present = (try vk_instance.getPhysicalDeviceSurfaceSupportKHR(
+            physical_device,
+            family_index,
+            surface,
+        )) == .true;
+
+        std.log.debug(
+            "    Queue family[{d}]: count={d} graphics={} compute={} transfer={} present={}",
+            .{
+                family_index,
+                family.queue_count,
+                has_graphics,
+                has_compute,
+                has_transfer,
+                has_present,
+            },
+        );
+
+        if (has_graphics and has_present) {
+            if (combined_family == null or (has_compute and !combined_has_compute)) {
+                combined_family = family_index;
+                combined_has_compute = has_compute;
+            }
+        }
+        if (has_graphics and fallback_graphics == null) {
+            fallback_graphics = family_index;
+        }
+        if (has_present and fallback_present == null) {
+            fallback_present = family_index;
+        }
+    }
+
+    if (combined_family) |family_index| {
+        return .{
+            .graphics_family = family_index,
+            .present_family = family_index,
+            .supports_compute = combined_has_compute,
+        };
+    }
+
+    if (fallback_graphics) |graphics_family| {
+        if (fallback_present) |present_family| {
+            return .{
+                .graphics_family = graphics_family,
+                .present_family = present_family,
+                .supports_compute = family_buffer[graphics_family].queue_flags.compute,
+            };
+        }
+    }
+
+    return null;
+}
+
+fn hasSwapchainSupport(
+    vk_instance: fr.vk.InstanceWrapper,
+    physical_device: fr.vk.PhysicalDevice,
+    surface: fr.vk.SurfaceKHR,
+) !bool {
+    assert(surface != .null);
+
+    var format_count: u32 = 0;
+    var result = try vk_instance.getPhysicalDeviceSurfaceFormatsKHR(
+        physical_device,
+        surface,
+        &format_count,
+        null,
+    );
+    assert(result == .success);
+    if (format_count == 0) return false;
+
+    var present_mode_count: u32 = 0;
+    result = try vk_instance.getPhysicalDeviceSurfacePresentModesKHR(
+        physical_device,
+        surface,
+        &present_mode_count,
+        null,
+    );
+    assert(result == .success);
+    return present_mode_count > 0;
+}
+
+fn supportsDeviceLocalHostVisibleMemory(
+    vk_instance: fr.vk.InstanceWrapper,
+    physical_device: fr.vk.PhysicalDevice,
+) bool {
+    const memory_properties = vk_instance.getPhysicalDeviceMemoryProperties(physical_device);
+    assert(memory_properties.memory_type_count <= memory_properties.memory_types.len);
+
+    for (memory_properties.memory_types[0..memory_properties.memory_type_count]) |memory_type| {
+        if (memory_type.property_flags.device_local and memory_type.property_flags.host_visible) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn scorePhysicalDevice(
+    properties: fr.vk.PhysicalDeviceProperties,
+    driver_properties: fr.vk.PhysicalDeviceDriverProperties,
+    queues: QueueSelection,
+    supports_device_local_host_visible: bool,
+) u32 {
+    var score: u32 = 100;
+
+    // Prefer discrete GPUs on desktop multi-GPU systems without rejecting Apple Silicon or iGPUs.
+    score += switch (properties.device_type) {
+        .discrete_gpu => 1000,
+        .integrated_gpu => 200,
+        .virtual_gpu => 50,
+        .cpu => 10,
+        else => 0,
+    };
+
+    // On Apple Silicon, prefer the conformant KosmicKrisp driver when both ICDs are exposed.
+    if (builtin.os.tag == .macos and driver_properties.driver_id == .mesa_kosmickrisp) {
+        score += 500;
+    }
+
+    if (queues.graphics_family == queues.present_family) score += 100;
+    if (queues.supports_compute) score += 50;
+    if (supports_device_local_host_visible) score += 25;
+
+    assert(score >= 100);
+    return score;
+}
+
+fn logSelectedDevice(selected: SelectedDevice) void {
+    const device_name = std.mem.sliceTo(&selected.properties.device_name, 0);
+    const driver_name = std.mem.sliceTo(&selected.driver_properties.driver_name, 0);
+    const shared_queue = selected.graphics_queue_family == selected.present_queue_family;
+
+    std.log.info(
+        "Selected GPU: {s} ({s}, score={d})",
+        .{ device_name, driver_name, selected.score },
+    );
+    std.log.info(
+        "    Queues: graphics={d}, present={d} (shared={}), compute_on_graphics={}",
+        .{
+            selected.graphics_queue_family,
+            selected.present_queue_family,
+            shared_queue,
+            selected.supports_compute_on_graphics_queue,
+        },
+    );
+    std.log.info(
+        "    Memory: device_local_host_visible={}",
+        .{selected.supports_device_local_host_visible},
+    );
 }
 
 fn debugUtilsMessengerCallbackEXT(
@@ -167,11 +1356,53 @@ fn debugUtilsMessengerCallbackEXT(
     return .false;
 }
 
+const ValidateRequestedLayerAndExtensionError =
+    fr.vk.BaseWrapper.EnumerateInstanceExtensionPropertiesError ||
+    fr.vk.BaseWrapper.EnumerateInstanceLayerPropertiesError;
+
+fn validateRequestedLayersAndExtensions(
+    vk_base: fr.vk.BaseWrapper,
+    requested_layers: []const [*:0]const u8,
+    requested_extensions: []const [*:0]const u8,
+) ValidateRequestedLayerAndExtensionError!bool {
+    var buffer_layers: [64]fr.vk.LayerProperties = undefined;
+    const layers = try enumerateLayers(vk_base, &buffer_layers);
+
+    search: for (requested_layers) |layer_name| {
+        for (layers) |layer| {
+            const name: []const u8 = std.mem.sliceTo(&layer.layer_name, 0);
+            if (std.mem.eql(u8, std.mem.sliceTo(layer_name, 0), name)) {
+                std.log.debug("Layer found: {s}", .{name});
+                continue :search;
+            }
+        }
+        std.log.err("Could not find Layer: {s}", .{layer_name});
+        return false;
+    }
+
+    var buffer_extensions: [64]fr.vk.ExtensionProperties = undefined;
+    const extensions = try enumerateExtensions(vk_base, null, &buffer_extensions);
+
+    search: for (requested_extensions) |extension_name| {
+        for (extensions) |extension| {
+            const name: []const u8 = std.mem.sliceTo(&extension.extension_name, 0);
+            if (std.mem.eql(u8, std.mem.sliceTo(extension_name, 0), name)) {
+                std.log.debug("Extension found: {s}", .{name});
+                continue :search;
+            }
+        }
+        std.log.err("Could not find extension: {s}", .{extension_name});
+        return false;
+    }
+
+    return true;
+}
+
 fn enumerateExtensions(
     vk_base: fr.vk.BaseWrapper,
     name: ?[*:0]const u8,
     extensions: []fr.vk.ExtensionProperties,
-) ![]fr.vk.ExtensionProperties {
+) fr.vk.BaseWrapper.EnumerateInstanceExtensionPropertiesError![]fr.vk.ExtensionProperties {
     var count: u32 = 0;
     var result = try vk_base.enumerateInstanceExtensionProperties(name, &count, null);
     std.debug.assert(result == .success);
@@ -190,7 +1421,7 @@ fn enumerateExtensions(
 fn enumerateLayers(
     vk_base: fr.vk.BaseWrapper,
     layers: []fr.vk.LayerProperties,
-) ![]fr.vk.LayerProperties {
+) fr.vk.BaseWrapper.EnumerateInstanceLayerPropertiesError![]fr.vk.LayerProperties {
     var count: u32 = 0;
     var result = try vk_base.enumerateInstanceLayerProperties(&count, null);
     std.debug.assert(result == .success);

@@ -200,6 +200,7 @@ fn addPlatformDependencies(b: *std.Build, module: *std.Build.Module) !void {
     module.linkFramework("AppKit", .{});
     module.linkFramework("CoreGraphics", .{});
     module.linkFramework("CoreFoundation", .{});
+    module.linkFramework("QuartzCore", .{});
 }
 
 fn addAudioDependencies(b: *std.Build, module: *std.Build.Module) !void {

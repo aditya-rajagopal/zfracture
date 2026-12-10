@@ -31,6 +31,7 @@ pub const State = struct {
     window: Object = undefined,
     view: Object = undefined,
     delegate: Object = undefined,
+    metal_layer: Object = .{ .value = null },
     bitmap_context: c.CGContextRef = null,
     event_storage: [2][1024]Event = undefined,
     event_lists: [2]std.ArrayList(Event) = undefined,
@@ -255,6 +256,11 @@ pub const State = struct {
         }
 
         self.window.msgSend(void, "close", .{});
+        if (self.metal_layer.value != null) {
+            self.view.msgSend(void, "setLayer:", .{nil});
+            self.metal_layer.release();
+            self.metal_layer = .{ .value = null };
+        }
         self.window.release();
         self.view.release();
         self.delegate.release();
@@ -383,6 +389,32 @@ pub const State = struct {
         const hide_cursor = focused and self.application.msgSend(bool, "isActive", .{});
         self.applyCursorHidden(hide_cursor);
         return point;
+    }
+
+    pub const NativeSurfaceError = error{FailedToCreateMetalLayer};
+
+    pub fn nativeSurface(self: *Self) NativeSurfaceError!Platform.NativeSurface {
+        if (self.metal_layer.value == null) {
+            // 1. Look up the CAMetalLayer class from QuartzCore.
+            const layer_class = objc.getClass("CAMetalLayer") orelse
+                return error.FailedToCreateMetalLayer;
+
+            // 2. Allocate + initialize it. `alloc` gives us +1 ownership (we must `.release()` it).
+            const layer = layer_class.msgSend(Object, "alloc", .{}).msgSend(Object, "init", .{});
+            if (layer.value == null) return error.FailedToCreateMetalLayer;
+
+            // 3. Match Retina pixel density (CGFloat == f64 on 64-bit macOS).
+            const scale = self.window.msgSend(c.CGFloat, "backingScaleFactor", .{});
+            layer.msgSend(void, "setContentsScale:", .{scale});
+
+            // 4. Attach to FractureView in Apple's required layer-hosting order:
+            //    setLayer FIRST, then setWantsLayer(true).
+            self.view.msgSend(void, "setLayer:", .{layer});
+            self.view.msgSend(void, "setWantsLayer:", .{true});
+
+            self.metal_layer = layer;
+        }
+        return .{ .metal_layer = @ptrCast(self.metal_layer.value.?) };
     }
 };
 
