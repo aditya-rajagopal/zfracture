@@ -17,10 +17,15 @@ pub fn build(b: *std.Build) !void {
 
     // ====================================== Shader Compile =======================/
 
-    // const shader_compiler = b.dependency("shader_compiler", .{
-    //     .target = b.graph.host,
-    //     .optimize = .fast,
-    // }).artifact("shader_compiler");
+    const triangle_shader_file = compileSlangShader(
+        b,
+        optimize,
+        b.path("assets/shaders/triangle.slang"),
+        "triangle.spv",
+    );
+    const triangle_shader_module = b.createModule(.{
+        .root_source_file = triangle_shader_file,
+    });
 
     // ================================== MODULES ==================================/
     // Bake in the build runner so edits to an example can reuse the prepared atlas.
@@ -70,6 +75,9 @@ pub fn build(b: *std.Build) !void {
                 .{ .name = "fracture", .module = fracture },
             },
         });
+        if (std.mem.eql(u8, example, "gpu")) {
+            entrypoint.addImport("triangle_shader", triangle_shader_module);
+        }
 
         const exe = b.addExecutable(.{
             .name = example,
@@ -218,21 +226,32 @@ fn addAudioDependencies(b: *std.Build, module: *std.Build.Module) !void {
     module.linkFramework("AudioToolbox", .{});
 }
 
-// fn compile_shader(
-//     b: *std.Build,
-//     optimize: std.lang.Optimize,
-//     shader_compiler: *std.Build.Step.Compile,
-//     src: std.Build.LazyPath,
-//     out_name: []const u8,
-// ) std.Build.LazyPath {
-//     const artifact = b.addRunArtifact(shader_compiler);
-//     artifact.addArgs(&.{ "--target", "Vulkan-1.3" });
-//     switch (optimize) {
-//         .debug => artifact.addArgs(&.{"--robust-access"}),
-//         .safe => artifact.addArgs(&.{ "--optimize-perf", "--robust-access" }),
-//         .fast => artifact.addArgs(&.{"--optimize-perf"}),
-//         .small => artifact.addArgs(&.{ "--optimize-perf", "--optimize-small" }),
-//     }
-//     artifact.addFileArg(src);
-//     return artifact.addOutputFileArg(out_name);
-// }
+fn compileSlangShader(
+    b: *std.Build,
+    optimize: std.lang.Optimize,
+    source: std.Build.LazyPath,
+    output_name: []const u8,
+) std.Build.LazyPath {
+    std.debug.assert(output_name.len > 0);
+    std.debug.assert(std.mem.endsWith(u8, output_name, ".spv"));
+
+    // Preserve entry-point names so vertex and fragment stages share one SPIR-V module,
+    // and match Vulkan 1.4 scalar block layout to Zig `extern struct` alignment.
+    const command = b.addSystemCommand(&.{
+        "slangc",
+        "-target",
+        "spirv",
+        "-profile",
+        "spirv_1_6",
+        "-emit-spirv-directly",
+        "-fvk-use-entrypoint-name",
+        "-fvk-use-scalar-layout",
+    });
+    switch (optimize) {
+        .debug => command.addArgs(&.{ "-O0", "-g" }),
+        .safe, .fast, .small => command.addArg("-O3"),
+    }
+    command.addFileArg(source);
+    command.addArg("-o");
+    return command.addOutputFileArg(output_name);
+}

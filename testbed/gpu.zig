@@ -136,9 +136,15 @@ pub fn main(init: std.process.Init) !void {
         .p_next = &features_13,
         .scalar_block_layout = .true,
     };
+    // Slang lowers HLSL `SV_VertexID` / `SV_InstanceID` using SPIR-V `BaseVertex` / `BaseInstance`
+    // (`DrawParameters`), which requires `shader_draw_parameters` to be enabled on the device.
+    var features_11: fr.vk.PhysicalDeviceVulkan11Features = .{
+        .p_next = &features_12,
+        .shader_draw_parameters = .true,
+    };
 
     const logical_device_create_info = fr.vk.DeviceCreateInfo{
-        .p_next = &features_12,
+        .p_next = &features_11,
         .flags = .{},
         .queue_create_info_count = queue_count,
         .p_queue_create_infos = &queue_create_infos,
@@ -185,6 +191,13 @@ pub fn main(init: std.process.Init) !void {
     var swapchain = try Swapchain.init(vk_instance, vk_device, swapchain_config);
     defer swapchain.deinit(vk_device, logical_device);
 
+    var triangle_pipeline = try TrianglePipeline.init(
+        vk_device,
+        logical_device,
+        swapchain.surface_format.format,
+    );
+    defer triangle_pipeline.deinit(vk_device, logical_device);
+
     var frames = try FrameSync.initAll(
         vk_device,
         logical_device,
@@ -192,7 +205,8 @@ pub fn main(init: std.process.Init) !void {
     );
     defer FrameSync.deinitAll(vk_device, logical_device, &frames);
 
-    // Drain in-flight GPU submissions before destroying frame sync objects or the swapchain.
+    // Drain in-flight GPU submissions before destroying frame sync objects, pipelines, or the
+    // swapchain.
     defer vk_device.deviceWaitIdle(logical_device) catch |err| {
         std.log.err("vkDeviceWaitIdle failed during teardown: {t}", .{err});
     };
@@ -251,20 +265,26 @@ pub fn main(init: std.process.Init) !void {
                 }
                 continue;
             }
+            if (swapchain.surface_format.format != triangle_pipeline.color_format) {
+                return error.SwapchainFormatChanged;
+            }
             last_drawable_size = drawable_size;
             swapchain_needs_recreate = false;
         }
 
         const elapsed_ns = animation_start.durationTo(frame_start).nanoseconds;
-        const clear_color = animatedClearColor(elapsed_ns);
-        const frame_result = try renderClearFrame(
+        // const clear_color = animatedClearColor(elapsed_ns);
+        const push_constants = trianglePushConstants(elapsed_ns, swapchain.extent);
+        const frame_result = try renderTriangleFrame(
             vk_device,
             logical_device,
             graphics_queue,
             present_queue,
             &swapchain,
+            &triangle_pipeline,
             &frames[@as(usize, frame_index)],
-            clear_color,
+            [_]f32{ 0.1, 0.1, 0.1, 1.0 }, //clear_color,
+            push_constants,
         );
         switch (frame_result) {
             .ok => {},
@@ -309,6 +329,186 @@ const AltKeyState = struct {
             }
         }
         return action;
+    }
+};
+
+const triangle_shader_bytes align(@alignOf(u32)) = @embedFile("triangle_shader").*;
+const triangle_vertex_count: u32 = 3;
+const push_constant_size_max: u32 = 128;
+
+const TrianglePushConstants = extern struct {
+    angle_radians: f32,
+    aspect_ratio: f32,
+};
+
+comptime {
+    assert(triangle_shader_bytes.len > 0);
+    assert(triangle_shader_bytes.len % @sizeOf(u32) == 0);
+    assert(@sizeOf(TrianglePushConstants) == 8);
+    assert(@sizeOf(TrianglePushConstants) <= push_constant_size_max);
+}
+
+const TrianglePipeline = struct {
+    layout: fr.vk.PipelineLayout = .null,
+    handle: fr.vk.Pipeline = .null,
+    color_format: fr.vk.Format = .undefined,
+
+    const InitError =
+        fr.vk.DeviceWrapper.CreateShaderModuleError ||
+        fr.vk.DeviceWrapper.CreatePipelineLayoutError ||
+        fr.vk.DeviceWrapper.CreateGraphicsPipelinesError;
+
+    fn init(
+        vk_device: fr.vk.DeviceWrapper,
+        logical_device: fr.vk.Device,
+        color_format: fr.vk.Format,
+    ) InitError!TrianglePipeline {
+        assert(color_format != .undefined);
+        assert(triangle_shader_bytes.len % @sizeOf(u32) == 0);
+
+        const shader_module = try vk_device.createShaderModule(logical_device, &.{
+            .code_size = triangle_shader_bytes.len,
+            .p_code = @ptrCast(&triangle_shader_bytes),
+        }, null);
+        // Pipeline creation compiles the SPIR-V into device machine code; the module is no
+        // longer needed once the pipeline exists.
+        defer vk_device.destroyShaderModule(logical_device, shader_module, null);
+
+        const push_constant_ranges = [_]fr.vk.PushConstantRange{.{
+            .stage_flags = .{ .vertex = true },
+            .offset = 0,
+            .size = @sizeOf(TrianglePushConstants),
+        }};
+        const layout = try vk_device.createPipelineLayout(logical_device, &.{
+            .push_constant_range_count = push_constant_ranges.len,
+            .p_push_constant_ranges = &push_constant_ranges,
+        }, null);
+        errdefer vk_device.destroyPipelineLayout(logical_device, layout, null);
+
+        const shader_stages = [_]fr.vk.PipelineShaderStageCreateInfo{
+            .{
+                .stage = .{ .vertex = true },
+                .module = shader_module,
+                .p_name = "vertexMain",
+            },
+            .{
+                .stage = .{ .fragment = true },
+                .module = shader_module,
+                .p_name = "fragmentMain",
+            },
+        };
+
+        // Vertex positions and colors are pulled from `SV_VertexID` inside the vertex shader.
+        const vertex_input_state = fr.vk.PipelineVertexInputStateCreateInfo{};
+        const input_assembly_state = fr.vk.PipelineInputAssemblyStateCreateInfo{
+            .topology = .triangle_list,
+            .primitive_restart_enable = .false,
+        };
+        const viewport_state = fr.vk.PipelineViewportStateCreateInfo{
+            .viewport_count = 1,
+            .scissor_count = 1,
+        };
+        const rasterization_state = fr.vk.PipelineRasterizationStateCreateInfo{
+            .depth_clamp_enable = .false,
+            .rasterizer_discard_enable = .false,
+            .polygon_mode = .fill,
+            .cull_mode = .{ .back = true },
+            .front_face = .clockwise,
+            .depth_bias_enable = .false,
+            .depth_bias_constant_factor = 0.0,
+            .depth_bias_clamp = 0.0,
+            .depth_bias_slope_factor = 0.0,
+            .line_width = 1.0,
+        };
+        const multisample_state = fr.vk.PipelineMultisampleStateCreateInfo{
+            .rasterization_samples = .{ .@"1" = true },
+            .sample_shading_enable = .false,
+            .min_sample_shading = 1.0,
+            .alpha_to_coverage_enable = .false,
+            .alpha_to_one_enable = .false,
+        };
+        const color_blend_attachments = [_]fr.vk.PipelineColorBlendAttachmentState{.{
+            .blend_enable = .false,
+            .src_color_blend_factor = .one,
+            .dst_color_blend_factor = .zero,
+            .color_blend_op = .add,
+            .src_alpha_blend_factor = .one,
+            .dst_alpha_blend_factor = .zero,
+            .alpha_blend_op = .add,
+            .color_write_mask = .{ .r = true, .g = true, .b = true, .a = true },
+        }};
+        const color_blend_state = fr.vk.PipelineColorBlendStateCreateInfo{
+            .logic_op_enable = .false,
+            .logic_op = .copy,
+            .attachment_count = color_blend_attachments.len,
+            .p_attachments = &color_blend_attachments,
+            .blend_constants = .{ 0.0, 0.0, 0.0, 0.0 },
+        };
+        // Keep viewport and scissor dynamic so window resizes never rebuild the pipeline.
+        const dynamic_states = [_]fr.vk.DynamicState{ .viewport, .scissor };
+        const dynamic_state = fr.vk.PipelineDynamicStateCreateInfo{
+            .dynamic_state_count = dynamic_states.len,
+            .p_dynamic_states = &dynamic_states,
+        };
+        const color_attachment_formats = [_]fr.vk.Format{color_format};
+        const rendering_info = fr.vk.PipelineRenderingCreateInfo{
+            .view_mask = 0,
+            .color_attachment_count = color_attachment_formats.len,
+            .p_color_attachment_formats = &color_attachment_formats,
+            .depth_attachment_format = .undefined,
+            .stencil_attachment_format = .undefined,
+        };
+
+        const create_infos = [_]fr.vk.GraphicsPipelineCreateInfo{.{
+            .p_next = &rendering_info,
+            .stage_count = shader_stages.len,
+            .p_stages = &shader_stages,
+            .p_vertex_input_state = &vertex_input_state,
+            .p_input_assembly_state = &input_assembly_state,
+            .p_viewport_state = &viewport_state,
+            .p_rasterization_state = &rasterization_state,
+            .p_multisample_state = &multisample_state,
+            .p_color_blend_state = &color_blend_state,
+            .p_dynamic_state = &dynamic_state,
+            .layout = layout,
+            .render_pass = .null,
+            .subpass = 0,
+            .base_pipeline_handle = .null,
+            .base_pipeline_index = -1,
+        }};
+        var pipelines = [_]fr.vk.Pipeline{.null};
+        const result = try vk_device.createGraphicsPipelines(
+            logical_device,
+            .null,
+            &create_infos,
+            null,
+            &pipelines,
+        );
+        assert(result == .success);
+        assert(layout != .null);
+        assert(pipelines[0] != .null);
+
+        return .{
+            .layout = layout,
+            .handle = pipelines[0],
+            .color_format = color_format,
+        };
+    }
+
+    fn deinit(
+        self: *TrianglePipeline,
+        vk_device: fr.vk.DeviceWrapper,
+        logical_device: fr.vk.Device,
+    ) void {
+        assert(self.handle != .null);
+        assert(self.layout != .null);
+
+        vk_device.destroyPipeline(logical_device, self.handle, null);
+        vk_device.destroyPipelineLayout(logical_device, self.layout, null);
+        self.* = .{};
+
+        assert(self.handle == .null);
+        assert(self.layout == .null);
     }
 };
 
@@ -358,6 +558,24 @@ fn animatedClearColor(elapsed_ns: i96) [4]f32 {
     return color;
 }
 
+fn trianglePushConstants(elapsed_ns: i96, extent: fr.vk.Extent2D) TrianglePushConstants {
+    assert(elapsed_ns >= 0);
+    assert(extent.width > 0);
+    assert(extent.height > 0);
+
+    const rotation_period_ns: i96 = std.time.ns_per_s;
+    const phase_ns = @mod(elapsed_ns, rotation_period_ns);
+    const angle_radians: f32 = (@as(f32, @floatFromInt(phase_ns)) /
+        @as(f32, @floatFromInt(rotation_period_ns))) * std.math.tau;
+    const aspect_ratio: f32 = @as(f32, @floatFromInt(extent.width)) /
+        @as(f32, @floatFromInt(extent.height));
+
+    return .{
+        .angle_radians = angle_radians,
+        .aspect_ratio = aspect_ratio,
+    };
+}
+
 fn recreateSwapchain(
     vk_instance: fr.vk.InstanceWrapper,
     vk_device: fr.vk.DeviceWrapper,
@@ -383,17 +601,22 @@ fn recreateSwapchain(
     return true;
 }
 
-fn renderClearFrame(
+fn renderTriangleFrame(
     vk_device: fr.vk.DeviceWrapper,
     logical_device: fr.vk.Device,
     graphics_queue: fr.vk.Queue,
     present_queue: fr.vk.Queue,
     swapchain: *const Swapchain,
+    triangle_pipeline: *const TrianglePipeline,
     frame: *const FrameSync,
     clear_color: [4]f32,
+    push_constants: TrianglePushConstants,
 ) !FrameResult {
     assert(swapchain.handle != .null);
     assert(swapchain.image_count > 0);
+    assert(swapchain.surface_format.format == triangle_pipeline.color_format);
+    assert(triangle_pipeline.handle != .null);
+    assert(triangle_pipeline.layout != .null);
     assert(frame.command_pool != .null);
     assert(frame.image_available != .null);
     assert(frame.in_flight_fence != .null);
@@ -429,13 +652,15 @@ fn renderClearFrame(
     const swapchain_image_view = swapchain.imageViewSlice()[image_index];
     const render_finished = swapchain.renderFinishedSlice()[image_index];
 
-    try recordClearCommands(
+    try recordTriangleCommands(
         vk_device,
         frame.command_buffer,
         swapchain_image,
         swapchain_image_view,
         swapchain.extent,
+        triangle_pipeline,
         clear_color,
+        push_constants,
     );
 
     const wait_semaphores = [_]fr.vk.SemaphoreSubmitInfo{.{
@@ -492,18 +717,22 @@ fn renderClearFrame(
     return .ok;
 }
 
-fn recordClearCommands(
+fn recordTriangleCommands(
     vk_device: fr.vk.DeviceWrapper,
     command_buffer: fr.vk.CommandBuffer,
     image: fr.vk.Image,
     image_view: fr.vk.ImageView,
     extent: fr.vk.Extent2D,
+    triangle_pipeline: *const TrianglePipeline,
     clear_color: [4]f32,
+    push_constants: TrianglePushConstants,
 ) !void {
     assert(image != .null);
     assert(image_view != .null);
     assert(extent.width > 0);
     assert(extent.height > 0);
+    assert(triangle_pipeline.handle != .null);
+    assert(triangle_pipeline.layout != .null);
 
     try vk_device.beginCommandBuffer(command_buffer, &.{
         .flags = .{ .one_time_submit = true },
@@ -548,6 +777,32 @@ fn recordClearCommands(
         .color_attachment_count = color_attachments.len,
         .p_color_attachments = &color_attachments,
     });
+
+    const viewport = fr.vk.Viewport{
+        .x = 0.0,
+        .y = 0.0,
+        .width = @floatFromInt(extent.width),
+        .height = @floatFromInt(extent.height),
+        .min_depth = 0.0,
+        .max_depth = 1.0,
+    };
+    const scissor = fr.vk.Rect2D{
+        .offset = .{ .x = 0, .y = 0 },
+        .extent = extent,
+    };
+    vk_device.cmdBindPipeline(command_buffer, .graphics, triangle_pipeline.handle);
+    vk_device.cmdSetViewport(command_buffer, 0, &.{viewport});
+    vk_device.cmdSetScissor(command_buffer, 0, &.{scissor});
+    vk_device.cmdPushConstants(
+        command_buffer,
+        triangle_pipeline.layout,
+        .{ .vertex = true },
+        0,
+        @sizeOf(TrianglePushConstants),
+        &push_constants,
+    );
+    vk_device.cmdDraw(command_buffer, triangle_vertex_count, 1, 0, 0);
+
     vk_device.cmdEndRendering(command_buffer);
 
     // NOTE(adi): Everything before this barrier must finish the `color_attachment_output` stage
@@ -1481,20 +1736,23 @@ fn supportsRequiredVulkan14Features(
     var features_14: fr.vk.PhysicalDeviceVulkan14Features = .{};
     var features_13: fr.vk.PhysicalDeviceVulkan13Features = .{ .p_next = &features_14 };
     var features_12: fr.vk.PhysicalDeviceVulkan12Features = .{ .p_next = &features_13 };
+    var features_11: fr.vk.PhysicalDeviceVulkan11Features = .{ .p_next = &features_12 };
     var features2: fr.vk.PhysicalDeviceFeatures2 = .{
-        .p_next = &features_12,
+        .p_next = &features_11,
         .features = .{},
     };
     vk_instance.getPhysicalDeviceFeatures2(physical_device, &features2);
 
+    const has_shader_draw_parameters = features_11.shader_draw_parameters == .true;
     const has_scalar_block_layout = features_12.scalar_block_layout == .true;
     const has_dynamic_rendering = features_13.dynamic_rendering == .true;
     const has_synchronization_2 = features_13.synchronization_2 == .true;
     const has_push_descriptor = features_14.push_descriptor == .true;
     std.log.debug(
-        "    Vulkan 1.4 features: scalar_block_layout={}, dynamic_rendering={}, " ++
-            "synchronization_2={}, push_descriptor={}",
+        "    Vulkan 1.4 features: shader_draw_parameters={}, scalar_block_layout={}, " ++
+            "dynamic_rendering={}, synchronization_2={}, push_descriptor={}",
         .{
+            has_shader_draw_parameters,
             has_scalar_block_layout,
             has_dynamic_rendering,
             has_synchronization_2,
@@ -1502,7 +1760,8 @@ fn supportsRequiredVulkan14Features(
         },
     );
 
-    return has_scalar_block_layout and
+    return has_shader_draw_parameters and
+        has_scalar_block_layout and
         has_dynamic_rendering and
         has_synchronization_2 and
         has_push_descriptor;
