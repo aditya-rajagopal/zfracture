@@ -5,7 +5,7 @@ const builtin = @import("builtin");
 const fr = @import("fracture");
 
 pub fn main(init: std.process.Init) !void {
-    _ = init;
+    const io = init.io;
 
     var platform: fr.Platform = .empty;
     try platform.init(.{ .title = "GPU testbed", .width = 1280, .height = 720 });
@@ -165,15 +165,13 @@ pub fn main(init: std.process.Init) !void {
         selected_device.graphics_queue_family,
         0,
     );
-    _ = graphics_queue;
     const present_queue = vk_device.getDeviceQueue(
         logical_device,
         selected_device.present_queue_family,
         0,
     );
-    _ = present_queue;
 
-    var swapchain = try Swapchain.init(vk_instance, vk_device, .{
+    const swapchain_config: Swapchain.Config = .{
         .physical_device = selected_device.handle,
         .logical_device = logical_device,
         .surface = surface,
@@ -182,7 +180,9 @@ pub fn main(init: std.process.Init) !void {
         .drawable_size = platform.drawableSize(),
         .preferred_present_mode = .fifo_khr,
         .image_usage = .{ .color_attachment = true },
-    });
+    };
+
+    var swapchain = try Swapchain.init(vk_instance, vk_device, swapchain_config);
     defer swapchain.deinit(vk_device, logical_device);
 
     var frames = try FrameSync.initAll(
@@ -192,12 +192,421 @@ pub fn main(init: std.process.Init) !void {
     );
     defer FrameSync.deinitAll(vk_device, logical_device, &frames);
 
-    swapchain.logSummary();
-    platform.showWindow();
-
     // Drain in-flight GPU submissions before destroying frame sync objects or the swapchain.
     defer vk_device.deviceWaitIdle(logical_device) catch |err| {
         std.log.err("vkDeviceWaitIdle failed during teardown: {t}", .{err});
+    };
+
+    swapchain.logSummary();
+    platform.setCursorHidden(false);
+    platform.showWindow();
+
+    const animation_start = std.Io.Clock.awake.now(io);
+    const minimized_poll_duration: std.Io.Duration = .fromNanoseconds(
+        @divTrunc(std.time.ns_per_s, 60),
+    );
+    var alt_keys: AltKeyState = .{};
+    var last_drawable_size = platform.drawableSize();
+    var frame_index: u32 = 0;
+    var swapchain_needs_recreate = false;
+
+    while (true) {
+        const frame_start = std.Io.Clock.awake.now(io);
+        const status = platform.pollEvents();
+        const events = platform.takeEvents();
+        if (status.quit_requested) break;
+
+        const input = alt_keys.processEvents(events);
+        if (input.quit) break;
+        if (input.toggle_fullscreen) {
+            platform.toggleFullscreen();
+            swapchain_needs_recreate = true;
+        }
+
+        const drawable_size = platform.drawableSize();
+        if (drawable_size.width == 0 or drawable_size.height == 0) {
+            // The window is minimized or collapsed; wait for restore without busy-spinning.
+            swapchain_needs_recreate = true;
+            last_drawable_size = drawable_size;
+            if (!try paceMinimizedFrame(&platform, io, frame_start, minimized_poll_duration)) {
+                break;
+            }
+            continue;
+        }
+
+        const drawable_resized = drawable_size.width != last_drawable_size.width or
+            drawable_size.height != last_drawable_size.height;
+        if (swapchain_needs_recreate or drawable_resized) {
+            const recreated = try recreateSwapchain(
+                vk_instance,
+                vk_device,
+                &swapchain,
+                swapchain_config,
+                drawable_size,
+            );
+            if (!recreated) {
+                swapchain_needs_recreate = true;
+                if (!try paceMinimizedFrame(&platform, io, frame_start, minimized_poll_duration)) {
+                    break;
+                }
+                continue;
+            }
+            last_drawable_size = drawable_size;
+            swapchain_needs_recreate = false;
+        }
+
+        const elapsed_ns = animation_start.durationTo(frame_start).nanoseconds;
+        const clear_color = animatedClearColor(elapsed_ns);
+        const frame_result = try renderClearFrame(
+            vk_device,
+            logical_device,
+            graphics_queue,
+            present_queue,
+            &swapchain,
+            &frames[@as(usize, frame_index)],
+            clear_color,
+        );
+        switch (frame_result) {
+            .ok => {},
+            .recreate_swapchain => swapchain_needs_recreate = true,
+        }
+
+        frame_index = (frame_index + 1) % FrameSync.count_max;
+    }
+}
+
+const AltKeyState = struct {
+    left_alt: bool = false,
+    right_alt: bool = false,
+
+    const InputAction = struct {
+        quit: bool = false,
+        toggle_fullscreen: bool = false,
+    };
+
+    fn processEvents(self: *AltKeyState, events: []const fr.event.Event) InputAction {
+        var action: InputAction = .{};
+        for (events) |event| {
+            switch (event) {
+                .key_pressed, .key_repeat, .key_released => |key| {
+                    const key_down = event != .key_released;
+                    switch (key) {
+                        .lalt => self.left_alt = key_down,
+                        .ralt => self.right_alt = key_down,
+                        .escape => {
+                            if (event == .key_pressed) action.quit = true;
+                        },
+                        .enter => {
+                            if (event == .key_pressed and (self.left_alt or self.right_alt)) {
+                                action.toggle_fullscreen = true;
+                            }
+                        },
+                        else => {},
+                    }
+                },
+                .reset_keyboard, .reset_all => self.* = .{},
+                else => {},
+            }
+        }
+        return action;
+    }
+};
+
+const FrameResult = enum {
+    ok,
+    recreate_swapchain,
+};
+
+const ColorBarrierTransition = struct {
+    source_stage_mask: fr.vk.PipelineStageFlags2,
+    source_access_mask: fr.vk.AccessFlags2,
+    target_stage_mask: fr.vk.PipelineStageFlags2,
+    target_access_mask: fr.vk.AccessFlags2,
+    old_layout: fr.vk.ImageLayout,
+    new_layout: fr.vk.ImageLayout,
+};
+
+fn paceMinimizedFrame(
+    platform: *fr.Platform,
+    io: std.Io,
+    frame_start: std.Io.Timestamp,
+    duration: std.Io.Duration,
+) !bool {
+    assert(duration.nanoseconds > 0);
+    platform.paceFrame(io, frame_start, duration) catch |err| switch (err) {
+        error.Canceled => return false,
+        else => return err,
+    };
+    return true;
+}
+
+fn animatedClearColor(elapsed_ns: i96) [4]f32 {
+    assert(elapsed_ns >= 0);
+
+    const animation_period_ns: i96 = 8 * std.time.ns_per_s;
+    const phase_ns = @mod(elapsed_ns, animation_period_ns);
+
+    const phase_radians = (@as(f32, @floatFromInt(phase_ns)) /
+        @as(f32, @floatFromInt(animation_period_ns))) * std.math.tau;
+
+    // Keep linear RGB values in [0.04, 0.28] so hardware sRGB output stays smooth and comfortable.
+    const red = 0.16 + 0.12 * @sin(phase_radians);
+    const green = 0.16 + 0.12 * @sin(phase_radians + std.math.tau / 3.0);
+    const blue = 0.16 + 0.12 * @sin(phase_radians + 2.0 * std.math.tau / 3.0);
+    const color = [4]f32{ red, green, blue, 1.0 };
+
+    return color;
+}
+
+fn recreateSwapchain(
+    vk_instance: fr.vk.InstanceWrapper,
+    vk_device: fr.vk.DeviceWrapper,
+    swapchain: *Swapchain,
+    base_config: Swapchain.Config,
+    drawable_size: fr.Platform.PixelSize,
+) !bool {
+    assert(swapchain.handle != .null);
+    assert(drawable_size.width > 0);
+    assert(drawable_size.height > 0);
+
+    try vk_device.deviceWaitIdle(base_config.logical_device);
+
+    var config = base_config;
+    config.drawable_size = drawable_size;
+    swapchain.recreate(vk_instance, vk_device, config) catch |err| switch (err) {
+        error.ZeroSwapchainExtent => return false,
+        else => return err,
+    };
+
+    swapchain.logSummary();
+    assert(swapchain.handle != .null);
+    return true;
+}
+
+fn renderClearFrame(
+    vk_device: fr.vk.DeviceWrapper,
+    logical_device: fr.vk.Device,
+    graphics_queue: fr.vk.Queue,
+    present_queue: fr.vk.Queue,
+    swapchain: *const Swapchain,
+    frame: *const FrameSync,
+    clear_color: [4]f32,
+) !FrameResult {
+    assert(swapchain.handle != .null);
+    assert(swapchain.image_count > 0);
+    assert(frame.command_pool != .null);
+    assert(frame.image_available != .null);
+    assert(frame.in_flight_fence != .null);
+
+    const fence_wait = try vk_device.waitForFences(
+        logical_device,
+        &.{frame.in_flight_fence},
+        .true,
+        std.math.maxInt(u64),
+    );
+    assert(fence_wait == .success);
+
+    // Acquire before resetting the fence: returning early on OutOfDateKHR must leave the fence
+    // signaled so the next frame does not deadlock in waitForFences.
+    const acquire = vk_device.acquireNextImageKHR(
+        logical_device,
+        swapchain.handle,
+        std.math.maxInt(u64),
+        frame.image_available,
+        .null,
+    ) catch |err| switch (err) {
+        error.OutOfDateKHR => return .recreate_swapchain,
+        else => return err,
+    };
+    assert(acquire.result == .success or acquire.result == .suboptimal_khr);
+    assert(acquire.image_index < swapchain.image_count);
+
+    try vk_device.resetFences(logical_device, &.{frame.in_flight_fence});
+    try vk_device.resetCommandPool(logical_device, frame.command_pool, .{});
+
+    const image_index: usize = @intCast(acquire.image_index);
+    const swapchain_image = swapchain.imageSlice()[image_index];
+    const swapchain_image_view = swapchain.imageViewSlice()[image_index];
+    const render_finished = swapchain.renderFinishedSlice()[image_index];
+
+    try recordClearCommands(
+        vk_device,
+        frame.command_buffer,
+        swapchain_image,
+        swapchain_image_view,
+        swapchain.extent,
+        clear_color,
+    );
+
+    const wait_semaphores = [_]fr.vk.SemaphoreSubmitInfo{.{
+        .semaphore = frame.image_available,
+        .value = 0,
+        .stage_mask = .{ .color_attachment_output = true },
+        .device_index = 0,
+    }};
+    const command_buffer_infos = [_]fr.vk.CommandBufferSubmitInfo{.{
+        .command_buffer = frame.command_buffer,
+        .device_mask = 0,
+    }};
+    // Signal at all_commands so the final present-layout barrier (target_stage = none) completes
+    // before the presentation engine reads the swapchain image.
+    const signal_semaphores = [_]fr.vk.SemaphoreSubmitInfo{.{
+        .semaphore = render_finished,
+        .value = 0,
+        .stage_mask = .{ .all_commands = true },
+        .device_index = 0,
+    }};
+    const submit_info = fr.vk.SubmitInfo2{
+        .wait_semaphore_info_count = wait_semaphores.len,
+        .p_wait_semaphore_infos = &wait_semaphores,
+        .command_buffer_info_count = command_buffer_infos.len,
+        .p_command_buffer_infos = &command_buffer_infos,
+        .signal_semaphore_info_count = signal_semaphores.len,
+        .p_signal_semaphore_infos = &signal_semaphores,
+    };
+    try vk_device.queueSubmit2(graphics_queue, &.{submit_info}, frame.in_flight_fence);
+
+    const present_wait_semaphores = [_]fr.vk.Semaphore{render_finished};
+    const swapchains = [_]fr.vk.SwapchainKHR{swapchain.handle};
+    const image_indices = [_]u32{acquire.image_index};
+    const present_info = fr.vk.PresentInfoKHR{
+        .wait_semaphore_count = present_wait_semaphores.len,
+        .p_wait_semaphores = &present_wait_semaphores,
+        .swapchain_count = swapchains.len,
+        .p_swapchains = &swapchains,
+        .p_image_indices = &image_indices,
+        .p_results = null,
+    };
+    const present_result = vk_device.queuePresentKHR(
+        present_queue,
+        &present_info,
+    ) catch |err| switch (err) {
+        error.OutOfDateKHR => return .recreate_swapchain,
+        else => return err,
+    };
+    assert(present_result == .success or present_result == .suboptimal_khr);
+
+    if (acquire.result == .suboptimal_khr or present_result == .suboptimal_khr) {
+        return .recreate_swapchain;
+    }
+    return .ok;
+}
+
+fn recordClearCommands(
+    vk_device: fr.vk.DeviceWrapper,
+    command_buffer: fr.vk.CommandBuffer,
+    image: fr.vk.Image,
+    image_view: fr.vk.ImageView,
+    extent: fr.vk.Extent2D,
+    clear_color: [4]f32,
+) !void {
+    assert(image != .null);
+    assert(image_view != .null);
+    assert(extent.width > 0);
+    assert(extent.height > 0);
+
+    try vk_device.beginCommandBuffer(command_buffer, &.{
+        .flags = .{ .one_time_submit = true },
+    });
+
+    // NOTE(adi): Everything before this layout change (from whatever to a layout optimal for
+    // writing the colour attachment) must finish the `color_attachment_output` stage. This
+    // effectively waits for the image to be available, because `acquireNextImageKHR` signals
+    // `image_available` and `queueSubmit2` waits on it at `color_attachment_output`. Everything
+    // after this barrier must not start `color_attachment_output` until this layout transition
+    // finishes, and `target_access_mask` tells the GPU to invalidate the colour attachment cache.
+    const to_color_barriers = [_]fr.vk.ImageMemoryBarrier2{makeColorImageBarrier(image, .{
+        .source_stage_mask = .{ .color_attachment_output = true },
+        .source_access_mask = .{},
+        .target_stage_mask = .{ .color_attachment_output = true },
+        .target_access_mask = .{ .color_attachment_write = true },
+        .old_layout = .undefined,
+        .new_layout = .color_attachment_optimal,
+    })};
+    vk_device.cmdPipelineBarrier2(command_buffer, &.{
+        .image_memory_barrier_count = to_color_barriers.len,
+        .p_image_memory_barriers = &to_color_barriers,
+    });
+
+    const color_attachments = [_]fr.vk.RenderingAttachmentInfo{.{
+        .image_view = image_view,
+        .image_layout = .color_attachment_optimal,
+        .resolve_mode = .{},
+        .resolve_image_view = .null,
+        .resolve_image_layout = .undefined,
+        .load_op = .clear,
+        .store_op = .store,
+        .clear_value = .{ .color = .{ .float_32 = clear_color } },
+    }};
+    vk_device.cmdBeginRendering(command_buffer, &.{
+        .render_area = .{
+            .offset = .{ .x = 0, .y = 0 },
+            .extent = extent,
+        },
+        .layer_count = 1,
+        .view_mask = 0,
+        .color_attachment_count = color_attachments.len,
+        .p_color_attachments = &color_attachments,
+    });
+    vk_device.cmdEndRendering(command_buffer);
+
+    // NOTE(adi): Everything before this barrier must finish the `color_attachment_output` stage
+    // and flush the colour attachment cache before transitioning to a presentable layout. The
+    // `target` masks are empty because no later command in this buffer touches the image;
+    // `render_finished` (`.all_commands`) ensures the transition completes before presentation.
+    const to_present_barriers = [_]fr.vk.ImageMemoryBarrier2{makeColorImageBarrier(image, .{
+        .source_stage_mask = .{ .color_attachment_output = true },
+        .source_access_mask = .{ .color_attachment_write = true },
+        .target_stage_mask = .{},
+        .target_access_mask = .{},
+        .old_layout = .color_attachment_optimal,
+        .new_layout = .present_src_khr,
+    })};
+    vk_device.cmdPipelineBarrier2(command_buffer, &.{
+        .image_memory_barrier_count = to_present_barriers.len,
+        .p_image_memory_barriers = &to_present_barriers,
+    });
+
+    try vk_device.endCommandBuffer(command_buffer);
+}
+
+// @NOTE(adi): Vulkan Synchronization2 barrier mental model:
+// 1. A barrier orders pipeline stages and syncs caches; for images it can also change layout
+//    (how pixel memory is stored). Buffer barriers have no layout change.
+// 2. `source_stage_mask`: commands recorded BEFORE this barrier must finish these stages before
+//    commands recorded AFTER this barrier can enter `target_stage_mask`.
+// 3. `target_stage_mask`: commands AFTER this barrier must not start these stages until
+//    `source_stage_mask`, cache sync, and any layout transition finish (earlier stages like
+//    `vertex_shader` can still run ahead if not included).
+// 4. `source_access_mask`: which dirty writes to flush (commit) to GPU memory before the layout
+//    change / next consumer (e.g., `transfer_write` after a copy, or `color_attachment_write`
+//    before presenting). Empty when nothing prior wrote to the resource.
+// 5. `target_access_mask`: which caches to invalidate before later commands read or write the
+//    resource (e.g., `shader_sampled_read` for textures, `color_attachment_write` for rendering).
+fn makeColorImageBarrier(
+    image: fr.vk.Image,
+    transition: ColorBarrierTransition,
+) fr.vk.ImageMemoryBarrier2 {
+    assert(image != .null);
+    assert(transition.old_layout != transition.new_layout);
+
+    return .{
+        .src_stage_mask = transition.source_stage_mask,
+        .src_access_mask = transition.source_access_mask,
+        .dst_stage_mask = transition.target_stage_mask,
+        .dst_access_mask = transition.target_access_mask,
+        .old_layout = transition.old_layout,
+        .new_layout = transition.new_layout,
+        .src_queue_family_index = fr.vk.QUEUE_FAMILY_IGNORED,
+        .dst_queue_family_index = fr.vk.QUEUE_FAMILY_IGNORED,
+        .image = image,
+        .subresource_range = .{
+            .aspect_mask = .{ .color = true },
+            .base_mip_level = 0,
+            .level_count = 1,
+            .base_array_layer = 0,
+            .layer_count = 1,
+        },
     };
 }
 
