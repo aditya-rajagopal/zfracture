@@ -177,6 +177,8 @@ pub fn main(init: std.process.Init) !void {
         0,
     );
 
+    const memory_properties = vk_instance.getPhysicalDeviceMemoryProperties(selected_device.handle);
+
     const swapchain_config: Swapchain.Config = .{
         .physical_device = selected_device.handle,
         .logical_device = logical_device,
@@ -191,36 +193,54 @@ pub fn main(init: std.process.Init) !void {
     var swapchain = try Swapchain.init(vk_instance, vk_device, swapchain_config);
     defer swapchain.deinit(vk_device, logical_device);
 
-    var triangle_pipeline = try TrianglePipeline.init(
+    var quad_pipeline = try QuadPipeline.init(
         vk_device,
         logical_device,
         swapchain.surface_format.format,
     );
-    defer triangle_pipeline.deinit(vk_device, logical_device);
+    defer quad_pipeline.deinit(vk_device, logical_device);
 
     var frames = try FrameSync.initAll(
         vk_device,
         logical_device,
         selected_device.graphics_queue_family,
+        memory_properties,
     );
     defer FrameSync.deinitAll(vk_device, logical_device, &frames);
 
-    // Drain in-flight GPU submissions before destroying frame sync objects, pipelines, or the
-    // swapchain.
+    // Drain in-flight GPU submissions before destroying frame sync objects, buffers, pipelines,
+    // or the swapchain.
     defer vk_device.deviceWaitIdle(logical_device) catch |err| {
         std.log.err("vkDeviceWaitIdle failed during teardown: {t}", .{err});
     };
 
+    const gpa = std.heap.page_allocator;
+    const frontend_commands = try std.ArrayList(fr.Renderer.Command).initCapacity(
+        gpa,
+        frontend_command_count_max,
+    );
+    var command_buffer: fr.Renderer.CommandBuffer = .{ .commands = frontend_commands };
+    defer command_buffer.commands.deinit(gpa);
+
     swapchain.logSummary();
+    frames[0].quad_buffer.logSummary("Per-frame quad SSBO");
+    std.log.info(
+        "Controls: ESDF pan camera, scroll wheel zoom, Alt+Enter fullscreen, Esc quit",
+        .{},
+    );
     platform.setCursorHidden(false);
     platform.showWindow();
 
-    const animation_start = std.Io.Clock.awake.now(io);
     const minimized_poll_duration: std.Io.Duration = .fromNanoseconds(
         @divTrunc(std.time.ns_per_s, 60),
     );
-    var alt_keys: AltKeyState = .{};
+    const stats_log_interval_ns: i96 = @divTrunc(std.time.ns_per_s, 2);
+    var input_state: CameraInput = .{};
+    var camera: WorldCamera = .{};
     var last_drawable_size = platform.drawableSize();
+    var last_frame_timestamp = std.Io.Clock.awake.now(io);
+    var last_stats_log_timestamp = last_frame_timestamp;
+    var last_logged_quad_count: u32 = std.math.maxInt(u32);
     var frame_index: u32 = 0;
     var swapchain_needs_recreate = false;
 
@@ -230,12 +250,23 @@ pub fn main(init: std.process.Init) !void {
         const events = platform.takeEvents();
         if (status.quit_requested) break;
 
-        const input = alt_keys.processEvents(events);
+        const now = std.Io.Clock.awake.now(io);
+        const delta_time_seconds: f32 = if (status.blocking_interaction_ended) 0.0 else blk: {
+            const elapsed_ns = last_frame_timestamp.durationTo(now).nanoseconds;
+            assert(elapsed_ns >= 0);
+            const raw_seconds: f32 = @as(f32, @floatFromInt(elapsed_ns)) /
+                @as(f32, @floatFromInt(std.time.ns_per_s));
+            break :blk std.math.clamp(raw_seconds, 0.0, 0.1);
+        };
+        last_frame_timestamp = now;
+
+        const input = input_state.processEvents(events);
         if (input.quit) break;
         if (input.toggle_fullscreen) {
             platform.toggleFullscreen();
             swapchain_needs_recreate = true;
         }
+        camera.update(input_state, input.scroll_steps, delta_time_seconds);
 
         const drawable_size = platform.drawableSize();
         if (drawable_size.width == 0 or drawable_size.height == 0) {
@@ -265,29 +296,49 @@ pub fn main(init: std.process.Init) !void {
                 }
                 continue;
             }
-            if (swapchain.surface_format.format != triangle_pipeline.color_format) {
+            if (swapchain.surface_format.format != quad_pipeline.color_format) {
                 return error.SwapchainFormatChanged;
             }
             last_drawable_size = drawable_size;
             swapchain_needs_recreate = false;
         }
 
-        const elapsed_ns = animation_start.durationTo(frame_start).nanoseconds;
-        // const clear_color = animatedClearColor(elapsed_ns);
-        const push_constants = trianglePushConstants(elapsed_ns, swapchain.extent);
-        const frame_result = try renderTriangleFrame(
+        const scene_stats = try recordCheckerboardScene(
+            &command_buffer,
+            swapchain.extent,
+            camera,
+        );
+        const frame_outcome = try renderQuadFrame(
             vk_device,
             logical_device,
             graphics_queue,
             present_queue,
             &swapchain,
-            &triangle_pipeline,
+            &quad_pipeline,
             &frames[@as(usize, frame_index)],
-            [_]f32{ 0.1, 0.1, 0.1, 1.0 }, //clear_color,
-            push_constants,
+            &command_buffer,
         );
-        switch (frame_result) {
-            .ok => {},
+        switch (frame_outcome.result) {
+            .ok => {
+                const stats_due = last_stats_log_timestamp.durationTo(now).nanoseconds >=
+                    stats_log_interval_ns;
+                if (frame_outcome.quad_count != last_logged_quad_count and
+                    (last_logged_quad_count == std.math.maxInt(u32) or stats_due))
+                {
+                    const pixels_per_tile: f32 = 1.0 / camera.meters_per_pixel;
+                    std.log.info(
+                        "Quads drawn: {d} (visible_tiles={d}, {d:.1} px/tile, capped={})",
+                        .{
+                            frame_outcome.quad_count,
+                            scene_stats.visible_tile_count,
+                            pixels_per_tile,
+                            scene_stats.capped,
+                        },
+                    );
+                    last_logged_quad_count = frame_outcome.quad_count;
+                    last_stats_log_timestamp = now;
+                }
+            },
             .recreate_swapchain => swapchain_needs_recreate = true,
         }
 
@@ -295,16 +346,21 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-const AltKeyState = struct {
+const CameraInput = struct {
     left_alt: bool = false,
     right_alt: bool = false,
+    move_up: bool = false,
+    move_down: bool = false,
+    move_left: bool = false,
+    move_right: bool = false,
 
     const InputAction = struct {
         quit: bool = false,
         toggle_fullscreen: bool = false,
+        scroll_steps: i32 = 0,
     };
 
-    fn processEvents(self: *AltKeyState, events: []const fr.event.Event) InputAction {
+    fn processEvents(self: *CameraInput, events: []const fr.event.Event) InputAction {
         var action: InputAction = .{};
         for (events) |event| {
             switch (event) {
@@ -313,6 +369,10 @@ const AltKeyState = struct {
                     switch (key) {
                         .lalt => self.left_alt = key_down,
                         .ralt => self.right_alt = key_down,
+                        .e => self.move_up = key_down,
+                        .d => self.move_down = key_down,
+                        .s => self.move_left = key_down,
+                        .f => self.move_right = key_down,
                         .escape => {
                             if (event == .key_pressed) action.quit = true;
                         },
@@ -324,6 +384,9 @@ const AltKeyState = struct {
                         else => {},
                     }
                 },
+                .mouse_scroll => |scroll| {
+                    action.scroll_steps +|= @as(i32, scroll.value);
+                },
                 .reset_keyboard, .reset_all => self.* = .{},
                 else => {},
             }
@@ -332,29 +395,284 @@ const AltKeyState = struct {
     }
 };
 
-const triangle_shader_bytes align(@alignOf(u32)) = @embedFile("triangle_shader").*;
-const triangle_vertex_count: u32 = 3;
-const push_constant_size_max: u32 = 128;
+const WorldCamera = struct {
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+    // Start at 64 pixels per 1-meter checkerboard tile (~20 x 12 tiles at 1280x720).
+    meters_per_pixel: f32 = 1.0 / 64.0,
 
-const TrianglePushConstants = extern struct {
-    angle_radians: f32,
-    aspect_ratio: f32,
+    const meters_per_pixel_min: f32 = 1.0 / 256.0;
+    const meters_per_pixel_max: f32 = 1.0;
+    const pan_speed_pixels_per_second: f32 = 600.0;
+    const zoom_factor_per_step: f32 = 1.15;
+    const coordinate_limit: f32 = 1_000_000.0;
+
+    fn update(
+        self: *WorldCamera,
+        input: CameraInput,
+        scroll_steps: i32,
+        delta_time_seconds: f32,
+    ) void {
+        assert(std.math.isFinite(delta_time_seconds));
+        assert(delta_time_seconds >= 0.0);
+
+        if (scroll_steps != 0) {
+            // Positive scroll moves forward (zoom in -> smaller meters_per_pixel).
+            const clamped_steps = std.math.clamp(scroll_steps, -64, 64);
+            const zoom_multiplier = std.math.pow(
+                f32,
+                zoom_factor_per_step,
+                @as(f32, @floatFromInt(-clamped_steps)),
+            );
+            const next_scale = self.meters_per_pixel * zoom_multiplier;
+            assert(std.math.isFinite(next_scale));
+            self.meters_per_pixel = std.math.clamp(
+                next_scale,
+                meters_per_pixel_min,
+                meters_per_pixel_max,
+            );
+        }
+
+        const axis_x: f32 = @as(f32, if (input.move_right) 1.0 else 0.0) -
+            @as(f32, if (input.move_left) 1.0 else 0.0);
+        const axis_y: f32 = @as(f32, if (input.move_down) 1.0 else 0.0) -
+            @as(f32, if (input.move_up) 1.0 else 0.0);
+
+        if (axis_x != 0.0 or axis_y != 0.0) {
+            const length = @sqrt(axis_x * axis_x + axis_y * axis_y);
+            assert(length > 0.0);
+            const distance_meters = pan_speed_pixels_per_second *
+                self.meters_per_pixel *
+                delta_time_seconds;
+            const next_x = self.x + (axis_x / length) * distance_meters;
+            const next_y = self.y + (axis_y / length) * distance_meters;
+            assert(std.math.isFinite(next_x));
+            assert(std.math.isFinite(next_y));
+            self.x = std.math.clamp(next_x, -coordinate_limit, coordinate_limit);
+            self.y = std.math.clamp(next_y, -coordinate_limit, coordinate_limit);
+        }
+
+        assert(self.meters_per_pixel >= meters_per_pixel_min);
+        assert(self.meters_per_pixel <= meters_per_pixel_max);
+    }
+
+    fn view(self: WorldCamera) fr.Renderer.View {
+        return .{
+            .meters_per_pixel = self.meters_per_pixel,
+            .camera_x = self.x,
+            .camera_y = self.y,
+            .viewport = null,
+        };
+    }
 };
 
+const SceneStats = struct {
+    visible_tile_count: u64,
+    capped: bool,
+};
+
+const quad_shader_bytes align(@alignOf(u32)) = @embedFile("quad_shader").*;
+const quad_vertex_count: u32 = 6;
+const quad_count_max: u32 = 131_072;
+const frontend_command_count_max: u32 = quad_count_max + 256;
+const push_constant_size_max: u32 = 128;
+
+// Scalar-layout match for `struct GpuQuad` in `assets/shaders/quad.slang`.
+const GpuQuad = extern struct {
+    origin_x: f32,
+    origin_y: f32,
+    width: f32,
+    height: f32,
+    right_x: f32,
+    right_y: f32,
+    color_r: f32,
+    color_g: f32,
+    color_b: f32,
+    color_a: f32,
+};
+
+// Scalar-layout match for `struct QuadPushConstants` in `assets/shaders/quad.slang`.
+const QuadPushConstants = extern struct {
+    camera_x: f32,
+    camera_y: f32,
+    meters_per_pixel: f32,
+    viewport_center_x: f32,
+    viewport_center_y: f32,
+    framebuffer_width: f32,
+    framebuffer_height: f32,
+    first_quad: u32,
+};
+
+const quad_buffer_size_bytes: fr.vk.DeviceSize = @as(fr.vk.DeviceSize, quad_count_max) *
+    @sizeOf(GpuQuad);
+
 comptime {
-    assert(triangle_shader_bytes.len > 0);
-    assert(triangle_shader_bytes.len % @sizeOf(u32) == 0);
-    assert(@sizeOf(TrianglePushConstants) == 8);
-    assert(@sizeOf(TrianglePushConstants) <= push_constant_size_max);
+    assert(quad_shader_bytes.len > 0);
+    assert(quad_shader_bytes.len % @sizeOf(u32) == 0);
+    assert(@sizeOf(GpuQuad) == 40);
+    assert(@sizeOf(QuadPushConstants) == 32);
+    assert(@sizeOf(QuadPushConstants) <= push_constant_size_max);
+    assert(quad_buffer_size_bytes > 0);
 }
 
-const TrianglePipeline = struct {
+const HostBuffer = struct {
+    handle: fr.vk.Buffer = .null,
+    memory: fr.vk.DeviceMemory = .null,
+    size_bytes: fr.vk.DeviceSize = 0,
+    mapped: ?[*]u8 = null,
+    memory_type_index: u32 = 0,
+    is_device_local: bool = false,
+
+    const InitError =
+        error{ NoSuitableMemoryType, FailedToMapBufferMemory } ||
+        fr.vk.DeviceWrapper.CreateBufferError ||
+        fr.vk.DeviceWrapper.AllocateMemoryError ||
+        fr.vk.DeviceWrapper.BindBufferMemoryError ||
+        fr.vk.DeviceWrapper.MapMemoryError;
+
+    const MemoryChoice = struct {
+        index: u32,
+        is_device_local: bool,
+    };
+
+    /// Allocates a persistently mapped host-visible coherent buffer for per-frame dynamic uploads.
+    /// Prefers `device_local | host_visible | host_coherent` (Apple Silicon unified memory and
+    /// desktop ReBAR) to avoid redundant staging copies on data rewritten every frame.
+    fn init(
+        vk_device: fr.vk.DeviceWrapper,
+        logical_device: fr.vk.Device,
+        memory_properties: fr.vk.PhysicalDeviceMemoryProperties,
+        size_bytes: fr.vk.DeviceSize,
+        usage: fr.vk.BufferUsageFlags,
+    ) InitError!HostBuffer {
+        assert(size_bytes > 0);
+        assert(usage.toInt() != 0);
+
+        const handle = try vk_device.createBuffer(logical_device, &.{
+            .size = size_bytes,
+            .usage = usage,
+            .sharing_mode = .exclusive,
+        }, null);
+        errdefer vk_device.destroyBuffer(logical_device, handle, null);
+        assert(handle != .null);
+
+        const requirements = vk_device.getBufferMemoryRequirements(logical_device, handle);
+        assert(requirements.size >= size_bytes);
+        assert(requirements.memory_type_bits != 0);
+
+        const memory_choice = try findHostVisibleMemoryType(
+            memory_properties,
+            requirements.memory_type_bits,
+        );
+        const memory = try vk_device.allocateMemory(logical_device, &.{
+            .allocation_size = requirements.size,
+            .memory_type_index = memory_choice.index,
+        }, null);
+        errdefer vk_device.freeMemory(logical_device, memory, null);
+        assert(memory != .null);
+
+        try vk_device.bindBufferMemory(logical_device, handle, memory, 0);
+
+        const mapped_raw = try vk_device.mapMemory(logical_device, memory, 0, size_bytes, .{});
+        const mapped: [*]u8 = @ptrCast(mapped_raw orelse return error.FailedToMapBufferMemory);
+
+        return .{
+            .handle = handle,
+            .memory = memory,
+            .size_bytes = size_bytes,
+            .mapped = mapped,
+            .memory_type_index = memory_choice.index,
+            .is_device_local = memory_choice.is_device_local,
+        };
+    }
+
+    fn deinit(
+        self: *HostBuffer,
+        vk_device: fr.vk.DeviceWrapper,
+        logical_device: fr.vk.Device,
+    ) void {
+        assert(self.handle != .null);
+        assert(self.memory != .null);
+        assert(self.mapped != null);
+
+        vk_device.unmapMemory(logical_device, self.memory);
+        vk_device.destroyBuffer(logical_device, self.handle, null);
+        vk_device.freeMemory(logical_device, self.memory, null);
+        self.* = .{};
+
+        assert(self.handle == .null);
+        assert(self.memory == .null);
+    }
+
+    fn mappedSlice(self: *const HostBuffer, comptime T: type, count: u32) []T {
+        assert(self.handle != .null);
+        assert(self.mapped != null);
+        assert(@as(fr.vk.DeviceSize, count) * @sizeOf(T) <= self.size_bytes);
+
+        const raw_bytes = self.mapped.?;
+        assert(@intFromPtr(raw_bytes) % @alignOf(T) == 0);
+        const typed: [*]T = @ptrCast(@alignCast(raw_bytes));
+        return typed[0..@as(usize, count)];
+    }
+
+    fn logSummary(self: *const HostBuffer, label: []const u8) void {
+        assert(self.handle != .null);
+        assert(self.size_bytes > 0);
+        const size_kib = @divCeil(self.size_bytes, 1024);
+        std.log.info(
+            "{s}: {d} KiB (memory_type={d}, device_local={})",
+            .{ label, size_kib, self.memory_type_index, self.is_device_local },
+        );
+    }
+
+    fn findHostVisibleMemoryType(
+        memory_properties: fr.vk.PhysicalDeviceMemoryProperties,
+        memory_type_bits: u32,
+    ) error{NoSuitableMemoryType}!MemoryChoice {
+        assert(memory_properties.memory_type_count <= memory_properties.memory_types.len);
+        assert(memory_type_bits != 0);
+
+        const preferred: fr.vk.MemoryPropertyFlags = .{
+            .device_local = true,
+            .host_visible = true,
+            .host_coherent = true,
+        };
+        const required: fr.vk.MemoryPropertyFlags = .{
+            .host_visible = true,
+            .host_coherent = true,
+        };
+
+        var fallback_index: ?u32 = null;
+        for (0..@as(usize, memory_properties.memory_type_count)) |index| {
+            const type_index: u32 = @intCast(index);
+            const bit_mask = @as(u32, 1) << @as(u5, @intCast(type_index));
+            if ((memory_type_bits & bit_mask) == 0) continue;
+
+            const flags = memory_properties.memory_types[index].property_flags;
+            if (flags.contains(preferred)) {
+                return .{ .index = type_index, .is_device_local = true };
+            }
+            if (flags.contains(required) and fallback_index == null) {
+                fallback_index = type_index;
+            }
+        }
+
+        if (fallback_index) |index| {
+            return .{ .index = index, .is_device_local = false };
+        }
+        return error.NoSuitableMemoryType;
+    }
+};
+
+const QuadPipeline = struct {
+    descriptor_set_layout: fr.vk.DescriptorSetLayout = .null,
     layout: fr.vk.PipelineLayout = .null,
     handle: fr.vk.Pipeline = .null,
     color_format: fr.vk.Format = .undefined,
 
     const InitError =
         fr.vk.DeviceWrapper.CreateShaderModuleError ||
+        fr.vk.DeviceWrapper.CreateDescriptorSetLayoutError ||
         fr.vk.DeviceWrapper.CreatePipelineLayoutError ||
         fr.vk.DeviceWrapper.CreateGraphicsPipelinesError;
 
@@ -362,28 +680,48 @@ const TrianglePipeline = struct {
         vk_device: fr.vk.DeviceWrapper,
         logical_device: fr.vk.Device,
         color_format: fr.vk.Format,
-    ) InitError!TrianglePipeline {
+    ) InitError!QuadPipeline {
         assert(color_format != .undefined);
-        assert(triangle_shader_bytes.len % @sizeOf(u32) == 0);
+        assert(quad_shader_bytes.len % @sizeOf(u32) == 0);
 
         const shader_module = try vk_device.createShaderModule(logical_device, &.{
-            .code_size = triangle_shader_bytes.len,
-            .p_code = @ptrCast(&triangle_shader_bytes),
+            .code_size = quad_shader_bytes.len,
+            .p_code = @ptrCast(&quad_shader_bytes),
         }, null);
         // Pipeline creation compiles the SPIR-V into device machine code; the module is no
         // longer needed once the pipeline exists.
         defer vk_device.destroyShaderModule(logical_device, shader_module, null);
 
+        // Vulkan 1.4 core push descriptors let us bind per-frame storage buffers directly on the
+        // command buffer without allocating a descriptor pool or descriptor sets.
+        const descriptor_bindings = [_]fr.vk.DescriptorSetLayoutBinding{.{
+            .binding = 0,
+            .descriptor_type = .storage_buffer,
+            .descriptor_count = 1,
+            .stage_flags = .{ .vertex = true },
+        }};
+        const descriptor_set_layout = try vk_device.createDescriptorSetLayout(logical_device, &.{
+            .flags = .{ .push_descriptor = true },
+            .binding_count = descriptor_bindings.len,
+            .p_bindings = &descriptor_bindings,
+        }, null);
+        errdefer vk_device.destroyDescriptorSetLayout(logical_device, descriptor_set_layout, null);
+        assert(descriptor_set_layout != .null);
+
+        const set_layouts = [_]fr.vk.DescriptorSetLayout{descriptor_set_layout};
         const push_constant_ranges = [_]fr.vk.PushConstantRange{.{
             .stage_flags = .{ .vertex = true },
             .offset = 0,
-            .size = @sizeOf(TrianglePushConstants),
+            .size = @sizeOf(QuadPushConstants),
         }};
         const layout = try vk_device.createPipelineLayout(logical_device, &.{
+            .set_layout_count = set_layouts.len,
+            .p_set_layouts = &set_layouts,
             .push_constant_range_count = push_constant_ranges.len,
             .p_push_constant_ranges = &push_constant_ranges,
         }, null);
         errdefer vk_device.destroyPipelineLayout(logical_device, layout, null);
+        assert(layout != .null);
 
         const shader_stages = [_]fr.vk.PipelineShaderStageCreateInfo{
             .{
@@ -398,7 +736,7 @@ const TrianglePipeline = struct {
             },
         };
 
-        // Vertex positions and colors are pulled from `SV_VertexID` inside the vertex shader.
+        // Quad corners and attributes are vertex-pulled from the `GpuQuad` storage buffer.
         const vertex_input_state = fr.vk.PipelineVertexInputStateCreateInfo{};
         const input_assembly_state = fr.vk.PipelineInputAssemblyStateCreateInfo{
             .topology = .triangle_list,
@@ -444,7 +782,7 @@ const TrianglePipeline = struct {
             .p_attachments = &color_blend_attachments,
             .blend_constants = .{ 0.0, 0.0, 0.0, 0.0 },
         };
-        // Keep viewport and scissor dynamic so window resizes never rebuild the pipeline.
+        // Keep viewport and scissor dynamic so window resizes and `set_view` never rebuild PSOs.
         const dynamic_states = [_]fr.vk.DynamicState{ .viewport, .scissor };
         const dynamic_state = fr.vk.PipelineDynamicStateCreateInfo{
             .dynamic_state_count = dynamic_states.len,
@@ -485,10 +823,10 @@ const TrianglePipeline = struct {
             &pipelines,
         );
         assert(result == .success);
-        assert(layout != .null);
         assert(pipelines[0] != .null);
 
         return .{
+            .descriptor_set_layout = descriptor_set_layout,
             .layout = layout,
             .handle = pipelines[0],
             .color_format = color_format,
@@ -496,25 +834,33 @@ const TrianglePipeline = struct {
     }
 
     fn deinit(
-        self: *TrianglePipeline,
+        self: *QuadPipeline,
         vk_device: fr.vk.DeviceWrapper,
         logical_device: fr.vk.Device,
     ) void {
         assert(self.handle != .null);
         assert(self.layout != .null);
+        assert(self.descriptor_set_layout != .null);
 
         vk_device.destroyPipeline(logical_device, self.handle, null);
         vk_device.destroyPipelineLayout(logical_device, self.layout, null);
+        vk_device.destroyDescriptorSetLayout(logical_device, self.descriptor_set_layout, null);
         self.* = .{};
 
         assert(self.handle == .null);
         assert(self.layout == .null);
+        assert(self.descriptor_set_layout == .null);
     }
 };
 
 const FrameResult = enum {
     ok,
     recreate_swapchain,
+};
+
+const FrameOutcome = struct {
+    result: FrameResult,
+    quad_count: u32,
 };
 
 const ColorBarrierTransition = struct {
@@ -540,39 +886,102 @@ fn paceMinimizedFrame(
     return true;
 }
 
-fn animatedClearColor(elapsed_ns: i96) [4]f32 {
-    assert(elapsed_ns >= 0);
-
-    const animation_period_ns: i96 = 8 * std.time.ns_per_s;
-    const phase_ns = @mod(elapsed_ns, animation_period_ns);
-
-    const phase_radians = (@as(f32, @floatFromInt(phase_ns)) /
-        @as(f32, @floatFromInt(animation_period_ns))) * std.math.tau;
-
-    // Keep linear RGB values in [0.04, 0.28] so hardware sRGB output stays smooth and comfortable.
-    const red = 0.16 + 0.12 * @sin(phase_radians);
-    const green = 0.16 + 0.12 * @sin(phase_radians + std.math.tau / 3.0);
-    const blue = 0.16 + 0.12 * @sin(phase_radians + 2.0 * std.math.tau / 3.0);
-    const color = [4]f32{ red, green, blue, 1.0 };
-
-    return color;
+fn srgbChannelToLinear(channel: f32) f32 {
+    assert(std.math.isFinite(channel));
+    const clamped = std.math.clamp(channel, 0.0, 1.0);
+    if (clamped <= 0.04045) return clamped / 12.92;
+    return std.math.pow(f32, (clamped + 0.055) / 1.055, 2.4);
 }
 
-fn trianglePushConstants(elapsed_ns: i96, extent: fr.vk.Extent2D) TrianglePushConstants {
-    assert(elapsed_ns >= 0);
+fn srgbColorToLinear(color: fr.Color) [4]f32 {
+    assert(std.math.isFinite(color.a));
+    return .{
+        srgbChannelToLinear(color.r),
+        srgbChannelToLinear(color.g),
+        srgbChannelToLinear(color.b),
+        std.math.clamp(color.a, 0.0, 1.0),
+    };
+}
+
+fn recordCheckerboardScene(
+    command_buffer: *fr.Renderer.CommandBuffer,
+    extent: fr.vk.Extent2D,
+    camera: WorldCamera,
+) error{SwapchainExtentTooLarge}!SceneStats {
     assert(extent.width > 0);
     assert(extent.height > 0);
 
-    const rotation_period_ns: i96 = std.time.ns_per_s;
-    const phase_ns = @mod(elapsed_ns, rotation_period_ns);
-    const angle_radians: f32 = (@as(f32, @floatFromInt(phase_ns)) /
-        @as(f32, @floatFromInt(rotation_period_ns))) * std.math.tau;
-    const aspect_ratio: f32 = @as(f32, @floatFromInt(extent.width)) /
-        @as(f32, @floatFromInt(extent.height));
+    const width = std.math.cast(u16, extent.width) orelse return error.SwapchainExtentTooLarge;
+    const height = std.math.cast(u16, extent.height) orelse return error.SwapchainExtentTooLarge;
+
+    const background_srgb: fr.Color = .{ .r = 0.12, .g = 0.12, .b = 0.14, .a = 1.0 };
+    command_buffer.reset(width, height, background_srgb, camera.view());
+
+    const bounds = command_buffer.visible_bounds;
+
+    const tile_bound_limit: f32 = 16_000_000.0;
+    const min_tile_x: i32 = @intFromFloat(@floor(std.math.clamp(
+        bounds.min_x,
+        -tile_bound_limit,
+        tile_bound_limit,
+    )));
+    const max_tile_x: i32 = @intFromFloat(@ceil(std.math.clamp(
+        bounds.max_x,
+        -tile_bound_limit,
+        tile_bound_limit,
+    )));
+    const min_tile_y: i32 = @intFromFloat(@floor(std.math.clamp(
+        bounds.min_y,
+        -tile_bound_limit,
+        tile_bound_limit,
+    )));
+    const max_tile_y: i32 = @intFromFloat(@ceil(std.math.clamp(
+        bounds.max_y,
+        -tile_bound_limit,
+        tile_bound_limit,
+    )));
+    if (min_tile_x >= max_tile_x or min_tile_y >= max_tile_y) {
+        return .{ .visible_tile_count = 0, .capped = false };
+    }
+
+    const columns: u64 = @intCast(@as(i64, max_tile_x) - @as(i64, min_tile_x));
+    const rows: u64 = @intCast(@as(i64, max_tile_y) - @as(i64, min_tile_y));
+    const visible_tile_count = columns * rows;
+
+    const command_slots_free: usize = command_buffer.commands.capacity -
+        command_buffer.commands.items.len;
+    var quad_budget: u32 = @intCast(@min(@as(usize, quad_count_max), command_slots_free));
+    var capped = false;
+
+    var tile_y: i32 = min_tile_y;
+    outer: while (tile_y < max_tile_y) : (tile_y += 1) {
+        var tile_x: i32 = min_tile_x;
+        while (tile_x < max_tile_x) : (tile_x += 1) {
+            if (quad_budget == 0) {
+                capped = true;
+                break :outer;
+            }
+
+            // XOR low bit gives consistent alternating parity across negative and positive tiles.
+            const is_white = ((tile_x ^ tile_y) & 1) == 0;
+            command_buffer.pushRect(
+                @floatFromInt(tile_x),
+                @floatFromInt(tile_y),
+                1.0,
+                1.0,
+                .{
+                    .pivot_fraction_x = 0.0,
+                    .pivot_fraction_y = 0.0,
+                    .tint_srgb = if (is_white) fr.Color.white else fr.Color.black,
+                },
+            );
+            quad_budget -= 1;
+        }
+    }
 
     return .{
-        .angle_radians = angle_radians,
-        .aspect_ratio = aspect_ratio,
+        .visible_tile_count = visible_tile_count,
+        .capped = capped,
     };
 }
 
@@ -601,25 +1010,25 @@ fn recreateSwapchain(
     return true;
 }
 
-fn renderTriangleFrame(
+fn renderQuadFrame(
     vk_device: fr.vk.DeviceWrapper,
     logical_device: fr.vk.Device,
     graphics_queue: fr.vk.Queue,
     present_queue: fr.vk.Queue,
     swapchain: *const Swapchain,
-    triangle_pipeline: *const TrianglePipeline,
+    quad_pipeline: *const QuadPipeline,
     frame: *const FrameSync,
-    clear_color: [4]f32,
-    push_constants: TrianglePushConstants,
-) !FrameResult {
+    frontend_commands: *const fr.Renderer.CommandBuffer,
+) !FrameOutcome {
     assert(swapchain.handle != .null);
     assert(swapchain.image_count > 0);
-    assert(swapchain.surface_format.format == triangle_pipeline.color_format);
-    assert(triangle_pipeline.handle != .null);
-    assert(triangle_pipeline.layout != .null);
+    assert(swapchain.surface_format.format == quad_pipeline.color_format);
+    assert(quad_pipeline.handle != .null);
+    assert(quad_pipeline.layout != .null);
     assert(frame.command_pool != .null);
     assert(frame.image_available != .null);
     assert(frame.in_flight_fence != .null);
+    assert(frame.quad_buffer.handle != .null);
 
     const fence_wait = try vk_device.waitForFences(
         logical_device,
@@ -638,7 +1047,7 @@ fn renderTriangleFrame(
         frame.image_available,
         .null,
     ) catch |err| switch (err) {
-        error.OutOfDateKHR => return .recreate_swapchain,
+        error.OutOfDateKHR => return .{ .result = .recreate_swapchain, .quad_count = 0 },
         else => return err,
     };
     assert(acquire.result == .success or acquire.result == .suboptimal_khr);
@@ -652,15 +1061,15 @@ fn renderTriangleFrame(
     const swapchain_image_view = swapchain.imageViewSlice()[image_index];
     const render_finished = swapchain.renderFinishedSlice()[image_index];
 
-    try recordTriangleCommands(
+    const quad_count = try recordQuadCommands(
         vk_device,
         frame.command_buffer,
         swapchain_image,
         swapchain_image_view,
         swapchain.extent,
-        triangle_pipeline,
-        clear_color,
-        push_constants,
+        quad_pipeline,
+        &frame.quad_buffer,
+        frontend_commands,
     );
 
     const wait_semaphores = [_]fr.vk.SemaphoreSubmitInfo{.{
@@ -706,33 +1115,89 @@ fn renderTriangleFrame(
         present_queue,
         &present_info,
     ) catch |err| switch (err) {
-        error.OutOfDateKHR => return .recreate_swapchain,
+        error.OutOfDateKHR => return .{ .result = .recreate_swapchain, .quad_count = quad_count },
         else => return err,
     };
     assert(present_result == .success or present_result == .suboptimal_khr);
 
     if (acquire.result == .suboptimal_khr or present_result == .suboptimal_khr) {
-        return .recreate_swapchain;
+        return .{ .result = .recreate_swapchain, .quad_count = quad_count };
     }
-    return .ok;
+    return .{ .result = .ok, .quad_count = quad_count };
 }
 
-fn recordTriangleCommands(
+fn initialClearColorLinear(commands: []const fr.Renderer.Command) [4]f32 {
+    for (commands) |command| {
+        if (command == .clear_screen) {
+            const clear = command.clear_screen;
+            return srgbColorToLinear(.{ .r = clear.r, .g = clear.g, .b = clear.b, .a = 1.0 });
+        }
+    }
+    return .{ 0.0, 0.0, 0.0, 1.0 };
+}
+
+fn flushQuadBatch(
+    vk_device: fr.vk.DeviceWrapper,
+    command_buffer: fr.vk.CommandBuffer,
+    quad_pipeline: *const QuadPipeline,
+    active_view: fr.Renderer.View,
+    extent: fr.vk.Extent2D,
+    batch_start: u32,
+    quad_count: u32,
+) void {
+    assert(quad_count >= batch_start);
+    if (quad_count == batch_start) return;
+
+    assert(extent.width > 0);
+    assert(extent.height > 0);
+    assert(active_view.meters_per_pixel > 0.0);
+    assert(std.math.isFinite(active_view.meters_per_pixel));
+    assert(active_view.viewport != null);
+
+    const viewport = active_view.viewport.?;
+    const push_constants = QuadPushConstants{
+        .camera_x = active_view.camera_x,
+        .camera_y = active_view.camera_y,
+        .meters_per_pixel = active_view.meters_per_pixel,
+        .viewport_center_x = viewport.centerX(),
+        .viewport_center_y = viewport.centerY(),
+        .framebuffer_width = @floatFromInt(extent.width),
+        .framebuffer_height = @floatFromInt(extent.height),
+        .first_quad = batch_start,
+    };
+    vk_device.cmdPushConstants(
+        command_buffer,
+        quad_pipeline.layout,
+        .{ .vertex = true },
+        0,
+        @sizeOf(QuadPushConstants),
+        &push_constants,
+    );
+    vk_device.cmdDraw(command_buffer, quad_vertex_count, quad_count - batch_start, 0, 0);
+}
+
+fn recordQuadCommands(
     vk_device: fr.vk.DeviceWrapper,
     command_buffer: fr.vk.CommandBuffer,
     image: fr.vk.Image,
     image_view: fr.vk.ImageView,
     extent: fr.vk.Extent2D,
-    triangle_pipeline: *const TrianglePipeline,
-    clear_color: [4]f32,
-    push_constants: TrianglePushConstants,
-) !void {
+    quad_pipeline: *const QuadPipeline,
+    quad_buffer: *const HostBuffer,
+    frontend_commands: *const fr.Renderer.CommandBuffer,
+) !u32 {
     assert(image != .null);
     assert(image_view != .null);
     assert(extent.width > 0);
     assert(extent.height > 0);
-    assert(triangle_pipeline.handle != .null);
-    assert(triangle_pipeline.layout != .null);
+    assert(quad_pipeline.handle != .null);
+    assert(quad_pipeline.layout != .null);
+    assert(quad_buffer.handle != .null);
+
+    const extent_width_u16: u16 = @intCast(extent.width);
+    const extent_height_u16: u16 = @intCast(extent.height);
+    const clear_color = initialClearColorLinear(frontend_commands.commands.items);
+    const frame_quads = quad_buffer.mappedSlice(GpuQuad, quad_count_max);
 
     try vk_device.beginCommandBuffer(command_buffer, &.{
         .flags = .{ .one_time_submit = true },
@@ -778,6 +1243,8 @@ fn recordTriangleCommands(
         .p_color_attachments = &color_attachments,
     });
 
+    // Keep the Vulkan viewport full-screen; `CommandBuffer.screenFromWorld` outputs full-target
+    // pixel coordinates and `set_view` clips each view via dynamic scissor rectangles.
     const viewport = fr.vk.Viewport{
         .x = 0.0,
         .y = 0.0,
@@ -786,22 +1253,97 @@ fn recordTriangleCommands(
         .min_depth = 0.0,
         .max_depth = 1.0,
     };
-    const scissor = fr.vk.Rect2D{
-        .offset = .{ .x = 0, .y = 0 },
-        .extent = extent,
-    };
-    vk_device.cmdBindPipeline(command_buffer, .graphics, triangle_pipeline.handle);
+    vk_device.cmdBindPipeline(command_buffer, .graphics, quad_pipeline.handle);
     vk_device.cmdSetViewport(command_buffer, 0, &.{viewport});
-    vk_device.cmdSetScissor(command_buffer, 0, &.{scissor});
-    vk_device.cmdPushConstants(
-        command_buffer,
-        triangle_pipeline.layout,
-        .{ .vertex = true },
-        0,
-        @sizeOf(TrianglePushConstants),
-        &push_constants,
-    );
-    vk_device.cmdDraw(command_buffer, triangle_vertex_count, 1, 0, 0);
+
+    const buffer_infos = [_]fr.vk.DescriptorBufferInfo{.{
+        .buffer = quad_buffer.handle,
+        .offset = 0,
+        .range = quad_buffer.size_bytes,
+    }};
+    vk_device.cmdPushDescriptorSet(command_buffer, .graphics, quad_pipeline.layout, 0, &.{.{
+        .dst_set = .null,
+        .dst_binding = 0,
+        .dst_array_element = 0,
+        .descriptor_count = 1,
+        .descriptor_type = .storage_buffer,
+        .p_buffer_info = &buffer_infos,
+    }});
+
+    var active_view: ?fr.Renderer.View = null;
+    var active_scissor_nonempty = false;
+    var quad_count: u32 = 0;
+    var batch_start: u32 = 0;
+
+    for (frontend_commands.commands.items) |command| {
+        switch (command) {
+            .clear_screen => {},
+            .set_view => |view| {
+                if (active_view) |previous_view| {
+                    flushQuadBatch(
+                        vk_device,
+                        command_buffer,
+                        quad_pipeline,
+                        previous_view,
+                        extent,
+                        batch_start,
+                        quad_count,
+                    );
+                    batch_start = quad_count;
+                }
+                active_view = view;
+                const view_rect = view.viewport orelse fr.Renderer.Rect{
+                    .width = @intCast(extent_width_u16),
+                    .height = @intCast(extent_height_u16),
+                };
+                const clipped = view_rect.clippedTo(extent_width_u16, extent_height_u16);
+                active_scissor_nonempty = clipped.width > 0 and clipped.height > 0;
+                if (active_scissor_nonempty) {
+                    const scissor = fr.vk.Rect2D{
+                        .offset = .{ .x = clipped.x, .y = clipped.y },
+                        .extent = .{
+                            .width = @intCast(clipped.width),
+                            .height = @intCast(clipped.height),
+                        },
+                    };
+                    vk_device.cmdSetScissor(command_buffer, 0, &.{scissor});
+                }
+            },
+            .draw_rectangle => |draw| {
+                if (!active_scissor_nonempty) continue;
+                assert(active_view != null);
+                if (quad_count >= quad_count_max) continue;
+
+                const linear_color = srgbColorToLinear(draw.tint_srgb orelse fr.Color.magenta);
+                frame_quads[@as(usize, quad_count)] = .{
+                    .origin_x = draw.rectangle.origin_x,
+                    .origin_y = draw.rectangle.origin_y,
+                    .width = draw.rectangle.width,
+                    .height = draw.rectangle.height,
+                    .right_x = draw.rectangle.right_x,
+                    .right_y = draw.rectangle.right_y,
+                    .color_r = linear_color[0],
+                    .color_g = linear_color[1],
+                    .color_b = linear_color[2],
+                    .color_a = linear_color[3],
+                };
+                quad_count += 1;
+            },
+            .draw_text => {},
+        }
+    }
+
+    if (active_view) |final_view| {
+        flushQuadBatch(
+            vk_device,
+            command_buffer,
+            quad_pipeline,
+            final_view,
+            extent,
+            batch_start,
+            quad_count,
+        );
+    }
 
     vk_device.cmdEndRendering(command_buffer);
 
@@ -823,6 +1365,7 @@ fn recordTriangleCommands(
     });
 
     try vk_device.endCommandBuffer(command_buffer);
+    return quad_count;
 }
 
 // @NOTE(adi): Vulkan Synchronization2 barrier mental model:
@@ -870,10 +1413,12 @@ const FrameSync = struct {
     command_buffer: fr.vk.CommandBuffer,
     image_available: fr.vk.Semaphore,
     in_flight_fence: fr.vk.Fence,
+    quad_buffer: HostBuffer,
 
     const count_max: u32 = 2;
 
     const InitError =
+        HostBuffer.InitError ||
         fr.vk.DeviceWrapper.CreateCommandPoolError ||
         fr.vk.DeviceWrapper.AllocateCommandBuffersError ||
         fr.vk.DeviceWrapper.CreateSemaphoreError ||
@@ -883,6 +1428,7 @@ const FrameSync = struct {
         vk_device: fr.vk.DeviceWrapper,
         logical_device: fr.vk.Device,
         graphics_queue_family: u32,
+        memory_properties: fr.vk.PhysicalDeviceMemoryProperties,
     ) InitError!FrameSync {
         // Reset the pool once per frame so transient command buffer memory is reclaimed in bulk.
         const command_pool = try vk_device.createCommandPool(logical_device, &.{
@@ -913,11 +1459,21 @@ const FrameSync = struct {
         errdefer vk_device.destroyFence(logical_device, in_flight_fence, null);
         assert(in_flight_fence != .null);
 
+        var quad_buffer = try HostBuffer.init(
+            vk_device,
+            logical_device,
+            memory_properties,
+            quad_buffer_size_bytes,
+            .{ .storage_buffer = true },
+        );
+        errdefer quad_buffer.deinit(vk_device, logical_device);
+
         return .{
             .command_pool = command_pool,
             .command_buffer = command_buffer,
             .image_available = image_available,
             .in_flight_fence = in_flight_fence,
+            .quad_buffer = quad_buffer,
         };
     }
 
@@ -929,7 +1485,9 @@ const FrameSync = struct {
         assert(self.command_pool != .null);
         assert(self.image_available != .null);
         assert(self.in_flight_fence != .null);
+        assert(self.quad_buffer.handle != .null);
 
+        self.quad_buffer.deinit(vk_device, logical_device);
         vk_device.destroyFence(logical_device, self.in_flight_fence, null);
         vk_device.destroySemaphore(logical_device, self.image_available, null);
         vk_device.destroyCommandPool(logical_device, self.command_pool, null);
@@ -942,12 +1500,14 @@ const FrameSync = struct {
         assert(self.command_pool == .null);
         assert(self.image_available == .null);
         assert(self.in_flight_fence == .null);
+        assert(self.quad_buffer.handle == .null);
     }
 
     fn initAll(
         vk_device: fr.vk.DeviceWrapper,
         logical_device: fr.vk.Device,
         graphics_queue_family: u32,
+        memory_properties: fr.vk.PhysicalDeviceMemoryProperties,
     ) InitError![count_max]FrameSync {
         comptime assert(count_max > 0);
 
@@ -960,7 +1520,12 @@ const FrameSync = struct {
         );
 
         for (&frames) |*frame| {
-            frame.* = try init(vk_device, logical_device, graphics_queue_family);
+            frame.* = try init(
+                vk_device,
+                logical_device,
+                graphics_queue_family,
+                memory_properties,
+            );
             frame_count_initialized += 1;
         }
 

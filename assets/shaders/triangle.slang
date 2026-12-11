@@ -1,6 +1,3 @@
-// Vertex-pulled spinning RGB triangle for Phase 2 (no vertex buffer required).
-// Coordinates are in Vulkan Y-down clip space with clockwise front-face winding.
-
 struct PushConstants {
     float angle_radians;
     float aspect_ratio;
@@ -14,8 +11,6 @@ struct VertexOutput {
     float3 color : COLOR0;
 };
 
-// Centroid-centered equilateral triangle (circumradius = 0.5, 120 degrees apart)
-// so every vertex orbits at the exact same radius around (0, 0).
 static const float triangle_radius = 0.5;
 static const float half_sqrt_3 = 0.8660254037844386;
 

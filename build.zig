@@ -17,14 +17,14 @@ pub fn build(b: *std.Build) !void {
 
     // ====================================== Shader Compile =======================/
 
-    const triangle_shader_file = compileSlangShader(
+    const quad_shader_file = compileSlangShader(
         b,
         optimize,
-        b.path("assets/shaders/triangle.slang"),
-        "triangle.spv",
+        b.path("assets/shaders/quad.slang"),
+        "quad.spv",
     );
-    const triangle_shader_module = b.createModule(.{
-        .root_source_file = triangle_shader_file,
+    const quad_shader_module = b.createModule(.{
+        .root_source_file = quad_shader_file,
     });
 
     // ================================== MODULES ==================================/
@@ -76,7 +76,7 @@ pub fn build(b: *std.Build) !void {
             },
         });
         if (std.mem.eql(u8, example, "gpu")) {
-            entrypoint.addImport("triangle_shader", triangle_shader_module);
+            entrypoint.addImport("quad_shader", quad_shader_module);
         }
 
         const exe = b.addExecutable(.{
