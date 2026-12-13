@@ -9,6 +9,10 @@ struct GpuQuad {
     float color_g;
     float color_b;
     float color_a;
+    float uv_min_x;
+    float uv_min_y;
+    float uv_max_x;
+    float uv_max_y;
 };
 
 struct QuadPushConstants {
@@ -28,9 +32,16 @@ QuadPushConstants push;
 [[vk::binding(0, 0)]]
 StructuredBuffer<GpuQuad> quads;
 
+[[vk::binding(1, 0)]]
+Texture2D quad_texture;
+
+[[vk::binding(2, 0)]]
+SamplerState quad_sampler;
+
 struct VertexOutput {
     float4 position : SV_Position;
     float4 color : COLOR0;
+    float2 uv : TEXCOORD0;
 };
 
 static const float2 quad_corners[6] = {
@@ -61,10 +72,15 @@ VertexOutput vertexMain(uint vertex_index : SV_VertexID, uint instance_index : S
     VertexOutput output;
     output.position = float4(ndc, 0.0, 1.0);
     output.color = float4(quad.color_r, quad.color_g, quad.color_b, quad.color_a);
+    output.uv = lerp(
+        float2(quad.uv_min_x, quad.uv_min_y),
+        float2(quad.uv_max_x, quad.uv_max_y),
+        corner,
+    );
     return output;
 }
 
 [shader("fragment")]
 float4 fragmentMain(VertexOutput input) : SV_Target {
-    return input.color;
+    return quad_texture.Sample(quad_sampler, input.uv) * input.color;
 }
