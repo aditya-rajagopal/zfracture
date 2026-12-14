@@ -27,6 +27,16 @@ pub fn build(b: *std.Build) !void {
         .root_source_file = quad_shader_file,
     });
 
+    const cube_shader_file = compileSlangShader(
+        b,
+        optimize,
+        b.path("assets/shaders/cube.slang"),
+        "cube.spv",
+    );
+    const cube_shader_module = b.createModule(.{
+        .root_source_file = cube_shader_file,
+    });
+
     // ================================== MODULES ==================================/
     // Bake in the build runner so edits to an example can reuse the prepared atlas.
     const atlas = comptime @import("src/bake_monogram.zig").bake(@embedFile("assets/fonts/monogram-bitmap.png"));
@@ -66,7 +76,7 @@ pub fn build(b: *std.Build) !void {
 
     // ==================================== TESTBED ==================================/
 
-    const examples = [_][]const u8{ "entrypoint", "triangle", "font", "gpu" };
+    const examples = [_][]const u8{ "entrypoint", "triangle", "font", "gpu", "gpu_3d" };
     for (examples) |example| {
         var buffer: [1024]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
@@ -79,6 +89,9 @@ pub fn build(b: *std.Build) !void {
                 .{ .name = "fracture", .module = fracture },
             },
         });
+        if (std.mem.eql(u8, example, "gpu_3d")) {
+            entrypoint.addImport("cube_shader", cube_shader_module);
+        }
 
         const exe = b.addExecutable(.{
             .name = example,

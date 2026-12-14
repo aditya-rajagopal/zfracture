@@ -328,28 +328,28 @@ pub const GpuTexture = struct {
             .{ label, self.width, self.height, self.format, size_kib, self.memory_type_index },
         );
     }
-
-    fn findDeviceLocalMemoryType(
-        memory_properties: vk.PhysicalDeviceMemoryProperties,
-        memory_type_bits: u32,
-    ) error{NoSuitableMemoryType}!u32 {
-        assert(memory_properties.memory_type_count <= memory_properties.memory_types.len);
-        assert(memory_type_bits != 0);
-
-        const required: vk.MemoryPropertyFlags = .{ .device_local = true };
-        for (0..@as(usize, memory_properties.memory_type_count)) |index| {
-            const type_index: u32 = @intCast(index);
-            const bit_mask = @as(u32, 1) << @as(u5, @intCast(type_index));
-            if ((memory_type_bits & bit_mask) == 0) continue;
-
-            const flags = memory_properties.memory_types[index].property_flags;
-            if (flags.contains(required)) {
-                return type_index;
-            }
-        }
-        return error.NoSuitableMemoryType;
-    }
 };
+
+pub fn findDeviceLocalMemoryType(
+    memory_properties: vk.PhysicalDeviceMemoryProperties,
+    memory_type_bits: u32,
+) error{NoSuitableMemoryType}!u32 {
+    assert(memory_properties.memory_type_count <= memory_properties.memory_types.len);
+    assert(memory_type_bits != 0);
+
+    const required: vk.MemoryPropertyFlags = .{ .device_local = true };
+    for (0..@as(usize, memory_properties.memory_type_count)) |index| {
+        const type_index: u32 = @intCast(index);
+        const bit_mask = @as(u32, 1) << @as(u5, @intCast(type_index));
+        if ((memory_type_bits & bit_mask) == 0) continue;
+
+        const flags = memory_properties.memory_types[index].property_flags;
+        if (flags.contains(required)) {
+            return type_index;
+        }
+    }
+    return error.NoSuitableMemoryType;
+}
 
 pub const QuadSamplers = struct {
     nearest: vk.Sampler = .null,

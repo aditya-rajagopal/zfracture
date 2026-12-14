@@ -21,6 +21,13 @@ pub const wav = @import("wav.zig");
 pub const event = @import("event.zig");
 pub const vk = @import("vulkan");
 
+// Temporary export for standalone 3D testbeds until 3D rendering compresses into the renderer.
+pub const vulkan = struct {
+    pub const Device = @import("vulkan/device.zig");
+    pub const swapchain = @import("vulkan/swapchain.zig");
+    pub const resources = @import("vulkan/resources.zig");
+};
+
 pub const Renderer = @import("renderer.zig");
 pub const SoftwareRenderer = @import("software_renderer.zig");
 pub const VulkanRenderer = @import("vulkan_renderer.zig");
