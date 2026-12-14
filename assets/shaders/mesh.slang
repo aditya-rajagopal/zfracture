@@ -1,3 +1,5 @@
+static const float pi = 3.14159265359;
+
 struct Transform {
     float3 position;
     float3 scale;
@@ -6,11 +8,26 @@ struct Transform {
 
 struct GPUInstance {
     Transform transform;
-    float4 tint;
+    float4 base_color; // Linear RGBA.
+    float roughness;
+    float metallic;
+};
+
+struct FrameUniforms {
+    column_major float4x4 view_projection;
+    float3 camera_position;
+    uint debug_view; // 0 = lit, 1 = world normals, 2 = UV checker.
+    float3 to_light; // Unit vector pointing from surface toward directional sun.
+    float _pad0;
+    float3 light_color; // Linear RGB radiance.
+    float _pad1;
+    float3 sky_ambient; // Linear RGB (+Y hemisphere).
+    float _pad2;
+    float3 ground_ambient; // Linear RGB (-Y hemisphere).
+    float _pad3;
 };
 
 struct MeshPushConstants {
-    column_major float4x4 view_projection;
     uint first_instance;
 };
 
@@ -20,6 +37,9 @@ MeshPushConstants push;
 [[vk::binding(0, 0)]]
 StructuredBuffer<GPUInstance> instances;
 
+[[vk::binding(1, 0)]]
+ConstantBuffer<FrameUniforms> frame;
+
 struct VertexInput {
     [[vk::location(0)]] float3 position;
     [[vk::location(1)]] float3 normal;
@@ -28,14 +48,37 @@ struct VertexInput {
 
 struct VertexOutput {
     float4 position : SV_Position;
-    float3 normal : NORMAL0;
+    float3 world_position : POSITION0;
+    float3 world_normal : NORMAL0;
     float2 uv : TEXCOORD0;
-    float4 tint : COLOR0;
+    float4 base_color : COLOR0;
+    nointerpolation float roughness : TEXCOORD1;
+    nointerpolation float metallic : TEXCOORD2;
 };
 
 float3 rotateByQuaternion(float4 rotation, float3 vector) {
     float3 cross_term = 2.0 * cross(rotation.xyz, vector);
     return vector + rotation.w * cross_term + cross(rotation.xyz, cross_term);
+}
+
+float pow5(float value) {
+    float sq = value * value;
+    return sq * sq * value;
+}
+
+float3 fresnelSchlick(float cos_theta, float3 f0) {
+    return f0 + (1.0 - f0) * pow5(saturate(1.0 - cos_theta));
+}
+
+// Roughness-attenuated ambient Fresnel prevents rough surfaces from glowing at grazing angles.
+float3 fresnelSchlickRoughness(float cos_theta, float3 f0, float roughness) {
+    float3 max_reflectance = max(float3(1.0 - roughness, 1.0 - roughness, 1.0 - roughness), f0);
+    return f0 + (max_reflectance - f0) * pow5(saturate(1.0 - cos_theta));
+}
+
+float3 hemisphereColor(float3 direction) {
+    float sky_weight = direction.y * 0.5 + 0.5;
+    return lerp(frame.ground_ambient, frame.sky_ambient, sky_weight);
 }
 
 [shader("vertex")]
@@ -47,24 +90,88 @@ VertexOutput vertexMain(VertexInput input, uint instance_index : SV_InstanceID) 
         rotateByQuaternion(instance.transform.rotation, scaled_position) +
         instance.transform.position;
 
+    // Strictly positive TRS scale has inverse-transpose (R * S)^-T = R * S^-1.
+    float3 world_normal = normalize(
+        rotateByQuaternion(instance.transform.rotation, input.normal / instance.transform.scale)
+    );
+
     VertexOutput output;
-    output.position = mul(push.view_projection, float4(world_position, 1.0));
-    output.normal = input.normal;
+    output.position = mul(frame.view_projection, float4(world_position, 1.0));
+    output.world_position = world_position;
+    output.world_normal = world_normal;
     output.uv = input.uv;
-    output.tint = instance.tint;
+    output.base_color = instance.base_color;
+    output.roughness = instance.roughness;
+    output.metallic = instance.metallic;
     return output;
 }
 
 [shader("fragment")]
 float4 fragmentMain(VertexOutput input) : SV_Target {
-    // Map unit object-space normal [-1, 1] into [0, 1] and approximate sRGB-to-linear decode
-    // so mid-tones stay vivid on the sRGB swapchain; add a subtle 4x4 UV checker to verify UVs.
-    float3 normal_rgb = input.normal * 0.5 + 0.5;
-    float3 base_color = normal_rgb * normal_rgb;
+    // Re-normalize after rasterizer interpolation so smooth meshes stay unit length.
+    float3 normal = normalize(input.world_normal);
 
-    int2 cell = int2(floor(clamp(input.uv, 0.0, 0.9999) * 4.0));
-    float checker = float((cell.x + cell.y) & 1);
-    float uv_shade = lerp(0.75, 1.0, checker);
+    if (frame.debug_view == 1) {
+        // Approximate sRGB-to-linear decode so axis colors stay vivid on the sRGB swapchain.
+        float3 normal_rgb = normal * 0.5 + 0.5;
+        return float4(normal_rgb * normal_rgb, 1.0);
+    }
 
-    return float4(base_color * input.tint.rgb * uv_shade, input.tint.a);
+    if (frame.debug_view == 2) {
+        int2 cell = int2(floor(clamp(input.uv, 0.0, 0.9999) * 4.0));
+        float checker = float((cell.x + cell.y) & 1);
+        float uv_shade = lerp(0.55, 1.0, checker);
+        return float4(input.base_color.rgb * uv_shade, input.base_color.a);
+    }
+
+    float3 albedo = input.base_color.rgb;
+    float roughness = clamp(input.roughness, 0.04, 1.0);
+    float metallic = saturate(input.metallic);
+
+    float3 view_dir = normalize(frame.camera_position - input.world_position);
+    // `frame.to_light` is normalized once per frame on the CPU.
+    float3 light_dir = frame.to_light;
+    float n_dot_v = max(dot(normal, view_dir), 1e-4);
+    float n_dot_l = max(dot(normal, light_dir), 0.0);
+    float3 f0 = lerp(float3(0.04, 0.04, 0.04), albedo, metallic);
+
+    float3 direct = float3(0.0, 0.0, 0.0);
+    if (n_dot_l > 0.0) {
+        float3 half_vec = normalize(light_dir + view_dir);
+        float n_dot_h = max(dot(normal, half_vec), 0.0);
+        float h_dot_v = max(dot(half_vec, view_dir), 0.0);
+
+        float alpha = roughness * roughness;
+        float alpha_sq = alpha * alpha;
+        float denom = n_dot_h * n_dot_h * (alpha_sq - 1.0) + 1.0;
+        float distribution = alpha_sq / (pi * denom * denom);
+
+        float k = (roughness + 1.0) * (roughness + 1.0) * 0.125;
+        float g_view = n_dot_v / (n_dot_v * (1.0 - k) + k);
+        float g_light = n_dot_l / (n_dot_l * (1.0 - k) + k);
+        float geometry = g_view * g_light;
+
+        float3 fresnel = fresnelSchlick(h_dot_v, f0);
+        float3 specular = (distribution * geometry * fresnel) / (4.0 * n_dot_v * n_dot_l + 1e-4);
+        float3 diffuse = (1.0 - fresnel) * (1.0 - metallic) * albedo / pi;
+        direct = (diffuse + specular) * frame.light_color * n_dot_l;
+    }
+
+    // Split hemispheric ambient into diffuse + reflection-vector specular so metals read on
+    // shadow sides without an environment cubemap; fade rough reflections toward the normal's
+    // hemisphere rather than the whole-sphere average.
+    // TODO(adi): Multiply indirect specular by a Split-Sum BRDF integration LUT (when adding
+    // IBL / Radiance Cascades GI) so rough dielectrics get indirect Smith G grazing attenuation.
+    float3 fresnel_ambient = fresnelSchlickRoughness(n_dot_v, f0, roughness);
+    float3 hemi_normal = hemisphereColor(normal);
+    float3 indirect_diffuse =
+        (1.0 - fresnel_ambient) * (1.0 - metallic) * albedo * hemi_normal;
+    float3 reflection_dir = reflect(-view_dir, normal);
+    float3 env_specular = lerp(hemisphereColor(reflection_dir), hemi_normal, roughness);
+    float3 indirect_specular = fresnel_ambient * env_specular;
+
+    // TODO(adi): Output linear HDR to an offscreen r16g16b16a16_sfloat target and apply
+    // ACES/AgX tone-mapping so bright metal specular peaks (> 1.0) roll off cleanly instead of
+    // hard-clipping and shifting hue on the sRGB swapchain.
+    return float4(direct + indirect_diffuse + indirect_specular, input.base_color.a);
 }

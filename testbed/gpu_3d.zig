@@ -22,15 +22,53 @@ const Vertex3D = extern struct {
     uv: [2]f32,
 };
 
+const DebugView = enum(u32) {
+    lit = 0,
+    world_normals = 1,
+    uv_checker = 2,
+
+    fn next(self: DebugView) DebugView {
+        return switch (self) {
+            .lit => .world_normals,
+            .world_normals => .uv_checker,
+            .uv_checker => .lit,
+        };
+    }
+
+    fn label(self: DebugView) []const u8 {
+        return switch (self) {
+            .lit => "lit",
+            .world_normals => "world normals",
+            .uv_checker => "UV checker",
+        };
+    }
+};
+
 // Scalar-layout match for `struct GPUInstance` in `assets/shaders/mesh.slang`.
 const GPUInstance = extern struct {
     transform: Transform,
-    tint: [4]f32,
+    base_color: [4]f32,
+    roughness: f32,
+    metallic: f32,
+};
+
+// 16-byte-aligned scalar-layout match for `struct FrameUniforms` in `assets/shaders/mesh.slang`.
+const FrameUniforms = extern struct {
+    view_projection: Mat4,
+    camera_position: [3]f32,
+    debug_view: u32,
+    to_light: [3]f32,
+    _pad0: f32 = 0.0,
+    light_color: [3]f32,
+    _pad1: f32 = 0.0,
+    sky_ambient: [3]f32,
+    _pad2: f32 = 0.0,
+    ground_ambient: [3]f32,
+    _pad3: f32 = 0.0,
 };
 
 // Scalar-layout match for `struct MeshPushConstants` in `assets/shaders/mesh.slang`.
 const MeshPushConstants = extern struct {
-    view_projection: Mat4,
     first_instance: u32,
 };
 
@@ -49,10 +87,20 @@ comptime {
     assert(@offsetOf(Vertex3D, "normal") == 12);
     assert(@offsetOf(Vertex3D, "uv") == 24);
     assert(@sizeOf(Vertex3D) % @alignOf(u32) == 0);
-    assert(@sizeOf(GPUInstance) == 56);
+    assert(@sizeOf(GPUInstance) == 64);
     assert(@offsetOf(GPUInstance, "transform") == 0);
-    assert(@offsetOf(GPUInstance, "tint") == 40);
-    assert(@sizeOf(MeshPushConstants) == 68);
+    assert(@offsetOf(GPUInstance, "base_color") == 40);
+    assert(@offsetOf(GPUInstance, "roughness") == 56);
+    assert(@offsetOf(GPUInstance, "metallic") == 60);
+    assert(@sizeOf(FrameUniforms) == 144);
+    assert(@offsetOf(FrameUniforms, "view_projection") == 0);
+    assert(@offsetOf(FrameUniforms, "camera_position") == 64);
+    assert(@offsetOf(FrameUniforms, "debug_view") == 76);
+    assert(@offsetOf(FrameUniforms, "to_light") == 80);
+    assert(@offsetOf(FrameUniforms, "light_color") == 96);
+    assert(@offsetOf(FrameUniforms, "sky_ambient") == 112);
+    assert(@offsetOf(FrameUniforms, "ground_ambient") == 128);
+    assert(@sizeOf(MeshPushConstants) == 4);
     assert(@sizeOf(MeshPushConstants) <= push_constant_size_max);
     assert(@sizeOf(MeshPushConstants) % 4 == 0);
 }
@@ -142,22 +190,20 @@ pub fn main(init: std.process.Init) !void {
     );
     defer FrameSync.deinitAll(vk_device, logical_device, &frames);
     frames[0].instance_buffer.logSummary("Mesh instance SSBO (per-frame)");
+    frames[0].uniform_buffer.logSummary("Frame uniforms UBO (per-frame)");
 
     // Registered last so LIFO teardown waits for the GPU before destroying frames or images.
     defer device.waitIdle();
 
-    std.log.info("Controls: Space pause/resume, Alt+Enter fullscreen, Esc quit", .{});
+    std.log.info(
+        "Controls: LMB orbit, RMB pan, Scroll zoom, ESDF ground pan, R reset camera, " ++
+            "L sun orbit, V debug view, Space pause, Alt+Enter fullscreen, Esc quit",
+        .{},
+    );
     platform.setCursorHidden(false);
     platform.showWindow();
 
-    const camera: PerspectiveCamera = .{
-        .position = Vec3.init(0.0, 2.2, 5.0),
-        .target = Vec3.zero,
-        .up = Vec3.unit_y,
-        .field_of_view_y_radians = std.math.degreesToRadians(60.0),
-        .clip_near = 0.1,
-        .clip_far = 100.0,
-    };
+    var camera: OrbitCamera = .{};
     const minimized_poll_duration: std.Io.Duration = .fromNanoseconds(
         @divTrunc(std.time.ns_per_s, 60),
     );
@@ -165,7 +211,10 @@ pub fn main(init: std.process.Init) !void {
     var input_state: SceneInput = .{};
     var last_frame_timestamp = std.Io.Clock.awake.now(io);
     var elapsed_seconds: f32 = 0.0;
+    var light_elapsed_seconds: f32 = 0.0;
     var animation_paused = false;
+    var light_orbit_enabled = false;
+    var debug_view: DebugView = .lit;
     var frame_index: u32 = 0;
     var completed_frame_count: u64 = 0;
     var swapchain_needs_recreate = false;
@@ -195,8 +244,23 @@ pub fn main(init: std.process.Init) !void {
             animation_paused = !animation_paused;
             std.log.info("Animation {s}", .{if (animation_paused) "paused" else "resumed"});
         }
+        if (action.toggle_light_orbit) {
+            light_orbit_enabled = !light_orbit_enabled;
+            std.log.info("Sun orbit {s}", .{if (light_orbit_enabled) "enabled" else "fixed"});
+        }
+        if (action.cycle_debug_view) {
+            debug_view = debug_view.next();
+            std.log.info("Debug view: {s}", .{debug_view.label()});
+        }
+        if (action.reset_camera) {
+            camera.reset();
+            std.log.info("Camera reset", .{});
+        }
         if (!animation_paused) {
             elapsed_seconds += delta_time_seconds;
+        }
+        if (light_orbit_enabled) {
+            light_elapsed_seconds += delta_time_seconds;
         }
 
         const live_size = platform.drawableSize();
@@ -229,10 +293,17 @@ pub fn main(init: std.process.Init) !void {
             if (swapchain_needs_recreate) continue;
         }
 
+        camera.update(input_state, action, swapchain.extent.height, delta_time_seconds);
+
         const scene = buildShowcaseScene(elapsed_seconds, scene_meshes);
         const aspect_ratio: f32 = @as(f32, @floatFromInt(swapchain.extent.width)) /
             @as(f32, @floatFromInt(swapchain.extent.height));
-        const view_projection = camera.viewProjectionMatrix(aspect_ratio);
+        const frame_uniforms = buildFrameUniforms(
+            camera,
+            aspect_ratio,
+            light_elapsed_seconds,
+            debug_view,
+        );
 
         const frame_outcome = try renderMeshFrame(
             vk_device,
@@ -244,7 +315,7 @@ pub fn main(init: std.process.Init) !void {
             &mesh_pipeline,
             &mesh_buffer,
             &frames[@as(usize, frame_index)],
-            view_projection,
+            &frame_uniforms,
             &scene.instances,
             &scene.batches,
         );
@@ -274,11 +345,26 @@ pub fn main(init: std.process.Init) !void {
 const SceneInput = struct {
     left_alt: bool = false,
     right_alt: bool = false,
+    move_forward: bool = false,
+    move_backward: bool = false,
+    move_left: bool = false,
+    move_right: bool = false,
+    orbit_dragging: bool = false,
+    pan_dragging: bool = false,
+    last_mouse_position: ?fr.event.MousePosition = null,
 
     const Action = struct {
         quit: bool = false,
         toggle_fullscreen: bool = false,
         toggle_pause: bool = false,
+        toggle_light_orbit: bool = false,
+        cycle_debug_view: bool = false,
+        reset_camera: bool = false,
+        scroll_steps: i32 = 0,
+        orbit_delta_x: i32 = 0,
+        orbit_delta_y: i32 = 0,
+        pan_delta_x: i32 = 0,
+        pan_delta_y: i32 = 0,
     };
 
     fn processEvents(self: *SceneInput, events: []const fr.event.Event) Action {
@@ -290,6 +376,10 @@ const SceneInput = struct {
                     switch (key) {
                         .lalt => self.left_alt = key_down,
                         .ralt => self.right_alt = key_down,
+                        .e => self.move_forward = key_down,
+                        .d => self.move_backward = key_down,
+                        .s => self.move_left = key_down,
+                        .f => self.move_right = key_down,
                         .escape => {
                             if (event == .key_pressed) action.quit = true;
                         },
@@ -301,11 +391,60 @@ const SceneInput = struct {
                         .space => {
                             if (event == .key_pressed) action.toggle_pause = true;
                         },
+                        .l => {
+                            if (event == .key_pressed) action.toggle_light_orbit = true;
+                        },
+                        .v => {
+                            if (event == .key_pressed) action.cycle_debug_view = true;
+                        },
+                        .r => {
+                            if (event == .key_pressed) action.reset_camera = true;
+                        },
                         else => {},
                     }
                 },
-                .reset_keyboard, .reset_all => self.* = .{},
-                else => {},
+                .mouse_pressed => |mouse| {
+                    self.last_mouse_position = mouse.pos;
+                    if (mouse.button == .left) self.orbit_dragging = true;
+                    if (mouse.button == .right) self.pan_dragging = true;
+                },
+                .mouse_released => |mouse| {
+                    self.last_mouse_position = mouse.pos;
+                    if (mouse.button == .left) self.orbit_dragging = false;
+                    if (mouse.button == .right) self.pan_dragging = false;
+                },
+                .mouse_move => |position| {
+                    if (self.last_mouse_position) |previous| {
+                        const delta_x: i32 = @as(i32, position.x) - @as(i32, previous.x);
+                        const delta_y: i32 = @as(i32, position.y) - @as(i32, previous.y);
+                        if (self.orbit_dragging) {
+                            action.orbit_delta_x +|= delta_x;
+                            action.orbit_delta_y +|= delta_y;
+                        }
+                        if (self.pan_dragging) {
+                            action.pan_delta_x +|= delta_x;
+                            action.pan_delta_y +|= delta_y;
+                        }
+                    }
+                    self.last_mouse_position = position;
+                },
+                .mouse_scroll => |scroll| {
+                    action.scroll_steps +|= @as(i32, scroll.value);
+                },
+                .reset_keyboard => {
+                    self.left_alt = false;
+                    self.right_alt = false;
+                    self.move_forward = false;
+                    self.move_backward = false;
+                    self.move_left = false;
+                    self.move_right = false;
+                },
+                .reset_mouse => {
+                    self.orbit_dragging = false;
+                    self.pan_dragging = false;
+                    self.last_mouse_position = null;
+                },
+                .reset_all => self.* = .{},
             }
         }
         return action;
@@ -324,22 +463,28 @@ const DrawBatch = struct {
 };
 
 const ShowcaseScene = struct {
-    instances: [4]GPUInstance,
+    instances: [5]GPUInstance,
     batches: [2]DrawBatch,
 };
 
-/// Builds a central rotating cube plus three orbiting satellites (one cube and two pyramids)
-/// grouped into two instanced draw batches to exercise mega-buffer slicing and `first_instance`.
+/// Builds a matte floor slab, a central glossy cube, and three orbiting satellites (one dielectric
+/// cube and two metallic pyramids, one non-uniformly scaled to verify `normal / scale`).
 fn buildShowcaseScene(elapsed_seconds: f32, meshes: SceneMeshes) ShowcaseScene {
     assert(std.math.isFinite(elapsed_seconds));
     assert(elapsed_seconds >= 0.0);
     assert(meshes.cube.index_count > 0);
     assert(meshes.pyramid.index_count > 0);
 
+    const floor_transform = Transform.init(
+        Vec3.init(0.0, -1.65, 0.0),
+        Quaternion.identity,
+        Vec3.init(10.0, 0.2, 10.0),
+    );
+
     const central_rotation = Quaternion.rotateY(elapsed_seconds * 0.7).mul(
         Quaternion.rotateX(elapsed_seconds * 0.45),
     );
-    const central_cube_transform = Transform.init(Vec3.zero, central_rotation, Vec3.splat(1.3));
+    const central_cube_transform = Transform.init(Vec3.zero, central_rotation, Vec3.splat(1.25));
 
     const orbit_base_angle = elapsed_seconds * 1.15;
     const third_turn: f32 = (2.0 * std.math.pi) / 3.0;
@@ -357,7 +502,7 @@ fn buildShowcaseScene(elapsed_seconds: f32, meshes: SceneMeshes) ShowcaseScene {
     const satellite_cube_transform = Transform.init(
         satellite_cube_position,
         satellite_cube_rotation,
-        Vec3.splat(0.72),
+        Vec3.splat(0.70),
     );
 
     const pyramid_first_angle = orbit_base_angle + third_turn;
@@ -389,56 +534,224 @@ fn buildShowcaseScene(elapsed_seconds: f32, meshes: SceneMeshes) ShowcaseScene {
     const pyramid_second_transform = Transform.init(
         pyramid_second_position,
         pyramid_second_rotation,
-        Vec3.splat(0.88),
+        Vec3.init(1.5, 0.55, 1.0),
     );
 
     return .{
         .instances = .{
             .{
+                .transform = floor_transform,
+                .base_color = .{ 0.20, 0.22, 0.26, 1.0 },
+                .roughness = 0.85,
+                .metallic = 0.0,
+            },
+            .{
                 .transform = central_cube_transform,
-                .tint = .{ 1.0, 1.0, 1.0, 1.0 },
+                .base_color = .{ 0.72, 0.16, 0.14, 1.0 },
+                .roughness = 0.25,
+                .metallic = 0.0,
             },
             .{
                 .transform = satellite_cube_transform,
-                .tint = .{ 0.76, 0.92, 1.0, 1.0 },
+                .base_color = .{ 0.14, 0.56, 0.62, 1.0 },
+                .roughness = 0.45,
+                .metallic = 0.0,
             },
             .{
                 .transform = pyramid_first_transform,
-                .tint = .{ 1.0, 0.92, 0.76, 1.0 },
+                .base_color = .{ 0.95, 0.72, 0.28, 1.0 },
+                .roughness = 0.28,
+                .metallic = 1.0,
             },
             .{
                 .transform = pyramid_second_transform,
-                .tint = .{ 1.0, 0.80, 0.92, 1.0 },
+                .base_color = .{ 0.86, 0.89, 0.94, 1.0 },
+                .roughness = 0.18,
+                .metallic = 1.0,
             },
         },
         .batches = .{
             .{
                 .mesh = meshes.cube,
                 .first_instance = 0,
-                .instance_count = 2,
+                .instance_count = 3,
             },
             .{
                 .mesh = meshes.pyramid,
-                .first_instance = 2,
+                .first_instance = 3,
                 .instance_count = 2,
             },
         },
     };
 }
 
-const PerspectiveCamera = struct {
-    position: Vec3,
-    target: Vec3,
-    up: Vec3,
-    field_of_view_y_radians: f32,
-    clip_near: f32,
-    clip_far: f32,
+fn buildFrameUniforms(
+    camera: OrbitCamera,
+    aspect_ratio: f32,
+    light_elapsed_seconds: f32,
+    debug_view: DebugView,
+) FrameUniforms {
+    assert(std.math.isFinite(aspect_ratio));
+    assert(aspect_ratio > 0.0);
+    assert(std.math.isFinite(light_elapsed_seconds));
+    assert(light_elapsed_seconds >= 0.0);
 
-    fn viewMatrix(self: PerspectiveCamera) Mat4 {
-        return Mat4.lookAt(self.position, self.target, self.up);
+    const camera_position = camera.eyePosition();
+    const view_projection = camera.viewProjectionMatrix(aspect_ratio);
+
+    const sun_orbit_speed_radians_per_second: f32 = 0.65;
+    const base_sun_azimuth_radians: f32 = std.math.atan2(@as(f32, 0.55), @as(f32, 0.45));
+    const sun_azimuth = base_sun_azimuth_radians +
+        light_elapsed_seconds * sun_orbit_speed_radians_per_second;
+    const horizontal_radius: f32 = @sqrt(@as(f32, 0.55 * 0.55 + 0.45 * 0.45));
+    const to_light = Vec3.init(
+        @sin(sun_azimuth) * horizontal_radius,
+        0.80,
+        @cos(sun_azimuth) * horizontal_radius,
+    ).normalize();
+
+    return .{
+        .view_projection = view_projection,
+        .camera_position = .{ camera_position.x, camera_position.y, camera_position.z },
+        .debug_view = @backingInt(debug_view),
+        .to_light = .{ to_light.x, to_light.y, to_light.z },
+        // Lambertian `albedo / pi` divides by pi, so ~2.1 linear radiance gives bright diffuse
+        // (~0.67 max) while keeping untonemapped output clean on the sRGB swapchain.
+        .light_color = .{ 2.1, 2.02, 1.88 },
+        .sky_ambient = .{ 0.12, 0.17, 0.26 },
+        .ground_ambient = .{ 0.05, 0.04, 0.035 },
+    };
+}
+
+const OrbitCamera = struct {
+    target: Vec3 = Vec3.zero,
+    yaw_radians: f32 = default_yaw_radians,
+    pitch_radians: f32 = default_pitch_radians,
+    distance: f32 = default_distance,
+    field_of_view_y_radians: f32 = std.math.degreesToRadians(55.0),
+    clip_near: f32 = 0.1,
+    clip_far: f32 = 100.0,
+
+    const default_yaw_radians: f32 = 0.35;
+    const default_pitch_radians: f32 = 0.40;
+    const default_distance: f32 = 6.5;
+    // Clamp below +/-90 deg so camera forward never becomes collinear with world up.
+    const pitch_radians_max: f32 = 1.48;
+    const distance_min: f32 = 1.5;
+    const distance_max: f32 = 35.0;
+    const target_limit: f32 = 100.0;
+    const orbit_radians_per_viewport_height: f32 = std.math.pi;
+    const zoom_factor_per_step: f32 = 0.90;
+    const ground_pan_speed_per_distance: f32 = 0.85;
+
+    fn reset(self: *OrbitCamera) void {
+        self.target = Vec3.zero;
+        self.yaw_radians = default_yaw_radians;
+        self.pitch_radians = default_pitch_radians;
+        self.distance = default_distance;
     }
 
-    fn projectionMatrix(self: PerspectiveCamera, aspect_ratio: f32) Mat4 {
+    fn update(
+        self: *OrbitCamera,
+        input: SceneInput,
+        action: SceneInput.Action,
+        viewport_height_pixels: u32,
+        delta_time_seconds: f32,
+    ) void {
+        assert(viewport_height_pixels > 0);
+        assert(std.math.isFinite(delta_time_seconds));
+        assert(delta_time_seconds >= 0.0);
+
+        const height_pixels: f32 = @floatFromInt(viewport_height_pixels);
+
+        if (action.orbit_delta_x != 0 or action.orbit_delta_y != 0) {
+            const radians_per_pixel = orbit_radians_per_viewport_height / height_pixels;
+            const next_yaw = self.yaw_radians -
+                @as(f32, @floatFromInt(action.orbit_delta_x)) * radians_per_pixel;
+            const next_pitch = self.pitch_radians +
+                @as(f32, @floatFromInt(action.orbit_delta_y)) * radians_per_pixel;
+            assert(std.math.isFinite(next_yaw));
+            assert(std.math.isFinite(next_pitch));
+            self.yaw_radians = @rem(next_yaw, 2.0 * std.math.pi);
+            self.pitch_radians = std.math.clamp(next_pitch, -pitch_radians_max, pitch_radians_max);
+        }
+
+        if (action.scroll_steps != 0) {
+            const clamped_steps = std.math.clamp(action.scroll_steps, -64, 64);
+            const zoom_multiplier = std.math.pow(
+                f32,
+                zoom_factor_per_step,
+                @as(f32, @floatFromInt(clamped_steps)),
+            );
+            const next_distance = self.distance * zoom_multiplier;
+            assert(std.math.isFinite(next_distance));
+            self.distance = std.math.clamp(next_distance, distance_min, distance_max);
+        }
+
+        if (action.pan_delta_x != 0 or action.pan_delta_y != 0) {
+            const eye = self.eyePosition();
+            const forward = self.target.sub(eye).normalize();
+            const right = forward.cross(Vec3.unit_y).normalize();
+            const camera_up = right.cross(forward);
+            const world_height = 2.0 * self.distance * @tan(self.field_of_view_y_radians * 0.5);
+            const world_per_pixel = world_height / height_pixels;
+            const delta_right = -@as(f32, @floatFromInt(action.pan_delta_x)) * world_per_pixel;
+            const delta_up = @as(f32, @floatFromInt(action.pan_delta_y)) * world_per_pixel;
+            const pan_offset = right.scale(delta_right).add(camera_up.scale(delta_up));
+            self.applyTargetOffset(pan_offset);
+        }
+
+        const forward_axis: f32 = @as(f32, if (input.move_forward) 1.0 else 0.0) -
+            @as(f32, if (input.move_backward) 1.0 else 0.0);
+        const right_axis: f32 = @as(f32, if (input.move_right) 1.0 else 0.0) -
+            @as(f32, if (input.move_left) 1.0 else 0.0);
+        if (forward_axis != 0.0 or right_axis != 0.0) {
+            const input_length = @sqrt(forward_axis * forward_axis + right_axis * right_axis);
+            assert(input_length > 0.0);
+            const step_distance =
+                self.distance * ground_pan_speed_per_distance * delta_time_seconds;
+            const ground_forward = Vec3.init(-@sin(self.yaw_radians), 0.0, -@cos(self.yaw_radians));
+            const ground_right = Vec3.init(@cos(self.yaw_radians), 0.0, -@sin(self.yaw_radians));
+            const move_offset = ground_forward.scale((forward_axis / input_length) * step_distance)
+                .add(ground_right.scale((right_axis / input_length) * step_distance));
+            self.applyTargetOffset(move_offset);
+        }
+
+        assert(self.pitch_radians >= -pitch_radians_max);
+        assert(self.pitch_radians <= pitch_radians_max);
+        assert(self.distance >= distance_min);
+        assert(self.distance <= distance_max);
+    }
+
+    fn applyTargetOffset(self: *OrbitCamera, offset: Vec3) void {
+        const next_x = self.target.x + offset.x;
+        const next_y = self.target.y + offset.y;
+        const next_z = self.target.z + offset.z;
+        assert(std.math.isFinite(next_x));
+        assert(std.math.isFinite(next_y));
+        assert(std.math.isFinite(next_z));
+        self.target = .{
+            .x = std.math.clamp(next_x, -target_limit, target_limit),
+            .y = std.math.clamp(next_y, -target_limit, target_limit),
+            .z = std.math.clamp(next_z, -target_limit, target_limit),
+        };
+    }
+
+    fn eyePosition(self: OrbitCamera) Vec3 {
+        const cos_pitch = @cos(self.pitch_radians);
+        const offset = Vec3.init(
+            cos_pitch * @sin(self.yaw_radians) * self.distance,
+            @sin(self.pitch_radians) * self.distance,
+            cos_pitch * @cos(self.yaw_radians) * self.distance,
+        );
+        return self.target.add(offset);
+    }
+
+    fn viewMatrix(self: OrbitCamera) Mat4 {
+        return Mat4.lookAt(self.eyePosition(), self.target, Vec3.unit_y);
+    }
+
+    fn projectionMatrix(self: OrbitCamera, aspect_ratio: f32) Mat4 {
         assert(std.math.isFinite(aspect_ratio));
         assert(aspect_ratio > 0.0);
         return Mat4.perspectiveVulkan(
@@ -449,7 +762,7 @@ const PerspectiveCamera = struct {
         );
     }
 
-    fn viewProjectionMatrix(self: PerspectiveCamera, aspect_ratio: f32) Mat4 {
+    fn viewProjectionMatrix(self: OrbitCamera, aspect_ratio: f32) Mat4 {
         return self.projectionMatrix(aspect_ratio).mul(self.viewMatrix());
     }
 };
@@ -644,76 +957,6 @@ const Mat4 = extern struct {
             }
         }
         return result;
-    }
-
-    fn translate(offset: Vec3) Mat4 {
-        assert(std.math.isFinite(offset.x));
-        assert(std.math.isFinite(offset.y));
-        assert(std.math.isFinite(offset.z));
-        return .{
-            .columns = .{
-                .{ 1.0, 0.0, 0.0, 0.0 },
-                .{ 0.0, 1.0, 0.0, 0.0 },
-                .{ 0.0, 0.0, 1.0, 0.0 },
-                .{ offset.x, offset.y, offset.z, 1.0 },
-            },
-        };
-    }
-
-    fn scale(factors: Vec3) Mat4 {
-        assert(std.math.isFinite(factors.x));
-        assert(std.math.isFinite(factors.y));
-        assert(std.math.isFinite(factors.z));
-        return .{
-            .columns = .{
-                .{ factors.x, 0.0, 0.0, 0.0 },
-                .{ 0.0, factors.y, 0.0, 0.0 },
-                .{ 0.0, 0.0, factors.z, 0.0 },
-                .{ 0.0, 0.0, 0.0, 1.0 },
-            },
-        };
-    }
-
-    fn rotateX(angle_radians: f32) Mat4 {
-        assert(std.math.isFinite(angle_radians));
-        const cosine = @cos(angle_radians);
-        const sine = @sin(angle_radians);
-        return .{
-            .columns = .{
-                .{ 1.0, 0.0, 0.0, 0.0 },
-                .{ 0.0, cosine, sine, 0.0 },
-                .{ 0.0, -sine, cosine, 0.0 },
-                .{ 0.0, 0.0, 0.0, 1.0 },
-            },
-        };
-    }
-
-    fn rotateY(angle_radians: f32) Mat4 {
-        assert(std.math.isFinite(angle_radians));
-        const cosine = @cos(angle_radians);
-        const sine = @sin(angle_radians);
-        return .{
-            .columns = .{
-                .{ cosine, 0.0, -sine, 0.0 },
-                .{ 0.0, 1.0, 0.0, 0.0 },
-                .{ sine, 0.0, cosine, 0.0 },
-                .{ 0.0, 0.0, 0.0, 1.0 },
-            },
-        };
-    }
-
-    fn rotateZ(angle_radians: f32) Mat4 {
-        assert(std.math.isFinite(angle_radians));
-        const cosine = @cos(angle_radians);
-        const sine = @sin(angle_radians);
-        return .{
-            .columns = .{
-                .{ cosine, sine, 0.0, 0.0 },
-                .{ -sine, cosine, 0.0, 0.0 },
-                .{ 0.0, 0.0, 1.0, 0.0 },
-                .{ 0.0, 0.0, 0.0, 1.0 },
-            },
-        };
     }
 
     /// Right-handed Y-up view transform looking from `eye` toward `target` (camera forward = -Z).
@@ -1392,12 +1635,20 @@ const MeshPipeline = struct {
         }, null);
         defer vk_device.destroyShaderModule(logical_device, shader_module, null);
 
-        const descriptor_bindings = [_]vk.DescriptorSetLayoutBinding{.{
-            .binding = 0,
-            .descriptor_type = .storage_buffer,
-            .descriptor_count = 1,
-            .stage_flags = .{ .vertex = true },
-        }};
+        const descriptor_bindings = [_]vk.DescriptorSetLayoutBinding{
+            .{
+                .binding = 0,
+                .descriptor_type = .storage_buffer,
+                .descriptor_count = 1,
+                .stage_flags = .{ .vertex = true },
+            },
+            .{
+                .binding = 1,
+                .descriptor_type = .uniform_buffer,
+                .descriptor_count = 1,
+                .stage_flags = .{ .vertex = true, .fragment = true },
+            },
+        };
         const descriptor_set_layout = try vk_device.createDescriptorSetLayout(logical_device, &.{
             .flags = .{ .push_descriptor = true },
             .binding_count = descriptor_bindings.len,
@@ -1608,6 +1859,7 @@ const FrameSync = struct {
     image_available: vk.Semaphore,
     in_flight_fence: vk.Fence,
     instance_buffer: HostBuffer,
+    uniform_buffer: HostBuffer,
 
     const count_max: u32 = 2;
 
@@ -1654,12 +1906,22 @@ const FrameSync = struct {
         errdefer vk_device.destroyFence(logical_device, in_flight_fence, null);
         assert(in_flight_fence != .null);
 
-        const instance_buffer = try HostBuffer.init(
+        var instance_buffer = try HostBuffer.init(
             vk_device,
             logical_device,
             memory_properties,
             instance_buffer_size_bytes,
             .{ .storage_buffer = true },
+            .prefer_device_local,
+        );
+        errdefer instance_buffer.deinit(vk_device, logical_device);
+
+        const uniform_buffer = try HostBuffer.init(
+            vk_device,
+            logical_device,
+            memory_properties,
+            @sizeOf(FrameUniforms),
+            .{ .uniform_buffer = true },
             .prefer_device_local,
         );
 
@@ -1669,6 +1931,7 @@ const FrameSync = struct {
             .image_available = image_available,
             .in_flight_fence = in_flight_fence,
             .instance_buffer = instance_buffer,
+            .uniform_buffer = uniform_buffer,
         };
     }
 
@@ -1681,7 +1944,9 @@ const FrameSync = struct {
         assert(self.image_available != .null);
         assert(self.in_flight_fence != .null);
         assert(self.instance_buffer.handle != .null);
+        assert(self.uniform_buffer.handle != .null);
 
+        self.uniform_buffer.deinit(vk_device, logical_device);
         self.instance_buffer.deinit(vk_device, logical_device);
         vk_device.destroyFence(logical_device, self.in_flight_fence, null);
         vk_device.destroySemaphore(logical_device, self.image_available, null);
@@ -1696,6 +1961,7 @@ const FrameSync = struct {
         assert(self.image_available == .null);
         assert(self.in_flight_fence == .null);
         assert(self.instance_buffer.handle == .null);
+        assert(self.uniform_buffer.handle == .null);
     }
 
     fn initAll(
@@ -1777,7 +2043,7 @@ fn renderMeshFrame(
     mesh_pipeline: *const MeshPipeline,
     mesh_buffer: *const MeshBuffer,
     frame: *const FrameSync,
-    view_projection: Mat4,
+    frame_uniforms: *const FrameUniforms,
     instances: []const GPUInstance,
     batches: []const DrawBatch,
 ) !FrameOutcome {
@@ -1791,6 +2057,8 @@ fn renderMeshFrame(
     assert(mesh_pipeline.handle != .null);
     assert(mesh_buffer.vertex_buffer.handle != .null);
     assert(mesh_buffer.index_buffer.handle != .null);
+    assert(frame.instance_buffer.handle != .null);
+    assert(frame.uniform_buffer.handle != .null);
     assert(instances.len > 0);
     assert(instances.len <= instance_count_max);
     assert(batches.len > 0);
@@ -1839,6 +2107,7 @@ fn renderMeshFrame(
     const instance_count: u32 = @intCast(instances.len);
     const frame_instances = frame.instance_buffer.mappedSlice(GPUInstance, instance_count);
     @memcpy(frame_instances, instances);
+    frame.uniform_buffer.mappedSlice(FrameUniforms, 1)[0] = frame_uniforms.*;
 
     try recordMeshCommands(
         vk_device,
@@ -1850,7 +2119,7 @@ fn renderMeshFrame(
         mesh_pipeline,
         mesh_buffer,
         &frame.instance_buffer,
-        view_projection,
+        &frame.uniform_buffer,
         instance_count,
         batches,
     );
@@ -1931,7 +2200,7 @@ fn recordMeshCommands(
     mesh_pipeline: *const MeshPipeline,
     mesh_buffer: *const MeshBuffer,
     instance_buffer: *const HostBuffer,
-    view_projection: Mat4,
+    uniform_buffer: *const HostBuffer,
     instance_count: u32,
     batches: []const DrawBatch,
 ) !void {
@@ -1946,6 +2215,7 @@ fn recordMeshCommands(
     assert(mesh_buffer.vertex_buffer.handle != .null);
     assert(mesh_buffer.index_buffer.handle != .null);
     assert(instance_buffer.handle != .null);
+    assert(uniform_buffer.handle != .null);
     assert(instance_count > 0);
     assert(instance_count <= instance_count_max);
     assert(batches.len > 0);
@@ -2041,19 +2311,34 @@ fn recordMeshCommands(
     vk_device.cmdSetViewport(command_buffer, 0, &.{viewport});
     vk_device.cmdSetScissor(command_buffer, 0, &.{scissor});
 
-    const buffer_infos = [_]vk.DescriptorBufferInfo{.{
+    const instance_buffer_infos = [_]vk.DescriptorBufferInfo{.{
         .buffer = instance_buffer.handle,
         .offset = 0,
         .range = instance_buffer.size_bytes,
     }};
-    vk_device.cmdPushDescriptorSet(command_buffer, .graphics, mesh_pipeline.layout, 0, &.{.{
-        .dst_set = .null,
-        .dst_binding = 0,
-        .dst_array_element = 0,
-        .descriptor_count = 1,
-        .descriptor_type = .storage_buffer,
-        .p_buffer_info = &buffer_infos,
-    }});
+    const uniform_buffer_infos = [_]vk.DescriptorBufferInfo{.{
+        .buffer = uniform_buffer.handle,
+        .offset = 0,
+        .range = uniform_buffer.size_bytes,
+    }};
+    vk_device.cmdPushDescriptorSet(command_buffer, .graphics, mesh_pipeline.layout, 0, &.{
+        .{
+            .dst_set = .null,
+            .dst_binding = 0,
+            .dst_array_element = 0,
+            .descriptor_count = 1,
+            .descriptor_type = .storage_buffer,
+            .p_buffer_info = &instance_buffer_infos,
+        },
+        .{
+            .dst_set = .null,
+            .dst_binding = 1,
+            .dst_array_element = 0,
+            .descriptor_count = 1,
+            .descriptor_type = .uniform_buffer,
+            .p_buffer_info = &uniform_buffer_infos,
+        },
+    });
 
     vk_device.cmdBindVertexBuffers(
         command_buffer,
@@ -2074,7 +2359,6 @@ fn recordMeshCommands(
         assert(batch.instance_count <= instance_count - batch.first_instance);
 
         const push_constants: MeshPushConstants = .{
-            .view_projection = view_projection,
             .first_instance = batch.first_instance,
         };
         vk_device.cmdPushConstants(
