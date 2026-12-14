@@ -42,6 +42,10 @@ pub fn build(b: *std.Build) !void {
             .name = "vulkan",
             .module = vulkan,
         },
+        .{
+            .name = "quad_shader",
+            .module = quad_shader_module,
+        },
     };
 
     const fracture = b.addModule("fracture", .{
@@ -75,9 +79,6 @@ pub fn build(b: *std.Build) !void {
                 .{ .name = "fracture", .module = fracture },
             },
         });
-        if (std.mem.eql(u8, example, "gpu")) {
-            entrypoint.addImport("quad_shader", quad_shader_module);
-        }
 
         const exe = b.addExecutable(.{
             .name = example,

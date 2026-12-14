@@ -5,14 +5,13 @@ const profile = @import("profiling.zig");
 const types = @import("types.zig");
 const Color = types.Color;
 const Bitmap = @import("bitmap.zig");
-const png = @import("stdx/png.zig");
-pub const monogram = @import("monogram.zig");
 
 const AABB = @import("shapes.zig").AABB;
 const FrameBuffer = @import("FrameBuffer.zig");
 const Platform = @import("platform.zig");
 
 const Renderer = @import("renderer.zig");
+const monogram = Renderer.monogram;
 const TileWorkers = @import("TileWorkers.zig");
 
 const Self = @This();
@@ -26,6 +25,8 @@ head: u8 = 1,
 prepared_commands: PreparedCommandBuffer,
 command_buffer: Renderer.CommandBuffer,
 workers: TileWorkers = .{},
+draw_count_max: u32 = 0,
+last_frame_stats: Renderer.DrawStats = .{},
 
 const render_tile_size: u64 = 64;
 
@@ -75,22 +76,30 @@ const PreparedCommandBuffer = struct {
     headers: []Header,
     data: []align(data_alignment) u8,
     tile_bounds: []TileBounds,
+    command_capacity: u32,
+    data_capacity: usize,
 
     fn appendHeader(self: *PreparedCommandBuffer, header: Header, bounds: TileBounds) void {
         const index = self.headers.len;
-        assert(index == self.tile_bounds.len and index < MAX_COMMANDS);
+        assert(index == self.tile_bounds.len);
+        assert(index < self.command_capacity);
         self.headers.len += 1;
         self.tile_bounds.len += 1;
         self.headers[index] = header;
         self.tile_bounds[index] = bounds;
     }
 
-    fn bin(self: PreparedCommandBuffer, cols: usize, rows: usize, arena: std.mem.Allocator) !TileBins {
+    fn bin(
+        self: PreparedCommandBuffer,
+        cols: usize,
+        rows: usize,
+        arena: std.mem.Allocator,
+    ) !TileBins {
         assert(self.headers.len == self.tile_bounds.len);
-        assert(self.headers.len <= MAX_COMMANDS);
+        assert(self.headers.len <= self.command_capacity);
         assert(cols <= 1024 and rows <= 1024); // ceil(maxInt(u16) / 64)
         const tile_count = cols * rows;
-        const counts = try arena.alloc(u16, tile_count);
+        const counts = try arena.alloc(u32, tile_count);
         @memset(counts, 0);
 
         for (self.tile_bounds) |bounds| {
@@ -130,12 +139,12 @@ const PreparedCommandBuffer = struct {
 };
 
 pub const Config = struct {
+    common: Renderer.CommonConfig = .{},
     /// A windowed renderer borrows the live platform and sizes its buffer to the drawable.
     platform: ?*Platform = null,
     /// Dimensions for headless rendering.
     width: u16 = 0,
     height: u16 = 0,
-    missing_texture_color: Color,
     front_face_winding_order: enum { clockwise, anticlockwise } = .clockwise,
     cull_mode: enum { none, front, back } = .back,
     /// NOTE(adi): If workers are setup and renderer location in memory changes this might be
@@ -150,12 +159,10 @@ pub const TileJob = struct {
     command_data: []align(PreparedCommandBuffer.data_alignment) const u8,
 };
 
-const max_visible_draws = 16_384;
-const MAX_COMMANDS = 1 + max_visible_draws; // The frame clear is also binned.
-const MAX_FRONTEND_COMMANDS = max_visible_draws + 4096; // Includes view changes and subpixel draws.
-comptime {
-    assert(MAX_COMMANDS <= std.math.maxInt(u16)); // A tile's bin can contain every command.
-}
+const draw_count_limit: u32 = Renderer.CommonConfig.draw_count_limit;
+// Reserve headroom for mid-frame `pushClear` commands so they do not consume `draw_count_max`.
+const clear_command_headroom: u32 = 64;
+const frontend_command_headroom: u32 = 4096; // Includes view changes, clears, and subpixel draws.
 const max_command_size = std.mem.alignForward(
     usize,
     @max(
@@ -166,45 +173,69 @@ const max_command_size = std.mem.alignForward(
     ),
     PreparedCommandBuffer.data_alignment,
 );
-// HACK: Figure out a better estimate. We should proabbly use stdx.GrowingBuffer
-const MAX_DATA = MAX_COMMANDS * max_command_size;
+comptime {
+    const command_capacity_max: u64 = 1 + clear_command_headroom + draw_count_limit;
+    assert(command_capacity_max <= std.math.maxInt(u32));
+    assert(command_capacity_max * max_command_size <= std.math.maxInt(u32));
+}
 
 pub fn init(
     self: *Self,
     gpa: std.mem.Allocator,
     config: Config,
 ) !void {
+    if (config.common.draw_count_max == 0 or config.common.draw_count_max > draw_count_limit) {
+        return error.InvalidDrawCountMax;
+    }
+
     const size: Platform.PixelSize = if (config.platform) |platform|
         platform.drawableSize()
     else
         .{ .width = config.width, .height = config.height };
     if (size.width == 0 or size.height == 0) return error.InvalidFramebuffer;
+
+    const prepared_command_capacity: u32 = 1 + clear_command_headroom + config.common.draw_count_max;
+    const prepared_data_capacity: usize = @as(usize, prepared_command_capacity) * max_command_size;
+    const frontend_command_capacity: usize = @as(usize, config.common.draw_count_max) +
+        frontend_command_headroom;
+
     self.platform = config.platform;
     self.workers = .{};
+    self.draw_count_max = config.common.draw_count_max;
+    self.last_frame_stats = .{};
     self.back_buffer = try .initCapacity(size.width, size.height, gpa);
     errdefer self.back_buffer.deinit(gpa);
 
-    const headers = try gpa.alloc(PreparedCommandBuffer.Header, MAX_COMMANDS);
+    const headers = try gpa.alloc(PreparedCommandBuffer.Header, prepared_command_capacity);
     errdefer gpa.free(headers);
 
-    const tile_bounds = try gpa.alloc(TileBounds, MAX_COMMANDS);
+    const tile_bounds = try gpa.alloc(TileBounds, prepared_command_capacity);
     errdefer gpa.free(tile_bounds);
 
     const data = try gpa.alignedAlloc(
         u8,
         .fromByteUnits(PreparedCommandBuffer.data_alignment),
-        MAX_DATA,
+        prepared_data_capacity,
     );
     errdefer gpa.free(data);
 
-    var commands = try std.ArrayList(Renderer.Command).initCapacity(gpa, MAX_FRONTEND_COMMANDS);
+    var commands = try std.ArrayList(Renderer.Command).initCapacity(
+        gpa,
+        frontend_command_capacity,
+    );
     errdefer commands.deinit(gpa);
 
     const missing_pixels = try gpa.alloc(u32, 1);
     errdefer gpa.free(missing_pixels);
-    missing_pixels[0] = config.missing_texture_color.toARGB();
+    missing_pixels[0] = config.common.missing_texture_color.toARGB();
 
-    self.prepared_commands = .{ .headers = headers, .data = data, .tile_bounds = tile_bounds };
+    self.prepared_commands = .{
+        .headers = headers,
+        .data = data,
+        .tile_bounds = tile_bounds,
+        .command_capacity = prepared_command_capacity,
+        .data_capacity = prepared_data_capacity,
+    };
     self.prepared_commands.headers.len = 0;
     self.prepared_commands.data.len = 0;
     self.prepared_commands.tile_bounds.len = 0;
@@ -214,8 +245,14 @@ pub fn init(
     self.textures = @splat(.{ .width = 1, .height = 1, .pixels = missing_pixels });
     self.head = 1;
     if (config.workers) |workers| {
-        const cols = (@as(usize, size.width) + render_tile_size - 1) / render_tile_size;
-        const rows = (@as(usize, size.height) + render_tile_size - 1) / render_tile_size;
+        const cols = @divFloor(
+            @as(usize, size.width) + render_tile_size - 1,
+            render_tile_size,
+        );
+        const rows = @divFloor(
+            @as(usize, size.height) + render_tile_size - 1,
+            render_tile_size,
+        );
         try self.workers.init(gpa, cols * rows, workers);
     }
 }
@@ -224,15 +261,34 @@ pub fn deinit(self: *Self, gpa: std.mem.Allocator) void {
     self.workers.deinit(gpa);
     self.back_buffer.deinit(gpa);
     self.command_buffer.commands.deinit(gpa);
-    self.prepared_commands.headers.len = MAX_COMMANDS;
-    self.prepared_commands.data.len = MAX_DATA;
-    self.prepared_commands.tile_bounds.len = MAX_COMMANDS;
+    self.prepared_commands.headers.len = self.prepared_commands.command_capacity;
+    self.prepared_commands.data.len = self.prepared_commands.data_capacity;
+    self.prepared_commands.tile_bounds.len = self.prepared_commands.command_capacity;
     gpa.free(self.prepared_commands.headers);
     gpa.free(self.prepared_commands.data);
     gpa.free(self.prepared_commands.tile_bounds);
     for (self.textures[0..self.head]) |texture| {
         gpa.free(texture.pixels);
     }
+}
+
+pub fn drawableSize(self: *const Self) Platform.PixelSize {
+    assert(self.back_buffer.width > 0);
+    assert(self.back_buffer.height > 0);
+    return .{ .width = self.back_buffer.width, .height = self.back_buffer.height };
+}
+
+pub fn textureSize(self: *const Self, texture: Renderer.Texture) ?Renderer.TextureSize {
+    const index: u32 = @backingInt(texture);
+    if (texture == .missing_texture or index >= self.head) return null;
+    const bitmap = self.textures[index];
+    assert(bitmap.width > 0);
+    assert(bitmap.height > 0);
+    return .{ .width = bitmap.width, .height = bitmap.height };
+}
+
+pub fn lastFrameStats(self: *const Self) Renderer.DrawStats {
+    return self.last_frame_stats;
 }
 
 // A borrowed region of a bitmap. Its first pixel is (0, 0) for sampling,
@@ -268,6 +324,8 @@ const Internal = struct {
         tint: LinearColor,
         texels_per_pixel_x: f32,
         texels_per_pixel_y: f32,
+        flip_x: bool = false,
+        flip_y: bool = false,
     };
 
     pub const DrawSpriteCommand = struct {
@@ -327,15 +385,55 @@ pub fn beginDrawing(self: *Self, clear_color: Color, view: Renderer.View) *Rende
     return &self.command_buffer;
 }
 
+fn appendClearCommand(self: *Self, color: Color) void {
+    if (self.prepared_commands.headers.len >= self.prepared_commands.command_capacity) {
+        @panic("Prepared command buffer capacity exceeded");
+    }
+    const tile_bounds: TileBounds = .{
+        .min_x = 0,
+        .min_y = 0,
+        .max_x = @intCast(@divFloor(
+            @as(usize, self.back_buffer.width) + render_tile_size - 1,
+            render_tile_size,
+        )),
+        .max_y = @intCast(@divFloor(
+            @as(usize, self.back_buffer.height) + render_tile_size - 1,
+            render_tile_size,
+        )),
+    };
+    const bytes = std.mem.asBytes(&Internal.ClearCommand{
+        .color = packClear(color.r, color.g, color.b),
+    });
+    const start = std.mem.alignForward(
+        usize,
+        self.prepared_commands.data.len,
+        @alignOf(Internal.ClearCommand),
+    );
+    self.prepared_commands.data.len = start + bytes.len;
+    assert(self.prepared_commands.data.len <= self.prepared_commands.data_capacity);
+    const dest: []align(@alignOf(Internal.ClearCommand)) u8 = @alignCast(
+        self.prepared_commands.data[start..][0..bytes.len],
+    );
+    @memcpy(dest, bytes);
+    self.prepared_commands.appendHeader(
+        .{ .tag = .clear_screen, .offset = @intCast(start) },
+        tile_bounds,
+    );
+}
+
 fn prepareCommands(self: *Self, command_buffer: *const Renderer.CommandBuffer) void {
-    assert(command_buffer.width == self.back_buffer.width and command_buffer.height == self.back_buffer.height);
+    assert(command_buffer.width == self.back_buffer.width);
+    assert(command_buffer.height == self.back_buffer.height);
     const commands = command_buffer.commands.items;
-    assert(commands.len >= 2);
-    assert(commands[0] == .clear_screen and commands[1] == .set_view);
+    assert(commands.len >= 1);
+    assert(commands[0] == .set_view);
 
     self.prepared_commands.headers.len = 0;
     self.prepared_commands.data.len = 0;
     self.prepared_commands.tile_bounds.len = 0;
+    self.last_frame_stats = .{};
+
+    self.appendClearCommand(command_buffer.clear_color);
 
     var view: Renderer.View = undefined;
     var clip: Renderer.Rect = undefined;
@@ -345,26 +443,53 @@ fn prepareCommands(self: *Self, command_buffer: *const Renderer.CommandBuffer) v
 
         switch (command) {
             .clear_screen => |cc| {
-                if (self.prepared_commands.headers.len >= MAX_COMMANDS) @panic("Prepared command buffer capacity exceeded");
-                const tile_bounds: TileBounds = .{
-                    .min_x = 0,
-                    .min_y = 0,
-                    .max_x = @intCast((self.back_buffer.width + render_tile_size - 1) / render_tile_size),
-                    .max_y = @intCast((self.back_buffer.height + render_tile_size - 1) / render_tile_size),
-                };
-                const bytes = std.mem.asBytes(&Internal.ClearCommand{ .color = packClear(cc.r, cc.g, cc.b) });
+                const clear_color: Color = .{ .r = cc.r, .g = cc.g, .b = cc.b, .a = 1.0 };
+                const covers_back_buffer = clip.x == 0 and clip.y == 0 and
+                    clip.width == self.back_buffer.width and
+                    clip.height == self.back_buffer.height;
+                if (covers_back_buffer) {
+                    self.appendClearCommand(clear_color);
+                    continue;
+                }
+                if (clip.width <= 0 or clip.height <= 0) continue;
+
+                const clear_geometry = Renderer.RectangleGeometry.init(
+                    @floatFromInt(clip.x),
+                    @floatFromInt(clip.y),
+                    @floatFromInt(clip.width),
+                    @floatFromInt(clip.height),
+                    0,
+                    0,
+                    0,
+                );
+                const rectangle = PreparedRectangle.init(
+                    clip,
+                    clear_geometry,
+                    .pixel_centres,
+                ) orelse continue;
+                if (self.prepared_commands.headers.len >= self.prepared_commands.command_capacity) {
+                    @panic("Prepared command buffer capacity exceeded");
+                }
+                const tile_bounds = TileBounds.init(rectangle.bounds);
+                const bytes = std.mem.asBytes(&Internal.DrawRectangleCommand{
+                    .rectangle = rectangle,
+                    .color = PreparedSolidColor.init(clear_color),
+                });
                 const start = std.mem.alignForward(
                     usize,
                     self.prepared_commands.data.len,
-                    @alignOf(Internal.ClearCommand),
+                    @alignOf(Internal.DrawRectangleCommand),
                 );
                 self.prepared_commands.data.len = start + bytes.len;
-                assert(self.prepared_commands.data.len <= MAX_DATA);
-                const dest: []align(@alignOf(Internal.ClearCommand)) u8 = @alignCast(
+                assert(self.prepared_commands.data.len <= self.prepared_commands.data_capacity);
+                const dest: []align(@alignOf(Internal.DrawRectangleCommand)) u8 = @alignCast(
                     self.prepared_commands.data[start..][0..bytes.len],
                 );
                 @memcpy(dest, bytes);
-                self.prepared_commands.appendHeader(.{ .tag = .clear_screen, .offset = @truncate(start) }, tile_bounds);
+                self.prepared_commands.appendHeader(
+                    .{ .tag = .draw_rectangle, .offset = @intCast(start) },
+                    tile_bounds,
+                );
             },
             .set_view => |next| {
                 view = next;
@@ -409,9 +534,16 @@ fn prepareCommands(self: *Self, command_buffer: *const Renderer.CommandBuffer) v
             },
         }
     }
+    self.last_frame_stats.draw_call_count = self.last_frame_stats.quad_count;
 }
 
-fn prepareRectangle(self: *Self, rect: Renderer.DrawRectangleCommand, view: Renderer.View, pixels_per_meter: f32, clip: Renderer.Rect) void {
+fn prepareRectangle(
+    self: *Self,
+    rect: Renderer.DrawRectangleCommand,
+    view: Renderer.View,
+    pixels_per_meter: f32,
+    clip: Renderer.Rect,
+) void {
     const world = rect.rectangle;
     const viewport = view.viewport.?;
     const screen: Renderer.RectangleGeometry = .{
@@ -433,29 +565,40 @@ fn prepareRectangle(self: *Self, rect: Renderer.DrawRectangleCommand, view: Rend
     if (rect.texture) |handle| {
         @setFloatMode(.optimized);
         const texture = self.textureView(handle, rect.source_rect) orelse return;
-        assert(rectangle.width > 0 and rectangle.height > 0);
+        assert(rectangle.width > 0);
+        assert(rectangle.height > 0);
         const texels_per_pixel_x = @as(f32, @floatFromInt(texture.width)) / rectangle.width;
         const texels_per_pixel_y = @as(f32, @floatFromInt(texture.height)) / rectangle.height;
         // Subpixel dimensions can overflow the sampling scale even
         // with finite geometry. Such draws are defined as no-ops.
         if (!std.math.isFinite(texels_per_pixel_x) or !std.math.isFinite(texels_per_pixel_y)) return;
-        if (self.prepared_commands.headers.len >= MAX_COMMANDS) @panic("Prepared command buffer capacity exceeded");
-        if (axis_aligned and rect.tint_srgb == null) {
+        if (self.last_frame_stats.quad_count >= self.draw_count_max or
+            self.prepared_commands.headers.len >= self.prepared_commands.command_capacity)
+        {
+            @panic("Draw command capacity exceeded");
+        }
+        if (axis_aligned and rect.tint_srgb == null and !rect.flip_x and !rect.flip_y) {
             const bytes = std.mem.asBytes(&Internal.DrawSpriteCommand{
                 .rectangle = PreparedSprite.fromRectangle(rectangle),
                 .texture = texture,
                 .texels_per_pixel_x = texels_per_pixel_x,
                 .texels_per_pixel_y = texels_per_pixel_y,
             });
-            const start = std.mem.alignForward(usize, self.prepared_commands.data.len, @alignOf(Internal.DrawSpriteCommand));
+            const start = std.mem.alignForward(
+                usize,
+                self.prepared_commands.data.len,
+                @alignOf(Internal.DrawSpriteCommand),
+            );
             self.prepared_commands.data.len = start + bytes.len;
-            assert(self.prepared_commands.data.len <= MAX_DATA);
-            const dest: []align(@alignOf(Internal.DrawSpriteCommand)) u8 = @alignCast(self.prepared_commands.data[start..][0..bytes.len]);
+            assert(self.prepared_commands.data.len <= self.prepared_commands.data_capacity);
+            const dest: []align(@alignOf(Internal.DrawSpriteCommand)) u8 = @alignCast(
+                self.prepared_commands.data[start..][0..bytes.len],
+            );
             @memcpy(dest, bytes);
             header = .{ .tag = switch (rect.filter) {
                 .bilinear => .draw_sprite_bilinear,
                 .nearest => .draw_sprite_nearest,
-            }, .offset = @truncate(start) };
+            }, .offset = @intCast(start) };
         } else {
             const bytes = std.mem.asBytes(&Internal.DrawTexturedRectangleCommand{
                 .rectangle = rectangle,
@@ -463,32 +606,51 @@ fn prepareRectangle(self: *Self, rect: Renderer.DrawRectangleCommand, view: Rend
                 .texels_per_pixel_x = texels_per_pixel_x,
                 .texels_per_pixel_y = texels_per_pixel_y,
                 .tint = LinearColor.init(rect.tint_srgb orelse .white),
+                .flip_x = rect.flip_x,
+                .flip_y = rect.flip_y,
             });
-            const start = std.mem.alignForward(usize, self.prepared_commands.data.len, @alignOf(Internal.DrawTexturedRectangleCommand));
+            const start = std.mem.alignForward(
+                usize,
+                self.prepared_commands.data.len,
+                @alignOf(Internal.DrawTexturedRectangleCommand),
+            );
             self.prepared_commands.data.len = start + bytes.len;
-            assert(self.prepared_commands.data.len <= MAX_DATA);
-            const dest: []align(@alignOf(Internal.DrawTexturedRectangleCommand)) u8 = @alignCast(self.prepared_commands.data[start..][0..bytes.len]);
+            assert(self.prepared_commands.data.len <= self.prepared_commands.data_capacity);
+            const dest: []align(@alignOf(Internal.DrawTexturedRectangleCommand)) u8 = @alignCast(
+                self.prepared_commands.data[start..][0..bytes.len],
+            );
             @memcpy(dest, bytes);
             header = .{ .tag = switch (rect.filter) {
                 .bilinear => .draw_textured_rectangle_bilinear,
                 .nearest => .draw_textured_rectangle_nearest,
-            }, .offset = @truncate(start) };
+            }, .offset = @intCast(start) };
         }
     } else {
-        if (self.prepared_commands.headers.len >= MAX_COMMANDS) @panic("Prepared command buffer capacity exceeded");
+        if (self.last_frame_stats.quad_count >= self.draw_count_max or
+            self.prepared_commands.headers.len >= self.prepared_commands.command_capacity)
+        {
+            @panic("Draw command capacity exceeded");
+        }
         const colour = if (rect.tint_srgb) |tint| tint else Color.magenta;
         const bytes = std.mem.asBytes(&Internal.DrawRectangleCommand{
             .rectangle = rectangle,
             .color = PreparedSolidColor.init(colour),
         });
-        const start = std.mem.alignForward(usize, self.prepared_commands.data.len, @alignOf(Internal.DrawRectangleCommand));
+        const start = std.mem.alignForward(
+            usize,
+            self.prepared_commands.data.len,
+            @alignOf(Internal.DrawRectangleCommand),
+        );
         self.prepared_commands.data.len = start + bytes.len;
-        assert(self.prepared_commands.data.len <= MAX_DATA);
-        const dest: []align(@alignOf(Internal.DrawRectangleCommand)) u8 = @alignCast(self.prepared_commands.data[start..][0..bytes.len]);
+        assert(self.prepared_commands.data.len <= self.prepared_commands.data_capacity);
+        const dest: []align(@alignOf(Internal.DrawRectangleCommand)) u8 = @alignCast(
+            self.prepared_commands.data[start..][0..bytes.len],
+        );
         @memcpy(dest, bytes);
-        header = .{ .tag = .draw_rectangle, .offset = @truncate(start) };
+        header = .{ .tag = .draw_rectangle, .offset = @intCast(start) };
     }
     self.prepared_commands.appendHeader(header, tile_bounds);
+    self.last_frame_stats.quad_count += 1;
 }
 
 /// Render and copy one tile using private stack scratch. Tile IDs are zero-based
@@ -567,7 +729,17 @@ pub fn renderTile(
                 const trect: *const Internal.DrawTexturedRectangleCommand = @ptrCast(@alignCast(command_data[header.offset..][0..size]));
                 const rectangle = trect.rectangle.forTile(tile_x, tile_y) orelse continue;
                 const filter: Renderer.TextureFilter = if (tag == .draw_textured_rectangle_nearest) .nearest else .bilinear;
-                drawTexturedRectangle(filter, &tile_pixels, rectangle, trect.texture, trect.texels_per_pixel_x, trect.texels_per_pixel_y, trect.tint);
+                drawTexturedRectangle(
+                    filter,
+                    &tile_pixels,
+                    rectangle,
+                    trect.texture,
+                    trect.texels_per_pixel_x,
+                    trect.texels_per_pixel_y,
+                    trect.tint,
+                    trect.flip_x,
+                    trect.flip_y,
+                );
             },
         }
     }
@@ -643,20 +815,18 @@ fn renderCommands(self: *Self, arena: std.mem.Allocator, command_buffer: *Render
     }
 }
 
-pub fn getTexture(self: *const Self, texture: Renderer.Texture) Bitmap {
+fn textureAt(self: *const Self, texture: Renderer.Texture) Bitmap {
     const index: u32 = @backingInt(texture);
     if (index >= self.head) return self.textures[0];
     return self.textures[index];
 }
 
-pub fn getTextureOrNull(self: *const Self, texture: Renderer.Texture) ?Bitmap {
-    const index: u32 = @backingInt(texture);
-    if (index >= self.head) return null;
-    return self.textures[index];
-}
-
-fn textureView(self: *const Self, texture: Renderer.Texture, source_rect: ?Renderer.Rect) ?TextureView {
-    const bitmap = self.getTexture(texture);
+fn textureView(
+    self: *const Self,
+    texture: Renderer.Texture,
+    source_rect: ?Renderer.Rect,
+) ?TextureView {
+    const bitmap = self.textureAt(texture);
     const rect = source_rect orelse return .full(bitmap);
     if (texture == .missing_texture or @backingInt(texture) >= self.head) return .full(bitmap);
     if (rect.x < 0 or rect.y < 0 or rect.width <= 0 or rect.height <= 0) return null;
@@ -674,39 +844,33 @@ fn textureView(self: *const Self, texture: Renderer.Texture, source_rect: ?Rende
     };
 }
 
-pub fn allocTexture(
+pub fn createTexture(
     self: *Self,
     gpa: std.mem.Allocator,
-    width: u16,
-    height: u16,
-) error{ TextureFull, OutOfMemory }!Renderer.Texture {
+    bitmap: Bitmap,
+) error{ InvalidTexture, TextureTableFull, OutOfMemory }!Renderer.Texture {
+    assert(self.head >= 1);
+    assert(self.head <= self.textures.len);
+    if (bitmap.width == 0 or bitmap.height == 0) return error.InvalidTexture;
+    const pixel_count: usize = @as(usize, bitmap.width) * bitmap.height;
+    if (bitmap.pixels.len < pixel_count) return error.InvalidTexture;
     if (self.head >= self.textures.len) {
         std.log.err("Texture slots full", .{});
-        return error.TextureFull;
+        return error.TextureTableFull;
     }
-    const t: *Bitmap = &self.textures[self.head];
-    t.pixels = try gpa.alloc(u32, @as(u64, width) * height);
-    defer self.head += 1;
-    t.width = width;
-    t.height = height;
-    return @fromBackingInt(self.head);
-}
 
-pub fn createTextureCopy(self: *Self, gpa: std.mem.Allocator, texture: Bitmap) Renderer.Texture {
-    if (self.head >= self.textures.len) {
-        std.log.err("Texture slots full", .{});
-        return .missing_texture;
-    }
-    const t: *Bitmap = &self.textures[self.head];
-    assert(@as(u64, texture.width) * texture.height <= texture.pixels.len);
-    t.pixels = gpa.dupe(u32, texture.pixels) catch {
-        std.log.err("Failed to allocate memory for texture", .{});
-        return .missing_texture;
+    const copied_pixels = try gpa.dupe(u32, bitmap.pixels[0..pixel_count]);
+    const slot_index = self.head;
+    self.textures[slot_index] = .{
+        .width = bitmap.width,
+        .height = bitmap.height,
+        .pixels = copied_pixels,
     };
-    defer self.head += 1;
-    t.width = texture.width;
-    t.height = texture.height;
-    return @fromBackingInt(self.head);
+    self.head += 1;
+
+    const handle: Renderer.Texture = @fromBackingInt(slot_index);
+    assert(handle != .missing_texture);
+    return handle;
 }
 
 pub fn loadAndCreateTexture(
@@ -716,43 +880,20 @@ pub fn loadAndCreateTexture(
     arena: std.mem.Allocator,
     file_path: []const u8,
 ) Renderer.Texture {
+    assert(self.head >= 1);
+    assert(self.head <= self.textures.len);
     if (self.head >= self.textures.len) {
         std.log.err("Texture slots full", .{});
         return .missing_texture;
     }
 
-    const texture: *Bitmap = &self.textures[self.head];
-    texture.* = loadTexture(io, gpa, arena, file_path) orelse return .missing_texture;
-    defer self.head += 1;
-    return @fromBackingInt(@intCast(self.head));
-}
-
-pub fn loadTexture(
-    io: std.Io,
-    gpa: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    file_path: []const u8,
-) ?Bitmap {
-    const file = std.Io.Dir.cwd().openFile(io, file_path, .{}) catch {
-        std.log.err("Failed to open texture: {s}", .{file_path});
-        return null;
-    };
-    defer file.close(io);
-    var diagnostic: ?[]const u8 = null;
-    const image = png.fromFile(
-        file,
-        io,
-        arena,
-        gpa,
-        &diagnostic,
-        .{ .flip_vertical_on_load = false, .requested_channels = 4 },
-    ) catch {
-        if (diagnostic) |d| {
-            std.log.err("Failed to load texture png: {s}", .{d});
-        }
-        return null;
-    };
-    return Bitmap.prepareFromPNG(image);
+    const bitmap = Bitmap.loadFromFile(io, gpa, arena, file_path) orelse return .missing_texture;
+    assert(bitmap.width > 0);
+    assert(bitmap.height > 0);
+    const slot_index = self.head;
+    self.textures[slot_index] = bitmap;
+    self.head += 1;
+    return @fromBackingInt(slot_index);
 }
 
 fn packClear(r: f32, g: f32, b: f32) u32 {
@@ -966,6 +1107,8 @@ fn drawTexturedRectangle(
     texels_per_pixel_x: f32,
     texels_per_pixel_y: f32,
     tint: LinearColor,
+    flip_x: bool,
+    flip_y: bool,
 ) void {
     @setFloatMode(.optimized);
     const trace = profile.begin(.renderer_draw_textured_rectangle);
@@ -977,8 +1120,30 @@ fn drawTexturedRectangle(
 
     switch (rectangle.classifyCoverage()) {
         .outside => return,
-        .full => drawTexturedRectanglePixels(filter, true, pixels, rectangle, texture, texels_per_pixel_x, texels_per_pixel_y, tint),
-        .partial => drawTexturedRectanglePixels(filter, false, pixels, rectangle, texture, texels_per_pixel_x, texels_per_pixel_y, tint),
+        .full => drawTexturedRectanglePixels(
+            filter,
+            true,
+            pixels,
+            rectangle,
+            texture,
+            texels_per_pixel_x,
+            texels_per_pixel_y,
+            tint,
+            flip_x,
+            flip_y,
+        ),
+        .partial => drawTexturedRectanglePixels(
+            filter,
+            false,
+            pixels,
+            rectangle,
+            texture,
+            texels_per_pixel_x,
+            texels_per_pixel_y,
+            tint,
+            flip_x,
+            flip_y,
+        ),
     }
 }
 
@@ -1006,6 +1171,8 @@ fn drawTexturedRectanglePixels(
     texels_per_pixel_x: f32,
     texels_per_pixel_y: f32,
     tint: LinearColor,
+    flip_x: bool,
+    flip_y: bool,
 ) void {
     @setFloatMode(.optimized);
 
@@ -1036,7 +1203,8 @@ fn drawTexturedRectanglePixels(
         const row_local_y = translated_y * right_x;
         var x = x_min;
         while (x + textured_rectangle_lanes <= x_max) : (x += textured_rectangle_lanes) {
-            const lane_x = @as(TexturedU32, @splat(@intCast(x))) + std.simd.iota(u32, textured_rectangle_lanes);
+            const lane_x = @as(TexturedU32, @splat(@intCast(x))) +
+                std.simd.iota(u32, textured_rectangle_lanes);
             const pixel_x = @as(TexturedF32, @floatFromInt(lane_x)) + half;
             const translated_x = pixel_x - origin_x;
             const local_x = translated_x * right_x + row_local_x;
@@ -1047,12 +1215,26 @@ fn drawTexturedRectanglePixels(
                     (local_y < zero) | (local_y >= height);
                 mask = ~outside;
             }
-            drawTexturedRectangleChunk(filter, row, x, mask, local_x, local_y, texture, texels_per_pixel_x, texels_per_pixel_y, tint);
+            const sample_x = if (flip_x) width - local_x else local_x;
+            const sample_y = if (flip_y) height - local_y else local_y;
+            drawTexturedRectangleChunk(
+                filter,
+                row,
+                x,
+                mask,
+                sample_x,
+                sample_y,
+                texture,
+                texels_per_pixel_x,
+                texels_per_pixel_y,
+                tint,
+            );
         }
         while (x < x_max) : (x += textured_rectangle_lanes) {
             // Slide the last chunk into the row; exclude lanes already blended.
             const start = @min(x, render_tile_size - textured_rectangle_lanes);
-            const lane_x = @as(TexturedU32, @splat(@intCast(start))) + std.simd.iota(u32, textured_rectangle_lanes);
+            const lane_x = @as(TexturedU32, @splat(@intCast(start))) +
+                std.simd.iota(u32, textured_rectangle_lanes);
             var mask = (lane_x >= @as(TexturedU32, @splat(@intCast(x)))) & (lane_x < x_high);
             const pixel_x = @as(TexturedF32, @floatFromInt(lane_x)) + half;
             const translated_x = pixel_x - origin_x;
@@ -1063,7 +1245,20 @@ fn drawTexturedRectanglePixels(
                     (local_y < zero) | (local_y >= height);
                 mask &= ~outside;
             }
-            drawTexturedRectangleChunk(filter, row, start, mask, local_x, local_y, texture, texels_per_pixel_x, texels_per_pixel_y, tint);
+            const sample_x = if (flip_x) width - local_x else local_x;
+            const sample_y = if (flip_y) height - local_y else local_y;
+            drawTexturedRectangleChunk(
+                filter,
+                row,
+                start,
+                mask,
+                sample_x,
+                sample_y,
+                texture,
+                texels_per_pixel_x,
+                texels_per_pixel_y,
+                tint,
+            );
         }
     }
 }
@@ -2287,12 +2482,19 @@ fn expectSpritePixels(expected: []const u32, actual: []const u32, background: u3
 
 test "submitted sprites accept extra trailing texture storage" {
     var renderer: Self = undefined;
-    try renderer.init(std.testing.allocator, .{ .width = 3, .height = 2, .missing_texture_color = .magenta });
+    try renderer.init(std.testing.allocator, .{
+        .common = .{ .missing_texture_color = .magenta },
+        .width = 3,
+        .height = 2,
+    });
     defer renderer.deinit(std.testing.allocator);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var texels = [_]u32{ 0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffffff, 0x12345678 };
-    const texture = renderer.createTextureCopy(std.testing.allocator, .{ .width = 2, .height = 2, .pixels = &texels });
+    const texture = try renderer.createTexture(
+        std.testing.allocator,
+        .{ .width = 2, .height = 2, .pixels = &texels },
+    );
     const commands = renderer.beginDrawing(.black, .{ .meters_per_pixel = 1, .camera_x = 1.5, .camera_y = 1 });
     commands.pushRect(0, 0, 2, 2, .{ .pivot_fraction_x = 0, .pivot_fraction_y = 0, .texture = texture });
     renderer.endDrawing(arena.allocator(), commands);
@@ -2313,7 +2515,7 @@ test "textured rectangle chunks preserve coverage and blend once at every row of
                 var actual: [render_tile_size * render_tile_size + 16]u32 align(tile_alignment) = @splat(background);
                 for (0..3) |_| {
                     TexturedRectangleReference.draw(&expected, rectangle, texture, 3 / width, 1, tint);
-                    drawTexturedRectangle(.bilinear, actual[0..expected.len], rectangle, .full(texture), 3 / width, 1, tint);
+                    drawTexturedRectangle(.bilinear, actual[0..expected.len], rectangle, .full(texture), 3 / width, 1, tint, false, false);
                     try expectSpritePixels(&expected, actual[0..expected.len], background);
                     for (actual[expected.len..]) |pixel| try std.testing.expectEqual(background, pixel);
                 }
@@ -2346,7 +2548,7 @@ test "textured rectangle SIMD filtering preserves transparent lanes degenerate t
                         var actual: Tile align(tile_alignment) = @splat(background);
                         for (0..3) |_| {
                             TexturedRectangleReference.draw(&expected, rectangle, texture, scale_x, scale_y, LinearColor.init(color));
-                            drawTexturedRectangle(.bilinear, &actual, rectangle, .full(texture), scale_x, scale_y, LinearColor.init(color));
+                            drawTexturedRectangle(.bilinear, &actual, rectangle, .full(texture), scale_x, scale_y, LinearColor.init(color), false, false);
                             try expectSpritePixels(&expected, &actual, background);
                             if (pattern <= 1) try std.testing.expectEqualSlices(u32, &expected, &actual);
                         }
@@ -2375,7 +2577,7 @@ test "textured rectangle gathers preserve wide indices and mask tiny rectangle t
                 var expected: Tile align(tile_alignment) = @splat(background);
                 var actual: Tile align(tile_alignment) = @splat(background);
                 TexturedRectangleReference.draw(&expected, rectangle, texture, scale_x, scale_y, LinearColor.init(.white));
-                drawTexturedRectangle(.bilinear, &actual, rectangle, .full(texture), scale_x, scale_y, LinearColor.init(.white));
+                drawTexturedRectangle(.bilinear, &actual, rectangle, .full(texture), scale_x, scale_y, LinearColor.init(.white), false, false);
                 try expectSpritePixels(&expected, &actual, background);
             }
         }
@@ -2390,19 +2592,26 @@ test "overflowing textured rectangle sampling scales leave pixels untouched" {
     for ([_][2]f32{ .{ 1e-39, 1 }, .{ 1, 1e-39 }, .{ 1e-39, 1e-39 } }) |size| {
         const rectangle = PreparedRectangle.init(screen, Renderer.RectangleGeometry.init(63.5, 63.5, size[0], size[1], 0, 0, 0), .outward).?;
         var pixels: Tile align(tile_alignment) = @splat(background);
-        drawTexturedRectangle(.bilinear, &pixels, rectangle, .full(texture), 2 / size[0], 2 / size[1], LinearColor.init(.white));
+        drawTexturedRectangle(.bilinear, &pixels, rectangle, .full(texture), 2 / size[0], 2 / size[1], LinearColor.init(.white), false, false);
         for (pixels) |pixel| try std.testing.expectEqual(background, pixel);
     }
 }
 
 test "preparation skips overflowing texture scales and preserves subsequent draws" {
     var renderer: Self = undefined;
-    try renderer.init(std.testing.allocator, .{ .width = 3, .height = 2, .missing_texture_color = .magenta });
+    try renderer.init(std.testing.allocator, .{
+        .common = .{ .missing_texture_color = .magenta },
+        .width = 3,
+        .height = 2,
+    });
     defer renderer.deinit(std.testing.allocator);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const texture = try renderer.allocTexture(std.testing.allocator, 2, 2);
-    @memcpy(renderer.getTexture(texture).pixels, &[_]u32{ 0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffffff });
+    const texture = try renderer.createTexture(std.testing.allocator, .{
+        .width = 2,
+        .height = 2,
+        .pixels = &[_]u32{ 0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffffff },
+    });
     for ([_]?Color{ null, .white }) |tint| {
         const commands = renderer.beginDrawing(.black, .{ .meters_per_pixel = 1, .camera_x = 1.5, .camera_y = 1 });
         for ([_][2]f32{ .{ 1e-39, 1 }, .{ 1, 1e-39 }, .{ 1e-39, 1e-39 } }) |size| {
@@ -2532,7 +2741,11 @@ test "sprite mixed lanes preserve transparent pixels and copy uniform opaque tex
 
 test "clear-only frames require no frame allocation" {
     var renderer: Self = undefined;
-    try renderer.init(std.testing.allocator, .{ .width = 65, .height = 67, .missing_texture_color = .magenta });
+    try renderer.init(std.testing.allocator, .{
+        .common = .{ .missing_texture_color = .magenta },
+        .width = 65,
+        .height = 67,
+    });
     defer renderer.deinit(std.testing.allocator);
     var storage: [0]u8 = .{};
     var frame_allocator = std.heap.FixedBufferAllocator.init(&storage);
@@ -2543,7 +2756,11 @@ test "clear-only frames require no frame allocation" {
 
 test "recorded views project and clip draws independently inside shared tiles" {
     var renderer: Self = undefined;
-    try renderer.init(std.testing.allocator, .{ .width = 130, .height = 9, .missing_texture_color = .magenta });
+    try renderer.init(std.testing.allocator, .{
+        .common = .{ .missing_texture_color = .magenta },
+        .width = 130,
+        .height = 9,
+    });
     defer renderer.deinit(std.testing.allocator);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2592,7 +2809,11 @@ test "recorded views project and clip draws independently inside shared tiles" {
 
 test "clear-only tile jobs preserve other tiles and clip the bottom right edge" {
     var renderer: Self = undefined;
-    try renderer.init(std.testing.allocator, .{ .width = 130, .height = 67, .missing_texture_color = .magenta });
+    try renderer.init(std.testing.allocator, .{
+        .common = .{ .missing_texture_color = .magenta },
+        .width = 130,
+        .height = 67,
+    });
     defer renderer.deinit(std.testing.allocator);
     _ = renderer.beginDrawing(.black, .{ .meters_per_pixel = 1, .camera_x = 0, .camera_y = 0 });
     renderer.command_buffer.pushClear(.{ .r = 0.1, .g = 0.4, .b = 0.8 });
@@ -2686,7 +2907,7 @@ test "classified rectangle kernels match per-pixel coverage across rotated tile 
                 for ([_]?Color{ null, .{ .r = 0.7, .g = 0.3, .b = 0.9, .a = 0.5 } }) |tint| {
                     @memset(&actual, 0xff183a71);
                     @memset(&expected, 0xff183a71);
-                    drawTexturedRectangle(.bilinear, &actual, rectangle, .full(texture), texels_per_pixel_x, texels_per_pixel_y, LinearColor.init(tint orelse .white));
+                    drawTexturedRectangle(.bilinear, &actual, rectangle, .full(texture), texels_per_pixel_x, texels_per_pixel_y, LinearColor.init(tint orelse .white), false, false);
                     TexturedRectangleReference.draw(&expected, rectangle, texture, texels_per_pixel_x, texels_per_pixel_y, LinearColor.init(tint orelse .white));
                     try expectSpritePixels(&expected, &actual, 0xff183a71);
                 }
@@ -2796,7 +3017,11 @@ test "partial solid rows preserve coverage across lane widths and shifted tails"
 
 test "recorded tile ranges produce compact bins in submission order" {
     var renderer: Self = undefined;
-    try renderer.init(std.testing.allocator, .{ .width = 130, .height = 67, .missing_texture_color = .magenta });
+    try renderer.init(std.testing.allocator, .{
+        .common = .{ .missing_texture_color = .magenta },
+        .width = 130,
+        .height = 67,
+    });
     defer renderer.deinit(std.testing.allocator);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2854,18 +3079,27 @@ test "recorded tile ranges produce compact bins in submission order" {
 
 test "dense bins retain every command at capacity and empty bins need no references" {
     var renderer: Self = undefined;
-    try renderer.init(std.testing.allocator, .{ .width = 65, .height = 65, .missing_texture_color = .magenta });
+    try renderer.init(std.testing.allocator, .{
+        .common = .{ .missing_texture_color = .magenta },
+        .width = 65,
+        .height = 65,
+    });
     defer renderer.deinit(std.testing.allocator);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const empty = try renderer.prepared_commands.bin(2, 2, arena.allocator());
     try std.testing.expectEqualSlices(usize, &.{ 0, 0, 0, 0, 0 }, empty.offsets);
     try std.testing.expectEqual(@as(usize, 0), empty.headers.len);
+    const command_capacity = renderer.prepared_commands.command_capacity;
     _ = renderer.beginDrawing(.black, .{ .meters_per_pixel = 1, .camera_x = 0, .camera_y = 0 });
-    for (1..MAX_COMMANDS) |_| renderer.command_buffer.pushClear(.{ .r = 0, .g = 0, .b = 0 });
+    for (1..command_capacity) |_| renderer.command_buffer.pushClear(.{ .r = 0, .g = 0, .b = 0 });
     renderer.prepareCommands(&renderer.command_buffer);
     const bins = try renderer.prepared_commands.bin(2, 2, arena.allocator());
-    try std.testing.expectEqualSlices(usize, &.{ 0, MAX_COMMANDS, 2 * MAX_COMMANDS, 3 * MAX_COMMANDS, 4 * MAX_COMMANDS }, bins.offsets);
+    try std.testing.expectEqualSlices(
+        usize,
+        &.{ 0, command_capacity, 2 * command_capacity, 3 * command_capacity, 4 * command_capacity },
+        bins.offsets,
+    );
     for (0..4) |tile| {
         for (bins.headers[bins.offsets[tile]..bins.offsets[tile + 1]], 0..) |header, expected| {
             try std.testing.expectEqualDeep(renderer.prepared_commands.headers[expected], header);
@@ -2875,7 +3109,11 @@ test "dense bins retain every command at capacity and empty bins need no referen
 
 test "tile scratch does not consume the frame allocator" {
     var renderer: Self = undefined;
-    try renderer.init(std.testing.allocator, .{ .width = 65, .height = 65, .missing_texture_color = .magenta });
+    try renderer.init(std.testing.allocator, .{
+        .common = .{ .missing_texture_color = .magenta },
+        .width = 65,
+        .height = 65,
+    });
     defer renderer.deinit(std.testing.allocator);
     // Enough for four compact bins; deliberately too small for a 16 KiB tile.
     var storage: [512]u8 align(@alignOf(usize)) = undefined;
@@ -2888,7 +3126,11 @@ test "tile scratch does not consume the frame allocator" {
 
 test "tile playback uses copied headers independently of the recording array" {
     var renderer: Self = undefined;
-    try renderer.init(std.testing.allocator, .{ .width = 64, .height = 64, .missing_texture_color = .magenta });
+    try renderer.init(std.testing.allocator, .{
+        .common = .{ .missing_texture_color = .magenta },
+        .width = 64,
+        .height = 64,
+    });
     defer renderer.deinit(std.testing.allocator);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2904,7 +3146,11 @@ test "tile playback uses copied headers independently of the recording array" {
 
 test "tiled playback preserves alpha order clear barriers and partial edge tiles" {
     var renderer: Self = undefined;
-    try renderer.init(std.testing.allocator, .{ .width = 130, .height = 67, .missing_texture_color = .magenta });
+    try renderer.init(std.testing.allocator, .{
+        .common = .{ .missing_texture_color = .magenta },
+        .width = 130,
+        .height = 67,
+    });
     defer renderer.deinit(std.testing.allocator);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2948,13 +3194,19 @@ test "tiled playback preserves alpha order clear barriers and partial edge tiles
 
 test "submitted sprites preserve texel positions across partial tile boundaries" {
     var renderer: Self = undefined;
-    try renderer.init(std.testing.allocator, .{ .width = 65, .height = 65, .missing_texture_color = .magenta });
+    try renderer.init(std.testing.allocator, .{
+        .common = .{ .missing_texture_color = .magenta },
+        .width = 65,
+        .height = 65,
+    });
     defer renderer.deinit(std.testing.allocator);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const texture = try renderer.allocTexture(std.testing.allocator, 3, 2);
     const texels = [_]u32{ 0xffff0000, 0xff00ff00, 0xff0000ff, 0xff204080, 0xff000000, 0xffffffff };
-    @memcpy(renderer.getTexture(texture).pixels, &texels);
+    const texture = try renderer.createTexture(
+        std.testing.allocator,
+        .{ .width = 3, .height = 2, .pixels = &texels },
+    );
     for ([_]?Color{ null, .white }) |tint| {
         _ = renderer.beginDrawing(.black, .{ .meters_per_pixel = 1, .camera_x = 32.5, .camera_y = 32.5 });
         renderer.command_buffer.pushRect(63, 63, 3, 2, .{ .pivot_fraction_x = 0, .pivot_fraction_y = 0, .texture = texture, .tint_srgb = tint });
@@ -2974,7 +3226,7 @@ test "native size texture preserves pixel channels and row stride" {
     const buffer: Renderer.Rect = .{ .width = 3, .height = 2 };
     const rectangle = PreparedRectangle.init(buffer, Renderer.RectangleGeometry.init(0, 0, 3, 2, 0, 0, 0), .outward).?;
     const texture: Bitmap = .{ .width = 3, .height = 2, .pixels = &texels };
-    drawTexturedRectangle(.bilinear, &pixels, rectangle, .full(texture), 1, 1, LinearColor.init(.white));
+    drawTexturedRectangle(.bilinear, &pixels, rectangle, .full(texture), 1, 1, LinearColor.init(.white), false, false);
     for (pixels, 0..) |pixel, index| {
         const x = index % render_tile_size;
         const y = index / render_tile_size;
@@ -2990,11 +3242,11 @@ test "bilinear texture filtering averages linear colors and clamps edge texels" 
     const buffer: Renderer.Rect = .{ .width = 4, .height = 4 };
     // The centre averages all four texels: each linear RGB channel is 0.5.
     const small_rectangle = PreparedRectangle.init(buffer, Renderer.RectangleGeometry.init(0, 0, 1, 1, 0, 0, 0), .outward).?;
-    drawTexturedRectangle(.bilinear, &pixels, small_rectangle, .full(texture), 2, 2, LinearColor.init(.white));
+    drawTexturedRectangle(.bilinear, &pixels, small_rectangle, .full(texture), 2, 2, LinearColor.init(.white), false, false);
     try std.testing.expectEqual(@as(u32, 0xffb4b4b4), pixels[0]);
 
     const large_rectangle = PreparedRectangle.init(buffer, Renderer.RectangleGeometry.init(0, 0, 4, 4, 0, 0, 0), .outward).?;
-    drawTexturedRectangle(.bilinear, &pixels, large_rectangle, .full(texture), 0.5, 0.5, LinearColor.init(.white));
+    drawTexturedRectangle(.bilinear, &pixels, large_rectangle, .full(texture), 0.5, 0.5, LinearColor.init(.white), false, false);
     try std.testing.expectEqual(@as(u32, 0xffff0000), pixels[0]);
     try std.testing.expectEqual(@as(u32, 0xff00ff00), pixels[3]);
     try std.testing.expectEqual(@as(u32, 0xff0000ff), pixels[3 * render_tile_size]);
@@ -3147,7 +3399,7 @@ test "textured rectangles clip and exclude ending edges irrespective of texture 
                 if (direct_tile) {
                     drawSprite(.bilinear, pixels[0 .. render_tile_size * render_tile_size], PreparedSprite.fromRectangle(rectangle), .full(texture), texels_per_pixel_x, texels_per_pixel_y);
                 } else {
-                    drawTexturedRectangle(.bilinear, pixels[0 .. render_tile_size * render_tile_size], rectangle, .full(texture), texels_per_pixel_x, texels_per_pixel_y, LinearColor.init(.white));
+                    drawTexturedRectangle(.bilinear, pixels[0 .. render_tile_size * render_tile_size], rectangle, .full(texture), texels_per_pixel_x, texels_per_pixel_y, LinearColor.init(.white), false, false);
                 }
             }
 
@@ -3214,12 +3466,19 @@ test "rotated rectangles blend only covered pixel centres" {
 
 test "the same texture can use bilinear and nearest filters in one frame" {
     var renderer: Self = undefined;
-    try renderer.init(std.testing.allocator, .{ .width = 68, .height = 3, .missing_texture_color = .magenta });
+    try renderer.init(std.testing.allocator, .{
+        .common = .{ .missing_texture_color = .magenta },
+        .width = 68,
+        .height = 3,
+    });
     defer renderer.deinit(std.testing.allocator);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const texture = try renderer.allocTexture(std.testing.allocator, 2, 1);
-    @memcpy(renderer.getTexture(texture).pixels, &[_]u32{ 0xff000000, 0xffffffff });
+    const texture = try renderer.createTexture(std.testing.allocator, .{
+        .width = 2,
+        .height = 1,
+        .pixels = &[_]u32{ 0xff000000, 0xffffffff },
+    });
 
     const commands = renderer.beginDrawing(.black, .{ .meters_per_pixel = 1, .camera_x = 34, .camera_y = 1.5 });
     // Each row crosses the tile boundary at x=64.
@@ -3238,12 +3497,19 @@ test "the same texture can use bilinear and nearest filters in one frame" {
 
 test "nearest sprites and rotated tinted rectangles sample and blend individual texels" {
     var renderer: Self = undefined;
-    try renderer.init(std.testing.allocator, .{ .width = 8, .height = 4, .missing_texture_color = .magenta });
+    try renderer.init(std.testing.allocator, .{
+        .common = .{ .missing_texture_color = .magenta },
+        .width = 8,
+        .height = 4,
+    });
     defer renderer.deinit(std.testing.allocator);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const texture = try renderer.allocTexture(std.testing.allocator, 2, 2);
-    @memcpy(renderer.getTexture(texture).pixels, &[_]u32{ 0xffffffff, 0, 0x80000000, 0xff000000 });
+    const texture = try renderer.createTexture(std.testing.allocator, .{
+        .width = 2,
+        .height = 2,
+        .pixels = &[_]u32{ 0xffffffff, 0, 0x80000000, 0xff000000 },
+    });
 
     const commands = renderer.beginDrawing(.pure_blue, .{ .meters_per_pixel = 1, .camera_x = 4, .camera_y = 2 });
     commands.pushRect(2, 2, 4, 4, .{ .texture = texture, .filter = .nearest });
@@ -3291,18 +3557,26 @@ test "source_rect renders like a standalone texture across filters and tile boun
     const width = 70;
     const height = 42;
     var renderer: Self = undefined;
-    try renderer.init(std.testing.allocator, .{ .width = width, .height = height, .missing_texture_color = .magenta });
+    try renderer.init(std.testing.allocator, .{
+        .common = .{ .missing_texture_color = .magenta },
+        .width = width,
+        .height = height,
+    });
     defer renderer.deinit(std.testing.allocator);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
     const texels = [_]u32{ 0xffff0000, 0xff00ff00, 0x80304050, 0, 0xff0000ff, 0xffffffff };
-    const cropped = try renderer.allocTexture(std.testing.allocator, 2, 3);
-    @memcpy(renderer.getTexture(cropped).pixels, &texels);
-    const atlas = try renderer.allocTexture(std.testing.allocator, 5, 5);
-    const atlas_pixels = renderer.getTexture(atlas).pixels;
-    @memset(atlas_pixels, 0xffff00ff);
+    const cropped = try renderer.createTexture(
+        std.testing.allocator,
+        .{ .width = 2, .height = 3, .pixels = &texels },
+    );
+    var atlas_pixels: [5 * 5]u32 = @splat(0xffff00ff);
     for (0..3) |y| @memcpy(atlas_pixels[(y + 1) * 5 + 2 ..][0..2], texels[y * 2 ..][0..2]);
+    const atlas = try renderer.createTexture(
+        std.testing.allocator,
+        .{ .width = 5, .height = 5, .pixels = &atlas_pixels },
+    );
 
     var expected: [width * height]u32 = undefined;
     for ([_]Renderer.Texture{ cropped, atlas }) |texture| {
@@ -3324,12 +3598,19 @@ test "source_rect renders like a standalone texture across filters and tile boun
 
 test "source_rect accepts the last texel and skips empty or out-of-bounds regions" {
     var renderer: Self = undefined;
-    try renderer.init(std.testing.allocator, .{ .width = 5, .height = 1, .missing_texture_color = .magenta });
+    try renderer.init(std.testing.allocator, .{
+        .common = .{ .missing_texture_color = .magenta },
+        .width = 5,
+        .height = 1,
+    });
     defer renderer.deinit(std.testing.allocator);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const atlas = try renderer.allocTexture(std.testing.allocator, 2, 2);
-    @memcpy(renderer.getTexture(atlas).pixels, &[_]u32{ 0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffffff });
+    const atlas = try renderer.createTexture(std.testing.allocator, .{
+        .width = 2,
+        .height = 2,
+        .pixels = &[_]u32{ 0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffffff },
+    });
     const commands = renderer.beginDrawing(.black, .{ .meters_per_pixel = 1, .camera_x = 2.5, .camera_y = 0.5 });
     commands.pushRect(0.5, 0.5, 1, 1, .{ .texture = atlas, .source_rect = .{ .x = 1, .y = 1, .width = 1, .height = 1 } });
     for ([_]Renderer.Rect{
@@ -3360,12 +3641,19 @@ test "pushText owns caller bytes and draws wrapped and clipped glyphs in order" 
     const width = 30;
     const height = 36;
     var renderer: Self = undefined;
-    try renderer.init(std.testing.allocator, .{ .width = width, .height = height, .missing_texture_color = .magenta });
+    try renderer.init(std.testing.allocator, .{
+        .common = .{ .missing_texture_color = .magenta },
+        .width = width,
+        .height = height,
+    });
     defer renderer.deinit(std.testing.allocator);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const font = try renderer.allocTexture(std.testing.allocator, monogram.width, monogram.height);
-    @memcpy(renderer.getTexture(font).pixels, &monogram.pixels);
+    const font = try renderer.createTexture(std.testing.allocator, .{
+        .width = monogram.width,
+        .height = monogram.height,
+        .pixels = &monogram.pixels,
+    });
 
     const cmd = renderer.beginDrawing(.black, .{ .meters_per_pixel = 1, .camera_x = width / 2, .camera_y = height / 2 });
     var scratch = "A BC\nDE\nF".*;
@@ -3399,7 +3687,11 @@ test "pushText owns caller bytes and draws wrapped and clipped glyphs in order" 
 
 test "a full frame string store is reusable after text and clear-only playback" {
     var renderer: Self = undefined;
-    try renderer.init(std.testing.allocator, .{ .width = 384, .height = 768, .missing_texture_color = .white });
+    try renderer.init(std.testing.allocator, .{
+        .common = .{ .missing_texture_color = .white },
+        .width = 384,
+        .height = 768,
+    });
     defer renderer.deinit(std.testing.allocator);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -3414,4 +3706,172 @@ test "a full frame string store is reusable after text and clear-only playback" 
         try std.testing.expectEqual(0, cmd.string_bytes_used);
         @memset(&text, ' ');
     }
+}
+
+test "flip_x and flip_y mirror sampled texels including within source_rect" {
+    var renderer: Self = undefined;
+    try renderer.init(std.testing.allocator, .{ .width = 8, .height = 2 });
+    defer renderer.deinit(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    // 4x2 atlas whose right 2x2 quadrant has four distinct opaque corners.
+    const texels = [_]u32{
+        0xff111111, 0xff222222, 0xffff0000, 0xff00ff00,
+        0xff333333, 0xff444444, 0xff0000ff, 0xffffffff,
+    };
+    const atlas = try renderer.createTexture(
+        std.testing.allocator,
+        .{ .width = 4, .height = 2, .pixels = &texels },
+    );
+    const sub: Renderer.Rect = .{ .x = 2, .y = 0, .width = 2, .height = 2 };
+
+    for ([_]Renderer.TextureFilter{ .nearest, .bilinear }) |filter| {
+        const commands = renderer.beginDrawing(
+            .black,
+            .{ .meters_per_pixel = 1, .camera_x = 4, .camera_y = 1 },
+        );
+        commands.pushRect(0, 0, 2, 2, .{
+            .pivot_fraction_x = 0,
+            .pivot_fraction_y = 0,
+            .texture = atlas,
+            .source_rect = sub,
+            .filter = filter,
+        });
+        commands.pushRect(2, 0, 2, 2, .{
+            .pivot_fraction_x = 0,
+            .pivot_fraction_y = 0,
+            .texture = atlas,
+            .source_rect = sub,
+            .filter = filter,
+            .flip_x = true,
+        });
+        commands.pushRect(4, 0, 2, 2, .{
+            .pivot_fraction_x = 0,
+            .pivot_fraction_y = 0,
+            .texture = atlas,
+            .source_rect = sub,
+            .filter = filter,
+            .flip_y = true,
+        });
+        commands.pushRect(6, 0, 2, 2, .{
+            .pivot_fraction_x = 0,
+            .pivot_fraction_y = 0,
+            .texture = atlas,
+            .source_rect = sub,
+            .filter = filter,
+            .flip_x = true,
+            .flip_y = true,
+        });
+        renderer.endDrawing(arena.allocator(), commands);
+
+        const expected = [_]u32{
+            0xffff0000, 0xff00ff00, 0xff00ff00, 0xffff0000, 0xff0000ff, 0xffffffff, 0xffffffff, 0xff0000ff,
+            0xff0000ff, 0xffffffff, 0xffffffff, 0xff0000ff, 0xffff0000, 0xff00ff00, 0xff00ff00, 0xffff0000,
+        };
+        try std.testing.expectEqualSlices(u32, &expected, renderer.back_buffer.pixels());
+        try std.testing.expectEqual(@as(u32, 4), renderer.lastFrameStats().quad_count);
+    }
+}
+
+test "mid-frame pushClear clips to the active viewport" {
+    var renderer: Self = undefined;
+    try renderer.init(std.testing.allocator, .{ .width = 6, .height = 4 });
+    defer renderer.deinit(std.testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const commands = renderer.beginDrawing(
+        .pure_red,
+        .{ .meters_per_pixel = 1, .camera_x = 3, .camera_y = 2 },
+    );
+    commands.pushView(.{
+        .meters_per_pixel = 1,
+        .camera_x = 0,
+        .camera_y = 0,
+        .viewport = .{ .x = 2, .y = 1, .width = 3, .height = 2 },
+    });
+    commands.pushClear(.pure_green);
+    renderer.endDrawing(arena.allocator(), commands);
+
+    for (renderer.back_buffer.pixels(), 0..) |pixel, index| {
+        const x = index % 6;
+        const y = @divFloor(index, 6);
+        const inside = x >= 2 and x < 5 and y >= 1 and y < 3;
+        const expected: u32 = if (inside) Color.pure_green.toARGB() else packClear(1, 0, 0);
+        try std.testing.expectEqual(expected, pixel);
+    }
+}
+
+test "renderer metadata queries and draw_count_max validation" {
+    var invalid_zero: Self = undefined;
+    try std.testing.expectError(
+        error.InvalidDrawCountMax,
+        invalid_zero.init(std.testing.allocator, .{
+            .common = .{ .draw_count_max = 0 },
+            .width = 4,
+            .height = 4,
+        }),
+    );
+    var invalid_large: Self = undefined;
+    try std.testing.expectError(
+        error.InvalidDrawCountMax,
+        invalid_large.init(std.testing.allocator, .{
+            .common = .{ .draw_count_max = Renderer.CommonConfig.draw_count_limit + 1 },
+            .width = 4,
+            .height = 4,
+        }),
+    );
+
+    var large_budget: Self = undefined;
+    try large_budget.init(std.testing.allocator, .{
+        .common = .{ .draw_count_max = 131_072 },
+        .width = 4,
+        .height = 4,
+    });
+    large_budget.deinit(std.testing.allocator);
+
+    var renderer: Self = undefined;
+    try renderer.init(std.testing.allocator, .{
+        .common = .{ .draw_count_max = 8 },
+        .width = 10,
+        .height = 12,
+    });
+    defer renderer.deinit(std.testing.allocator);
+
+    // Mid-frame clears must not consume the draw_count_max quad budget.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const commands = renderer.beginDrawing(
+        .black,
+        .{ .meters_per_pixel = 1, .camera_x = 5, .camera_y = 6 },
+    );
+    commands.pushClear(.pure_red);
+    commands.pushClear(.pure_green);
+    for (0..8) |_| {
+        commands.pushRect(0, 0, 2, 2, .{
+            .pivot_fraction_x = 0,
+            .pivot_fraction_y = 0,
+            .tint_srgb = .white,
+        });
+    }
+    renderer.endDrawing(arena.allocator(), commands);
+    try std.testing.expectEqual(@as(u32, 8), renderer.lastFrameStats().quad_count);
+
+    try std.testing.expectEqual(
+        Platform.PixelSize{ .width = 10, .height = 12 },
+        renderer.drawableSize(),
+    );
+    try std.testing.expectEqual(@as(?Renderer.TextureSize, null), renderer.textureSize(.missing_texture));
+    try std.testing.expectEqual(@as(?Renderer.TextureSize, null), renderer.textureSize(@fromBackingInt(99)));
+
+    const texels = [_]u32{ 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff };
+    const handle = try renderer.createTexture(
+        std.testing.allocator,
+        .{ .width = 3, .height = 2, .pixels = &texels },
+    );
+    try std.testing.expectEqual(
+        Renderer.TextureSize{ .width = 3, .height = 2 },
+        renderer.textureSize(handle).?,
+    );
 }

@@ -1,0 +1,1530 @@
+const std = @import("std");
+const assert = std.debug.assert;
+const builtin = @import("builtin");
+const vk = @import("vulkan");
+
+const profile = @import("profiling.zig");
+const Bitmap = @import("bitmap.zig");
+const Color = @import("types.zig").Color;
+const Platform = @import("platform.zig");
+const Renderer = @import("renderer.zig");
+
+const Device = @import("vulkan/device.zig");
+const swapchain_module = @import("vulkan/swapchain.zig");
+const SurfaceSupport = swapchain_module.SurfaceSupport;
+const Swapchain = swapchain_module.Swapchain;
+const RetiredSwapchains = swapchain_module.RetiredSwapchains;
+const resources = @import("vulkan/resources.zig");
+const HostBuffer = resources.HostBuffer;
+const GpuTexture = resources.GpuTexture;
+const QuadSamplers = resources.QuadSamplers;
+const TextureTable = resources.TextureTable;
+const makeColorImageBarrier = resources.makeColorImageBarrier;
+
+const Self = @This();
+
+device: Device,
+swapchain_config: Swapchain.Config,
+swapchain: Swapchain,
+retired_swapchains: RetiredSwapchains,
+quad_pipeline: QuadPipeline,
+samplers: QuadSamplers,
+textures: TextureTable,
+frames: [FrameSync.count_max]FrameSync,
+command_buffer: Renderer.CommandBuffer,
+platform: *Platform,
+draw_count_max: u32,
+frame_index: u32,
+completed_frame_count: u64,
+swapchain_needs_recreate: bool,
+last_frame_stats: Renderer.DrawStats,
+
+pub const Config = struct {
+    common: Renderer.CommonConfig = .{},
+    platform: *Platform,
+    application_name: [:0]const u8 = "zfracture",
+    preferred_present_mode: vk.PresentModeKHR = .fifo_khr,
+    enable_validation: bool = (builtin.mode == .debug),
+};
+
+const quad_shader_bytes align(@alignOf(u32)) = @embedFile("quad_shader").*;
+const quad_vertex_count: u32 = 6;
+const frontend_command_headroom: u32 = 4096;
+const push_constant_size_max: u32 = 128;
+
+// Scalar-layout match for `struct GpuQuad` in `assets/shaders/quad.slang`.
+const GpuQuad = extern struct {
+    origin_x: f32,
+    origin_y: f32,
+    width: f32,
+    height: f32,
+    right_x: f32,
+    right_y: f32,
+    color_r: f32,
+    color_g: f32,
+    color_b: f32,
+    color_a: f32,
+    uv_min_x: f32,
+    uv_min_y: f32,
+    uv_max_x: f32,
+    uv_max_y: f32,
+};
+
+// Scalar-layout match for `struct QuadPushConstants` in `assets/shaders/quad.slang`.
+const QuadPushConstants = extern struct {
+    camera_x: f32,
+    camera_y: f32,
+    meters_per_pixel: f32,
+    viewport_center_x: f32,
+    viewport_center_y: f32,
+    framebuffer_width: f32,
+    framebuffer_height: f32,
+    first_quad: u32,
+    inv_texture_width: f32,
+    inv_texture_height: f32,
+};
+
+comptime {
+    assert(quad_shader_bytes.len > 0);
+    assert(quad_shader_bytes.len % @sizeOf(u32) == 0);
+    assert(@sizeOf(GpuQuad) == 56);
+    assert(@sizeOf(QuadPushConstants) == 40);
+    assert(@sizeOf(QuadPushConstants) <= push_constant_size_max);
+    assert(RetiredSwapchains.retire_delay_frames >= FrameSync.count_max + 2);
+}
+
+pub fn init(self: *Self, gpa: std.mem.Allocator, config: Config) !void {
+    if (config.common.draw_count_max == 0 or
+        config.common.draw_count_max > Renderer.CommonConfig.draw_count_limit)
+    {
+        return error.InvalidDrawCountMax;
+    }
+    const draw_count_max = config.common.draw_count_max;
+    const quad_buffer_size_bytes: vk.DeviceSize = @as(vk.DeviceSize, draw_count_max) *
+        @sizeOf(GpuQuad);
+    const frontend_command_capacity: usize = @as(usize, draw_count_max) + frontend_command_headroom;
+
+    var device = try Device.init(.{
+        .platform = config.platform,
+        .application_name = config.application_name,
+        .enable_validation = config.enable_validation,
+    });
+    errdefer device.deinit();
+
+    const surface_support = try SurfaceSupport.query(
+        device.vk_instance,
+        device.selected_device.handle,
+        device.surface,
+    );
+    surface_support.logDetails();
+
+    const swapchain_config: Swapchain.Config = .{
+        .physical_device = device.selected_device.handle,
+        .logical_device = device.logical_device,
+        .surface = device.surface,
+        .graphics_queue_family = device.selected_device.graphics_queue_family,
+        .present_queue_family = device.selected_device.present_queue_family,
+        .drawable_size = config.platform.drawableSize(),
+        .preferred_present_mode = config.preferred_present_mode,
+        .image_usage = .{ .color_attachment = true },
+        .enable_present_fences = device.selected_device.swapchain_maintenance_1 != .none,
+    };
+
+    var swapchain = try Swapchain.init(device.vk_instance, device.vk_device, swapchain_config);
+    errdefer swapchain.deinit(device.vk_device, device.logical_device);
+
+    var quad_pipeline = try QuadPipeline.init(
+        device.vk_device,
+        device.logical_device,
+        swapchain.surface_format.format,
+    );
+    errdefer quad_pipeline.deinit(device.vk_device, device.logical_device);
+
+    var frames = try FrameSync.initAll(
+        device.vk_device,
+        device.logical_device,
+        device.selected_device.graphics_queue_family,
+        device.memory_properties,
+        quad_buffer_size_bytes,
+    );
+    errdefer FrameSync.deinitAll(device.vk_device, device.logical_device, &frames);
+
+    var samplers = try QuadSamplers.init(device.vk_device, device.logical_device);
+    errdefer samplers.deinit(device.vk_device, device.logical_device);
+
+    var textures = try TextureTable.init(
+        device.vk_device,
+        device.logical_device,
+        device.graphics_queue,
+        device.selected_device.graphics_queue_family,
+        device.memory_properties,
+        config.common.missing_texture_color,
+    );
+    errdefer textures.deinit(device.vk_device, device.logical_device);
+
+    var frontend_commands = try std.ArrayList(Renderer.Command).initCapacity(
+        gpa,
+        frontend_command_capacity,
+    );
+    errdefer frontend_commands.deinit(gpa);
+
+    self.* = .{
+        .device = device,
+        .swapchain_config = swapchain_config,
+        .swapchain = swapchain,
+        .retired_swapchains = .{},
+        .quad_pipeline = quad_pipeline,
+        .samplers = samplers,
+        .textures = textures,
+        .frames = frames,
+        .command_buffer = .{ .commands = frontend_commands },
+        .platform = config.platform,
+        .draw_count_max = draw_count_max,
+        .frame_index = 0,
+        .completed_frame_count = 0,
+        .swapchain_needs_recreate = false,
+        .last_frame_stats = .{},
+    };
+
+    self.swapchain.logSummary();
+    self.frames[0].quad_buffer.logSummary("Per-frame quad SSBO");
+}
+
+pub fn deinit(self: *Self, gpa: std.mem.Allocator) void {
+    assert(self.swapchain.handle != .null);
+    assert(self.device.surface != .null);
+
+    self.device.waitIdle();
+    self.command_buffer.commands.deinit(gpa);
+    self.textures.deinit(self.device.vk_device, self.device.logical_device);
+    self.samplers.deinit(self.device.vk_device, self.device.logical_device);
+    FrameSync.deinitAll(self.device.vk_device, self.device.logical_device, &self.frames);
+    self.quad_pipeline.deinit(self.device.vk_device, self.device.logical_device);
+    self.swapchain.deinit(self.device.vk_device, self.device.logical_device);
+    self.retired_swapchains.deinit(self.device.vk_device, self.device.logical_device);
+    self.device.deinit();
+    self.* = undefined;
+}
+
+pub fn drawableSize(self: *const Self) Platform.PixelSize {
+    const live_size = self.platform.drawableSize();
+    if (live_size.width > 0 and live_size.height > 0) return live_size;
+    assert(self.swapchain.extent.width > 0);
+    assert(self.swapchain.extent.height > 0);
+    assert(self.swapchain.extent.width <= std.math.maxInt(u16));
+    assert(self.swapchain.extent.height <= std.math.maxInt(u16));
+    return .{
+        .width = @intCast(self.swapchain.extent.width),
+        .height = @intCast(self.swapchain.extent.height),
+    };
+}
+
+pub fn textureSize(self: *const Self, texture: Renderer.Texture) ?Renderer.TextureSize {
+    const resolved = self.textures.resolve(texture);
+    if (resolved.is_fallback) return null;
+    assert(resolved.texture.width > 0);
+    assert(resolved.texture.height > 0);
+    assert(resolved.texture.width <= std.math.maxInt(u16));
+    assert(resolved.texture.height <= std.math.maxInt(u16));
+    return .{
+        .width = @intCast(resolved.texture.width),
+        .height = @intCast(resolved.texture.height),
+    };
+}
+
+pub fn lastFrameStats(self: *const Self) Renderer.DrawStats {
+    return self.last_frame_stats;
+}
+
+pub fn createTexture(
+    self: *Self,
+    gpa: std.mem.Allocator,
+    bitmap: Bitmap,
+) !Renderer.Texture {
+    _ = gpa;
+    if (bitmap.width == 0 or bitmap.height == 0) return error.InvalidTexture;
+    const pixel_count: usize = @as(usize, bitmap.width) * bitmap.height;
+    if (bitmap.pixels.len < pixel_count) return error.InvalidTexture;
+
+    return self.textures.createFromPixels(
+        self.device.vk_device,
+        self.device.logical_device,
+        self.device.graphics_queue,
+        self.device.selected_device.graphics_queue_family,
+        self.device.memory_properties,
+        bitmap.width,
+        bitmap.height,
+        bitmap.pixels[0..pixel_count],
+        "bitmap",
+    );
+}
+
+pub fn loadAndCreateTexture(
+    self: *Self,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    file_path: []const u8,
+) Renderer.Texture {
+    assert(file_path.len > 0);
+    var bitmap = Bitmap.loadFromFile(io, gpa, arena, file_path) orelse return .missing_texture;
+    defer bitmap.deinit(gpa);
+
+    assert(bitmap.width > 0);
+    assert(bitmap.height > 0);
+    const pixel_count: usize = @as(usize, bitmap.width) * bitmap.height;
+    assert(bitmap.pixels.len >= pixel_count);
+
+    return self.textures.createFromPixels(
+        self.device.vk_device,
+        self.device.logical_device,
+        self.device.graphics_queue,
+        self.device.selected_device.graphics_queue_family,
+        self.device.memory_properties,
+        bitmap.width,
+        bitmap.height,
+        bitmap.pixels[0..pixel_count],
+        file_path,
+    ) catch |err| {
+        std.log.err("Failed to upload texture {s}: {t}", .{ file_path, err });
+        return .missing_texture;
+    };
+}
+
+/// The returned recorder borrows renderer-owned storage until endDrawing.
+pub fn beginDrawing(
+    self: *Self,
+    clear_color: Color,
+    view: Renderer.View,
+) *Renderer.CommandBuffer {
+    const live_size = self.platform.drawableSize();
+    if (live_size.width == 0 or live_size.height == 0) {
+        self.swapchain_needs_recreate = true;
+    } else {
+        const size_changed = live_size.width != self.swapchain.extent.width or
+            live_size.height != self.swapchain.extent.height;
+        if (self.swapchain_needs_recreate or size_changed) {
+            self.recreateSwapchainForSize(live_size);
+        }
+    }
+
+    assert(self.swapchain.extent.width > 0);
+    assert(self.swapchain.extent.height > 0);
+    assert(self.swapchain.extent.width <= std.math.maxInt(u16));
+    assert(self.swapchain.extent.height <= std.math.maxInt(u16));
+    const width: u16 = @intCast(self.swapchain.extent.width);
+    const height: u16 = @intCast(self.swapchain.extent.height);
+    self.command_buffer.reset(width, height, clear_color, view);
+    return &self.command_buffer;
+}
+
+pub fn endDrawing(
+    self: *Self,
+    arena: std.mem.Allocator,
+    command_buffer: *Renderer.CommandBuffer,
+) void {
+    _ = arena;
+    defer command_buffer.string_bytes_used = 0;
+
+    const frame_trace = profile.begin(.renderer_end);
+    defer profile.end(frame_trace);
+
+    // TODO(macos): On macOS, `drawableSize()` stays non-zero when the window is minimized or
+    // occluded behind another app. Calling `vkAcquireNextImageKHR` / `present_fence` waits on the
+    // main thread while WindowServer throttles `CAMetalLayer` drawables delays `pollEvents()`,
+    // causing a noticeable Cmd-Tab activation stall. Expose `Platform.windowVisible()`
+    // (`NSWindow.occlusionState` visible bit + `!isMiniaturized`, Windows `!IsIconic`) and skip
+    // submission when hidden (optionally pairing with a short finite acquire timeout).
+    const live_size = self.platform.drawableSize();
+    if (live_size.width == 0 or live_size.height == 0) {
+        self.swapchain_needs_recreate = true;
+        self.last_frame_stats = .{};
+        return;
+    }
+    if (self.swapchain_needs_recreate) {
+        self.recreateSwapchainForSize(live_size);
+        if (self.swapchain_needs_recreate) {
+            self.last_frame_stats = .{};
+            return;
+        }
+    }
+
+    const quad_resources: QuadResources = .{
+        .textures = &self.textures,
+        .samplers = &self.samplers,
+    };
+    const frame_outcome = renderQuadFrame(
+        self.device.vk_device,
+        self.device.logical_device,
+        self.device.graphics_queue,
+        self.device.present_queue,
+        &self.swapchain,
+        &self.quad_pipeline,
+        &self.frames[@as(usize, self.frame_index)],
+        quad_resources,
+        command_buffer,
+        self.draw_count_max,
+    ) catch |err| {
+        std.log.err("Fatal Vulkan frame submission error: {t}", .{err});
+        @panic("VulkanRenderer frame submission failed");
+    };
+
+    switch (frame_outcome.result) {
+        .ok => {
+            self.last_frame_stats = frame_outcome.stats;
+            self.frame_index = (self.frame_index + 1) % FrameSync.count_max;
+            self.completed_frame_count += 1;
+            self.retired_swapchains.reclaimReady(
+                self.device.vk_device,
+                self.device.logical_device,
+                self.completed_frame_count,
+            );
+        },
+        .recreate_swapchain => {
+            self.swapchain_needs_recreate = true;
+            if (frame_outcome.submitted) {
+                self.last_frame_stats = frame_outcome.stats;
+                self.frame_index = (self.frame_index + 1) % FrameSync.count_max;
+                self.completed_frame_count += 1;
+                self.retired_swapchains.reclaimReady(
+                    self.device.vk_device,
+                    self.device.logical_device,
+                    self.completed_frame_count,
+                );
+            }
+        },
+    }
+}
+
+fn recreateSwapchainForSize(self: *Self, drawable_size: Platform.PixelSize) void {
+    assert(drawable_size.width > 0);
+    assert(drawable_size.height > 0);
+
+    const recreated = recreateSwapchain(
+        self.device.vk_instance,
+        self.device.vk_device,
+        &self.swapchain,
+        self.swapchain_config,
+        drawable_size,
+        &self.retired_swapchains,
+        self.completed_frame_count,
+    ) catch |err| {
+        std.log.err("Fatal Vulkan swapchain recreation error: {t}", .{err});
+        @panic("VulkanRenderer swapchain recreation failed");
+    };
+    if (!recreated) {
+        self.swapchain_needs_recreate = true;
+        return;
+    }
+
+    if (self.swapchain.surface_format.format != self.quad_pipeline.color_format) {
+        const replacement = QuadPipeline.init(
+            self.device.vk_device,
+            self.device.logical_device,
+            self.swapchain.surface_format.format,
+        ) catch |err| {
+            std.log.err("Fatal Vulkan pipeline rebuild error: {t}", .{err});
+            @panic("VulkanRenderer pipeline rebuild failed");
+        };
+        self.quad_pipeline.deinit(self.device.vk_device, self.device.logical_device);
+        self.quad_pipeline = replacement;
+    }
+    self.swapchain_needs_recreate = false;
+}
+
+const QuadResources = struct {
+    textures: *const TextureTable,
+    samplers: *const QuadSamplers,
+};
+
+const QuadPipeline = struct {
+    descriptor_set_layout: vk.DescriptorSetLayout = .null,
+    layout: vk.PipelineLayout = .null,
+    handle: vk.Pipeline = .null,
+    color_format: vk.Format = .undefined,
+
+    const InitError =
+        vk.DeviceWrapper.CreateShaderModuleError ||
+        vk.DeviceWrapper.CreateDescriptorSetLayoutError ||
+        vk.DeviceWrapper.CreatePipelineLayoutError ||
+        vk.DeviceWrapper.CreateGraphicsPipelinesError;
+
+    fn init(
+        vk_device: vk.DeviceWrapper,
+        logical_device: vk.Device,
+        color_format: vk.Format,
+    ) InitError!QuadPipeline {
+        assert(color_format != .undefined);
+        assert(quad_shader_bytes.len % @sizeOf(u32) == 0);
+
+        const shader_module = try vk_device.createShaderModule(logical_device, &.{
+            .code_size = quad_shader_bytes.len,
+            .p_code = @ptrCast(&quad_shader_bytes),
+        }, null);
+        // Pipeline creation compiles the SPIR-V into device machine code; the module is no
+        // longer needed once the pipeline exists.
+        defer vk_device.destroyShaderModule(logical_device, shader_module, null);
+
+        // Vulkan 1.4 core push descriptors let us bind per-frame storage buffers, textures, and
+        // samplers directly on the command buffer without allocating a descriptor pool.
+        const descriptor_bindings = [_]vk.DescriptorSetLayoutBinding{
+            .{
+                .binding = 0,
+                .descriptor_type = .storage_buffer,
+                .descriptor_count = 1,
+                .stage_flags = .{ .vertex = true },
+            },
+            .{
+                .binding = 1,
+                .descriptor_type = .sampled_image,
+                .descriptor_count = 1,
+                .stage_flags = .{ .fragment = true },
+            },
+            .{
+                .binding = 2,
+                .descriptor_type = .sampler,
+                .descriptor_count = 1,
+                .stage_flags = .{ .fragment = true },
+            },
+        };
+        const descriptor_set_layout = try vk_device.createDescriptorSetLayout(logical_device, &.{
+            .flags = .{ .push_descriptor = true },
+            .binding_count = descriptor_bindings.len,
+            .p_bindings = &descriptor_bindings,
+        }, null);
+        errdefer vk_device.destroyDescriptorSetLayout(logical_device, descriptor_set_layout, null);
+        assert(descriptor_set_layout != .null);
+
+        const set_layouts = [_]vk.DescriptorSetLayout{descriptor_set_layout};
+        const push_constant_ranges = [_]vk.PushConstantRange{.{
+            .stage_flags = .{ .vertex = true },
+            .offset = 0,
+            .size = @sizeOf(QuadPushConstants),
+        }};
+        const layout = try vk_device.createPipelineLayout(logical_device, &.{
+            .set_layout_count = set_layouts.len,
+            .p_set_layouts = &set_layouts,
+            .push_constant_range_count = push_constant_ranges.len,
+            .p_push_constant_ranges = &push_constant_ranges,
+        }, null);
+        errdefer vk_device.destroyPipelineLayout(logical_device, layout, null);
+        assert(layout != .null);
+
+        const shader_stages = [_]vk.PipelineShaderStageCreateInfo{
+            .{
+                .stage = .{ .vertex = true },
+                .module = shader_module,
+                .p_name = "vertexMain",
+            },
+            .{
+                .stage = .{ .fragment = true },
+                .module = shader_module,
+                .p_name = "fragmentMain",
+            },
+        };
+
+        // Quad corners and attributes are vertex-pulled from the `GpuQuad` storage buffer.
+        const vertex_input_state = vk.PipelineVertexInputStateCreateInfo{};
+        const input_assembly_state = vk.PipelineInputAssemblyStateCreateInfo{
+            .topology = .triangle_list,
+            .primitive_restart_enable = .false,
+        };
+        const viewport_state = vk.PipelineViewportStateCreateInfo{
+            .viewport_count = 1,
+            .scissor_count = 1,
+        };
+        const rasterization_state = vk.PipelineRasterizationStateCreateInfo{
+            .depth_clamp_enable = .false,
+            .rasterizer_discard_enable = .false,
+            .polygon_mode = .fill,
+            .cull_mode = .{ .back = true },
+            .front_face = .clockwise,
+            .depth_bias_enable = .false,
+            .depth_bias_constant_factor = 0.0,
+            .depth_bias_clamp = 0.0,
+            .depth_bias_slope_factor = 0.0,
+            .line_width = 1.0,
+        };
+        const multisample_state = vk.PipelineMultisampleStateCreateInfo{
+            .rasterization_samples = .{ .@"1" = true },
+            .sample_shading_enable = .false,
+            .min_sample_shading = 1.0,
+            .alpha_to_coverage_enable = .false,
+            .alpha_to_one_enable = .false,
+        };
+
+        const color_blend_attachments = [_]vk.PipelineColorBlendAttachmentState{.{
+            .blend_enable = .true,
+            .src_color_blend_factor = .one,
+            .dst_color_blend_factor = .one_minus_src_alpha,
+            .color_blend_op = .add,
+            .src_alpha_blend_factor = .one,
+            .dst_alpha_blend_factor = .one_minus_src_alpha,
+            .alpha_blend_op = .add,
+            .color_write_mask = .{ .r = true, .g = true, .b = true, .a = true },
+        }};
+        const color_blend_state = vk.PipelineColorBlendStateCreateInfo{
+            .logic_op_enable = .false,
+            .logic_op = .copy,
+            .attachment_count = color_blend_attachments.len,
+            .p_attachments = &color_blend_attachments,
+            .blend_constants = .{ 0.0, 0.0, 0.0, 0.0 },
+        };
+        // Keep viewport and scissor dynamic so window resizes and `set_view` never rebuild PSOs.
+        const dynamic_states = [_]vk.DynamicState{ .viewport, .scissor };
+        const dynamic_state = vk.PipelineDynamicStateCreateInfo{
+            .dynamic_state_count = dynamic_states.len,
+            .p_dynamic_states = &dynamic_states,
+        };
+        const color_attachment_formats = [_]vk.Format{color_format};
+        const rendering_info = vk.PipelineRenderingCreateInfo{
+            .view_mask = 0,
+            .color_attachment_count = color_attachment_formats.len,
+            .p_color_attachment_formats = &color_attachment_formats,
+            .depth_attachment_format = .undefined,
+            .stencil_attachment_format = .undefined,
+        };
+
+        const create_infos = [_]vk.GraphicsPipelineCreateInfo{.{
+            .p_next = &rendering_info,
+            .stage_count = shader_stages.len,
+            .p_stages = &shader_stages,
+            .p_vertex_input_state = &vertex_input_state,
+            .p_input_assembly_state = &input_assembly_state,
+            .p_viewport_state = &viewport_state,
+            .p_rasterization_state = &rasterization_state,
+            .p_multisample_state = &multisample_state,
+            .p_color_blend_state = &color_blend_state,
+            .p_dynamic_state = &dynamic_state,
+            .layout = layout,
+            .render_pass = .null,
+            .subpass = 0,
+            .base_pipeline_handle = .null,
+            .base_pipeline_index = -1,
+        }};
+        var pipelines = [_]vk.Pipeline{.null};
+        const result = try vk_device.createGraphicsPipelines(
+            logical_device,
+            .null,
+            &create_infos,
+            null,
+            &pipelines,
+        );
+        assert(result == .success);
+        assert(pipelines[0] != .null);
+
+        return .{
+            .descriptor_set_layout = descriptor_set_layout,
+            .layout = layout,
+            .handle = pipelines[0],
+            .color_format = color_format,
+        };
+    }
+
+    fn deinit(
+        self: *QuadPipeline,
+        vk_device: vk.DeviceWrapper,
+        logical_device: vk.Device,
+    ) void {
+        assert(self.handle != .null);
+        assert(self.layout != .null);
+        assert(self.descriptor_set_layout != .null);
+
+        vk_device.destroyPipeline(logical_device, self.handle, null);
+        vk_device.destroyPipelineLayout(logical_device, self.layout, null);
+        vk_device.destroyDescriptorSetLayout(logical_device, self.descriptor_set_layout, null);
+        self.* = .{};
+
+        assert(self.handle == .null);
+        assert(self.layout == .null);
+        assert(self.descriptor_set_layout == .null);
+    }
+};
+
+const FrameResult = enum {
+    ok,
+    recreate_swapchain,
+};
+
+const FrameOutcome = struct {
+    result: FrameResult,
+    submitted: bool = false,
+    stats: Renderer.DrawStats = .{},
+};
+
+fn srgbChannelToLinear(channel: f32) f32 {
+    assert(std.math.isFinite(channel));
+    const clamped = std.math.clamp(channel, 0.0, 1.0);
+    if (clamped <= 0.04045) return clamped / 12.92;
+    return std.math.pow(f32, (clamped + 0.055) / 1.055, 2.4);
+}
+
+fn srgbColorToLinear(color: Color) [4]f32 {
+    assert(std.math.isFinite(color.a));
+    return .{
+        srgbChannelToLinear(color.r),
+        srgbChannelToLinear(color.g),
+        srgbChannelToLinear(color.b),
+        std.math.clamp(color.a, 0.0, 1.0),
+    };
+}
+
+fn srgbColorToPremultipliedLinear(color: Color) [4]f32 {
+    assert(std.math.isFinite(color.a));
+    const alpha = std.math.clamp(color.a, 0.0, 1.0);
+    const premultiplied = [4]f32{
+        srgbChannelToLinear(color.r) * alpha,
+        srgbChannelToLinear(color.g) * alpha,
+        srgbChannelToLinear(color.b) * alpha,
+        alpha,
+    };
+    assert(premultiplied[0] <= alpha);
+    assert(premultiplied[1] <= alpha);
+    assert(premultiplied[2] <= alpha);
+    return premultiplied;
+}
+
+const UvBounds = struct {
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+
+    const full: UvBounds = .{
+        .min_x = 0.0,
+        .min_y = 0.0,
+        .max_x = 1.0,
+        .max_y = 1.0,
+    };
+};
+
+fn quadUvBounds(texture: *const GpuTexture, source_rect: ?Renderer.Rect) ?UvBounds {
+    assert(texture.width > 0);
+    assert(texture.height > 0);
+
+    const rect = source_rect orelse return .full;
+    if (rect.x < 0 or rect.y < 0 or rect.width <= 0 or rect.height <= 0) return null;
+    if (rect.right() > @as(i64, texture.width) or rect.bottom() > @as(i64, texture.height)) {
+        return null;
+    }
+
+    const texture_width: f32 = @floatFromInt(texture.width);
+    const texture_height: f32 = @floatFromInt(texture.height);
+    const bounds: UvBounds = .{
+        .min_x = @as(f32, @floatFromInt(rect.x)) / texture_width,
+        .min_y = @as(f32, @floatFromInt(rect.y)) / texture_height,
+        .max_x = @as(f32, @floatFromInt(rect.right())) / texture_width,
+        .max_y = @as(f32, @floatFromInt(rect.bottom())) / texture_height,
+    };
+
+    assert(bounds.min_x >= 0.0);
+    assert(bounds.min_y >= 0.0);
+    assert(bounds.max_x <= 1.0);
+    assert(bounds.max_y <= 1.0);
+    assert(bounds.min_x < bounds.max_x);
+    assert(bounds.min_y < bounds.max_y);
+    return bounds;
+}
+
+fn pushTextureAndSampler(
+    vk_device: vk.DeviceWrapper,
+    command_buffer: vk.CommandBuffer,
+    pipeline_layout: vk.PipelineLayout,
+    texture_view: vk.ImageView,
+    sampler: vk.Sampler,
+) void {
+    assert(pipeline_layout != .null);
+    assert(texture_view != .null);
+    assert(sampler != .null);
+
+    const image_info = [_]vk.DescriptorImageInfo{.{
+        .sampler = .null,
+        .image_view = texture_view,
+        .image_layout = .shader_read_only_optimal,
+    }};
+    const sampler_info = [_]vk.DescriptorImageInfo{.{
+        .sampler = sampler,
+        .image_view = .null,
+        .image_layout = .undefined,
+    }};
+    vk_device.cmdPushDescriptorSet(command_buffer, .graphics, pipeline_layout, 0, &.{
+        .{
+            .dst_set = .null,
+            .dst_binding = 1,
+            .dst_array_element = 0,
+            .descriptor_count = 1,
+            .descriptor_type = .sampled_image,
+            .p_image_info = &image_info,
+        },
+        .{
+            .dst_set = .null,
+            .dst_binding = 2,
+            .dst_array_element = 0,
+            .descriptor_count = 1,
+            .descriptor_type = .sampler,
+            .p_image_info = &sampler_info,
+        },
+    });
+}
+
+fn recreateSwapchain(
+    vk_instance: vk.InstanceWrapper,
+    vk_device: vk.DeviceWrapper,
+    swapchain: *Swapchain,
+    base_config: Swapchain.Config,
+    drawable_size: Platform.PixelSize,
+    retired_swapchains: *RetiredSwapchains,
+    completed_frame_count: u64,
+) !bool {
+    assert(swapchain.handle != .null);
+    assert(drawable_size.width > 0);
+    assert(drawable_size.height > 0);
+
+    try vk_device.deviceWaitIdle(base_config.logical_device);
+
+    var config = base_config;
+    config.drawable_size = drawable_size;
+    swapchain.recreate(
+        vk_instance,
+        vk_device,
+        config,
+        retired_swapchains,
+        completed_frame_count,
+    ) catch |err| switch (err) {
+        error.ZeroSwapchainExtent => return false,
+        else => return err,
+    };
+
+    swapchain.logSummary();
+    assert(swapchain.handle != .null);
+    return true;
+}
+
+fn renderQuadFrame(
+    vk_device: vk.DeviceWrapper,
+    logical_device: vk.Device,
+    graphics_queue: vk.Queue,
+    present_queue: vk.Queue,
+    swapchain: *Swapchain,
+    quad_pipeline: *const QuadPipeline,
+    frame: *const FrameSync,
+    quad_resources: QuadResources,
+    frontend_commands: *const Renderer.CommandBuffer,
+    draw_count_max: u32,
+) !FrameOutcome {
+    assert(swapchain.handle != .null);
+    assert(swapchain.image_count > 0);
+    assert(swapchain.surface_format.format == quad_pipeline.color_format);
+    assert(quad_pipeline.handle != .null);
+    assert(quad_pipeline.layout != .null);
+    assert(frame.command_pool != .null);
+    assert(frame.image_available != .null);
+    assert(frame.in_flight_fence != .null);
+    assert(frame.quad_buffer.handle != .null);
+    assert(quad_resources.textures.count >= 1);
+    assert(quad_resources.textures.white_texture.view != .null);
+    assert(quad_resources.textures.slots[0].view != .null);
+    assert(quad_resources.samplers.nearest != .null);
+    assert(quad_resources.samplers.bilinear != .null);
+    assert(draw_count_max > 0);
+
+    const fence_wait = try vk_device.waitForFences(
+        logical_device,
+        &.{frame.in_flight_fence},
+        .true,
+        std.math.maxInt(u64),
+    );
+    assert(fence_wait == .success);
+
+    // Acquire before resetting the fence: returning early on OutOfDateKHR must leave the fence
+    // signaled so the next frame does not deadlock in waitForFences.
+    const acquire = vk_device.acquireNextImageKHR(
+        logical_device,
+        swapchain.handle,
+        std.math.maxInt(u64),
+        frame.image_available,
+        .null,
+    ) catch |err| switch (err) {
+        error.OutOfDateKHR => return .{ .result = .recreate_swapchain, .submitted = false },
+        else => return err,
+    };
+    assert(acquire.result == .success or acquire.result == .suboptimal_khr);
+    assert(acquire.image_index < swapchain.image_count);
+
+    const image_index: usize = @intCast(acquire.image_index);
+    if (swapchain.present_fence_pending[image_index]) {
+        assert(swapchain.has_present_fences);
+        const present_fence = swapchain.present_fences[image_index];
+        assert(present_fence != .null);
+        // Ensure the prior present of this swapchain image finished consuming `render_finished`
+        // before `queueSubmit2` signals it again or `queuePresentKHR` reuses `present_fence`.
+        const present_wait = try vk_device.waitForFences(
+            logical_device,
+            &.{present_fence},
+            .true,
+            std.math.maxInt(u64),
+        );
+        assert(present_wait == .success);
+        try vk_device.resetFences(logical_device, &.{present_fence});
+        swapchain.present_fence_pending[image_index] = false;
+    }
+
+    try vk_device.resetFences(logical_device, &.{frame.in_flight_fence});
+    try vk_device.resetCommandPool(logical_device, frame.command_pool, .{});
+
+    const swapchain_image = swapchain.imageSlice()[image_index];
+    const swapchain_image_view = swapchain.imageViewSlice()[image_index];
+    const render_finished = swapchain.renderFinishedSlice()[image_index];
+
+    const prepare_trace = profile.begin(.renderer_prepare);
+    const stats = try recordQuadCommands(
+        vk_device,
+        frame.command_buffer,
+        swapchain_image,
+        swapchain_image_view,
+        swapchain.extent,
+        quad_pipeline,
+        &frame.quad_buffer,
+        quad_resources,
+        frontend_commands,
+        draw_count_max,
+    );
+    profile.end(prepare_trace);
+
+    const present_trace = profile.begin(.present);
+    defer profile.end(present_trace);
+
+    const wait_semaphores = [_]vk.SemaphoreSubmitInfo{.{
+        .semaphore = frame.image_available,
+        .value = 0,
+        .stage_mask = .{ .color_attachment_output = true },
+        .device_index = 0,
+    }};
+    const command_buffer_infos = [_]vk.CommandBufferSubmitInfo{.{
+        .command_buffer = frame.command_buffer,
+        .device_mask = 0,
+    }};
+    // Signal at all_commands so the final present-layout barrier (target_stage = none) completes
+    // before the presentation engine reads the swapchain image.
+    const signal_semaphores = [_]vk.SemaphoreSubmitInfo{.{
+        .semaphore = render_finished,
+        .value = 0,
+        .stage_mask = .{ .all_commands = true },
+        .device_index = 0,
+    }};
+    const submit_info = vk.SubmitInfo2{
+        .wait_semaphore_info_count = wait_semaphores.len,
+        .p_wait_semaphore_infos = &wait_semaphores,
+        .command_buffer_info_count = command_buffer_infos.len,
+        .p_command_buffer_infos = &command_buffer_infos,
+        .signal_semaphore_info_count = signal_semaphores.len,
+        .p_signal_semaphore_infos = &signal_semaphores,
+    };
+    try vk_device.queueSubmit2(graphics_queue, &.{submit_info}, frame.in_flight_fence);
+
+    const present_wait_semaphores = [_]vk.Semaphore{render_finished};
+    const swapchains = [_]vk.SwapchainKHR{swapchain.handle};
+    const image_indices = [_]u32{acquire.image_index};
+    const present_fences = [_]vk.Fence{swapchain.present_fences[image_index]};
+    const present_fence_info = vk.SwapchainPresentFenceInfoKHR{
+        .swapchain_count = present_fences.len,
+        .p_fences = &present_fences,
+    };
+    const present_info = vk.PresentInfoKHR{
+        .p_next = if (swapchain.has_present_fences) &present_fence_info else null,
+        .wait_semaphore_count = present_wait_semaphores.len,
+        .p_wait_semaphores = &present_wait_semaphores,
+        .swapchain_count = swapchains.len,
+        .p_swapchains = &swapchains,
+        .p_image_indices = &image_indices,
+        .p_results = null,
+    };
+    assert(!swapchain.has_present_fences or !swapchain.present_fence_pending[image_index]);
+
+    // Per the Vulkan spec, queue operations (including the `render_finished` wait and any chained
+    // `VkSwapchainPresentFenceInfoKHR` fence) still count as enqueued on
+    // `VK_ERROR_OUT_OF_DATE_KHR`.
+    const present_result = vk_device.queuePresentKHR(
+        present_queue,
+        &present_info,
+    ) catch |err| switch (err) {
+        error.OutOfDateKHR => vk.Result.error_out_of_date_khr,
+        else => return err,
+    };
+    assert(present_result == .success or
+        present_result == .suboptimal_khr or
+        present_result == .error_out_of_date_khr);
+    if (swapchain.has_present_fences) {
+        swapchain.present_fence_pending[image_index] = true;
+    }
+
+    if (acquire.result == .suboptimal_khr or present_result != .success) {
+        return .{ .result = .recreate_swapchain, .submitted = true, .stats = stats };
+    }
+    return .{ .result = .ok, .submitted = true, .stats = stats };
+}
+
+fn flushQuadBatch(
+    vk_device: vk.DeviceWrapper,
+    command_buffer: vk.CommandBuffer,
+    quad_pipeline: *const QuadPipeline,
+    active_view: Renderer.View,
+    extent: vk.Extent2D,
+    texture_width: u32,
+    texture_height: u32,
+    batch_start: u32,
+    quad_count: u32,
+) bool {
+    assert(quad_count >= batch_start);
+    if (quad_count == batch_start) return false;
+
+    assert(extent.width > 0);
+    assert(extent.height > 0);
+    assert(texture_width > 0);
+    assert(texture_height > 0);
+    assert(active_view.meters_per_pixel > 0.0);
+    assert(std.math.isFinite(active_view.meters_per_pixel));
+    assert(active_view.viewport != null);
+
+    const viewport = active_view.viewport.?;
+    const push_constants = QuadPushConstants{
+        .camera_x = active_view.camera_x,
+        .camera_y = active_view.camera_y,
+        .meters_per_pixel = active_view.meters_per_pixel,
+        .viewport_center_x = viewport.centerX(),
+        .viewport_center_y = viewport.centerY(),
+        .framebuffer_width = @floatFromInt(extent.width),
+        .framebuffer_height = @floatFromInt(extent.height),
+        .first_quad = batch_start,
+        .inv_texture_width = 1.0 / @as(f32, @floatFromInt(texture_width)),
+        .inv_texture_height = 1.0 / @as(f32, @floatFromInt(texture_height)),
+    };
+    vk_device.cmdPushConstants(
+        command_buffer,
+        quad_pipeline.layout,
+        .{ .vertex = true },
+        0,
+        @sizeOf(QuadPushConstants),
+        &push_constants,
+    );
+    vk_device.cmdDraw(command_buffer, quad_vertex_count, quad_count - batch_start, 0, 0);
+    return true;
+}
+
+const QuadBatchRecorder = struct {
+    vk_device: vk.DeviceWrapper,
+    command_buffer: vk.CommandBuffer,
+    quad_pipeline: *const QuadPipeline,
+    quad_resources: QuadResources,
+    frame_quads: []GpuQuad,
+    extent: vk.Extent2D,
+    draw_count_max: u32,
+    active_view: ?Renderer.View = null,
+    active_scissor: vk.Rect2D = .{
+        .offset = .{ .x = 0, .y = 0 },
+        .extent = .{ .width = 0, .height = 0 },
+    },
+    active_scissor_nonempty: bool = false,
+    bound_texture_view: vk.ImageView = .null,
+    bound_texture_width: u32 = 1,
+    bound_texture_height: u32 = 1,
+    bound_sampler: vk.Sampler = .null,
+    batch_start: u32 = 0,
+    stats: Renderer.DrawStats = .{},
+
+    fn flush(self: *QuadBatchRecorder) void {
+        if (self.active_view) |view| {
+            if (flushQuadBatch(
+                self.vk_device,
+                self.command_buffer,
+                self.quad_pipeline,
+                view,
+                self.extent,
+                self.bound_texture_width,
+                self.bound_texture_height,
+                self.batch_start,
+                self.stats.quad_count,
+            )) {
+                self.stats.draw_call_count += 1;
+            }
+            self.batch_start = self.stats.quad_count;
+        }
+    }
+
+    fn setView(
+        self: *QuadBatchRecorder,
+        view: Renderer.View,
+        extent_width_u16: u16,
+        extent_height_u16: u16,
+    ) void {
+        assert(extent_width_u16 > 0);
+        assert(extent_height_u16 > 0);
+
+        self.flush();
+        self.active_view = view;
+        const view_rect = view.viewport orelse Renderer.Rect{
+            .width = @intCast(extent_width_u16),
+            .height = @intCast(extent_height_u16),
+        };
+        const clipped = view_rect.clippedTo(extent_width_u16, extent_height_u16);
+        self.active_scissor_nonempty = clipped.width > 0 and clipped.height > 0;
+        if (self.active_scissor_nonempty) {
+            self.active_scissor = .{
+                .offset = .{ .x = clipped.x, .y = clipped.y },
+                .extent = .{
+                    .width = @intCast(clipped.width),
+                    .height = @intCast(clipped.height),
+                },
+            };
+            self.vk_device.cmdSetScissor(self.command_buffer, 0, &.{self.active_scissor});
+        }
+    }
+
+    fn clearActiveViewport(self: *QuadBatchRecorder, clear: Renderer.ClearCommand) void {
+        if (!self.active_scissor_nonempty) return;
+        assert(self.active_view != null);
+        assert(self.active_scissor.extent.width > 0);
+        assert(self.active_scissor.extent.height > 0);
+
+        self.flush();
+
+        const linear_clear = srgbColorToLinear(.{
+            .r = clear.r,
+            .g = clear.g,
+            .b = clear.b,
+            .a = 1.0,
+        });
+        const attachments = [_]vk.ClearAttachment{.{
+            .aspect_mask = .{ .color = true },
+            .color_attachment = 0,
+            .clear_value = .{ .color = .{ .float_32 = linear_clear } },
+        }};
+        const clear_rects = [_]vk.ClearRect{.{
+            .rect = self.active_scissor,
+            .base_array_layer = 0,
+            .layer_count = 1,
+        }};
+        self.vk_device.cmdClearAttachments(
+            self.command_buffer,
+            &attachments,
+            &clear_rects,
+        );
+    }
+
+    fn pushRectangle(self: *QuadBatchRecorder, draw: Renderer.DrawRectangleCommand) void {
+        if (!self.active_scissor_nonempty) return;
+        assert(self.active_view != null);
+
+        var target_texture: *const GpuTexture = undefined;
+        var target_sampler: vk.Sampler = undefined;
+        var tint_srgb: Color = undefined;
+        var uv_bounds: UvBounds = undefined;
+
+        if (draw.texture) |handle| {
+            const resolved = self.quad_resources.textures.resolve(handle);
+            target_texture = resolved.texture;
+            target_sampler = if (resolved.is_fallback)
+                self.quad_resources.samplers.nearest
+            else
+                self.quad_resources.samplers.forFilter(draw.filter);
+            tint_srgb = draw.tint_srgb orelse Color.white;
+            uv_bounds = if (resolved.is_fallback)
+                .full
+            else
+                quadUvBounds(target_texture, draw.source_rect) orelse return;
+            if (!resolved.is_fallback) {
+                if (draw.flip_x) std.mem.swap(f32, &uv_bounds.min_x, &uv_bounds.max_x);
+                if (draw.flip_y) std.mem.swap(f32, &uv_bounds.min_y, &uv_bounds.max_y);
+            }
+        } else {
+            target_texture = &self.quad_resources.textures.white_texture;
+            target_sampler = self.quad_resources.samplers.nearest;
+            tint_srgb = draw.tint_srgb orelse Color.magenta;
+            uv_bounds = .full;
+        }
+
+        if (self.stats.quad_count >= self.draw_count_max) {
+            @panic("Draw command capacity exceeded");
+        }
+
+        if (target_texture.view != self.bound_texture_view or
+            target_sampler != self.bound_sampler)
+        {
+            self.flush();
+            pushTextureAndSampler(
+                self.vk_device,
+                self.command_buffer,
+                self.quad_pipeline.layout,
+                target_texture.view,
+                target_sampler,
+            );
+            self.bound_texture_view = target_texture.view;
+            self.bound_texture_width = target_texture.width;
+            self.bound_texture_height = target_texture.height;
+            self.bound_sampler = target_sampler;
+        }
+
+        const linear_color = srgbColorToPremultipliedLinear(tint_srgb);
+        self.frame_quads[@as(usize, self.stats.quad_count)] = .{
+            .origin_x = draw.rectangle.origin_x,
+            .origin_y = draw.rectangle.origin_y,
+            .width = draw.rectangle.width,
+            .height = draw.rectangle.height,
+            .right_x = draw.rectangle.right_x,
+            .right_y = draw.rectangle.right_y,
+            .color_r = linear_color[0],
+            .color_g = linear_color[1],
+            .color_b = linear_color[2],
+            .color_a = linear_color[3],
+            .uv_min_x = uv_bounds.min_x,
+            .uv_min_y = uv_bounds.min_y,
+            .uv_max_x = uv_bounds.max_x,
+            .uv_max_y = uv_bounds.max_y,
+        };
+        self.stats.quad_count += 1;
+    }
+
+    fn pushText(
+        self: *QuadBatchRecorder,
+        draw: Renderer.DrawTextCommand,
+        string_bytes: []const u8,
+    ) void {
+        if (!self.active_scissor_nonempty) return;
+        assert(self.active_view != null);
+        assert(@as(usize, draw.string_offset) + @as(usize, draw.string_len) <= string_bytes.len);
+
+        const monogram = Renderer.monogram;
+        const text = string_bytes[draw.string_offset..][0..draw.string_len];
+        var lines = Renderer.TextLines.init(text, draw.config);
+        var row: u32 = 0;
+        while (lines.next()) |line| : (row += 1) {
+            const glyph_y = draw.y + @as(f32, @floatFromInt(row)) * lines.glyph_height;
+            for (line, 0..) |character, column| {
+                if (character == ' ') continue;
+
+                const glyph_x = draw.x + @as(f32, @floatFromInt(column)) * lines.glyph_width;
+                const origin = monogram.glyphOrigin(character);
+                self.pushRectangle(.{
+                    .rectangle = Renderer.RectangleGeometry.init(
+                        glyph_x,
+                        glyph_y,
+                        lines.glyph_width,
+                        lines.glyph_height,
+                        0.0,
+                        0.0,
+                        0.0,
+                    ),
+                    .texture = draw.font,
+                    .source_rect = .{
+                        .x = origin.x,
+                        .y = origin.y,
+                        .width = monogram.cell_width,
+                        .height = monogram.cell_height,
+                    },
+                    .filter = .nearest,
+                    .tint_srgb = draw.config.tint_srgb,
+                });
+            }
+        }
+    }
+};
+
+fn recordQuadCommands(
+    vk_device: vk.DeviceWrapper,
+    command_buffer: vk.CommandBuffer,
+    image: vk.Image,
+    image_view: vk.ImageView,
+    extent: vk.Extent2D,
+    quad_pipeline: *const QuadPipeline,
+    quad_buffer: *const HostBuffer,
+    quad_resources: QuadResources,
+    frontend_commands: *const Renderer.CommandBuffer,
+    draw_count_max: u32,
+) !Renderer.DrawStats {
+    assert(image != .null);
+    assert(image_view != .null);
+    assert(extent.width > 0);
+    assert(extent.height > 0);
+    assert(quad_pipeline.handle != .null);
+    assert(quad_pipeline.layout != .null);
+    assert(quad_buffer.handle != .null);
+    assert(quad_resources.textures.count >= 1);
+    assert(quad_resources.textures.white_texture.view != .null);
+    assert(quad_resources.textures.slots[0].view != .null);
+    assert(draw_count_max > 0);
+
+    const extent_width_u16: u16 = @intCast(extent.width);
+    const extent_height_u16: u16 = @intCast(extent.height);
+    const clear_color = srgbColorToLinear(.{
+        .r = frontend_commands.clear_color.r,
+        .g = frontend_commands.clear_color.g,
+        .b = frontend_commands.clear_color.b,
+        .a = 1.0,
+    });
+    const frame_quads = quad_buffer.mappedSlice(GpuQuad, draw_count_max);
+    const string_bytes = frontend_commands.string_bytes[0..frontend_commands.string_bytes_used];
+
+    try vk_device.beginCommandBuffer(command_buffer, &.{
+        .flags = .{ .one_time_submit = true },
+    });
+
+    // Everything before this layout change must finish `color_attachment_output`, pairing with
+    // `image_available` wait in `queueSubmit2`. Everything after must wait before entering
+    // `color_attachment_output` and invalidate the color attachment write cache.
+    const to_color_barriers = [_]vk.ImageMemoryBarrier2{makeColorImageBarrier(image, .{
+        .source_stage_mask = .{ .color_attachment_output = true },
+        .source_access_mask = .{},
+        .target_stage_mask = .{ .color_attachment_output = true },
+        .target_access_mask = .{ .color_attachment_write = true },
+        .old_layout = .undefined,
+        .new_layout = .color_attachment_optimal,
+    })};
+    vk_device.cmdPipelineBarrier2(command_buffer, &.{
+        .image_memory_barrier_count = to_color_barriers.len,
+        .p_image_memory_barriers = &to_color_barriers,
+    });
+
+    const color_attachments = [_]vk.RenderingAttachmentInfo{.{
+        .image_view = image_view,
+        .image_layout = .color_attachment_optimal,
+        .resolve_mode = .{},
+        .resolve_image_view = .null,
+        .resolve_image_layout = .undefined,
+        .load_op = .clear,
+        .store_op = .store,
+        .clear_value = .{ .color = .{ .float_32 = clear_color } },
+    }};
+    vk_device.cmdBeginRendering(command_buffer, &.{
+        .render_area = .{
+            .offset = .{ .x = 0, .y = 0 },
+            .extent = extent,
+        },
+        .layer_count = 1,
+        .view_mask = 0,
+        .color_attachment_count = color_attachments.len,
+        .p_color_attachments = &color_attachments,
+    });
+
+    // Keep the Vulkan viewport full-screen; `CommandBuffer.screenFromWorld` outputs full-target
+    // pixel coordinates and `set_view` clips each view via dynamic scissor rectangles.
+    const viewport = vk.Viewport{
+        .x = 0.0,
+        .y = 0.0,
+        .width = @floatFromInt(extent.width),
+        .height = @floatFromInt(extent.height),
+        .min_depth = 0.0,
+        .max_depth = 1.0,
+    };
+    vk_device.cmdBindPipeline(command_buffer, .graphics, quad_pipeline.handle);
+    vk_device.cmdSetViewport(command_buffer, 0, &.{viewport});
+
+    const buffer_infos = [_]vk.DescriptorBufferInfo{.{
+        .buffer = quad_buffer.handle,
+        .offset = 0,
+        .range = quad_buffer.size_bytes,
+    }};
+    vk_device.cmdPushDescriptorSet(command_buffer, .graphics, quad_pipeline.layout, 0, &.{.{
+        .dst_set = .null,
+        .dst_binding = 0,
+        .dst_array_element = 0,
+        .descriptor_count = 1,
+        .descriptor_type = .storage_buffer,
+        .p_buffer_info = &buffer_infos,
+    }});
+
+    var batch: QuadBatchRecorder = .{
+        .vk_device = vk_device,
+        .command_buffer = command_buffer,
+        .quad_pipeline = quad_pipeline,
+        .quad_resources = quad_resources,
+        .frame_quads = frame_quads,
+        .extent = extent,
+        .draw_count_max = draw_count_max,
+    };
+
+    for (frontend_commands.commands.items) |command| {
+        switch (command) {
+            .clear_screen => |clear| batch.clearActiveViewport(clear),
+            .set_view => |view| batch.setView(view, extent_width_u16, extent_height_u16),
+            .draw_rectangle => |draw| batch.pushRectangle(draw),
+            .draw_text => |draw| batch.pushText(draw, string_bytes),
+        }
+    }
+
+    batch.flush();
+    vk_device.cmdEndRendering(command_buffer);
+
+    // Flush color attachment writes before transitioning to `present_src_khr`; the semaphore
+    // signaled at `.all_commands` makes the layout transition visible to the presentation engine.
+    const to_present_barriers = [_]vk.ImageMemoryBarrier2{makeColorImageBarrier(image, .{
+        .source_stage_mask = .{ .color_attachment_output = true },
+        .source_access_mask = .{ .color_attachment_write = true },
+        .target_stage_mask = .{},
+        .target_access_mask = .{},
+        .old_layout = .color_attachment_optimal,
+        .new_layout = .present_src_khr,
+    })};
+    vk_device.cmdPipelineBarrier2(command_buffer, &.{
+        .image_memory_barrier_count = to_present_barriers.len,
+        .p_image_memory_barriers = &to_present_barriers,
+    });
+
+    try vk_device.endCommandBuffer(command_buffer);
+    return batch.stats;
+}
+
+const FrameSync = struct {
+    command_pool: vk.CommandPool,
+    command_buffer: vk.CommandBuffer,
+    image_available: vk.Semaphore,
+    in_flight_fence: vk.Fence,
+    quad_buffer: HostBuffer,
+
+    const count_max: u32 = 2;
+
+    const InitError =
+        HostBuffer.InitError ||
+        vk.DeviceWrapper.CreateCommandPoolError ||
+        vk.DeviceWrapper.AllocateCommandBuffersError ||
+        vk.DeviceWrapper.CreateSemaphoreError ||
+        vk.DeviceWrapper.CreateFenceError;
+
+    fn init(
+        vk_device: vk.DeviceWrapper,
+        logical_device: vk.Device,
+        graphics_queue_family: u32,
+        memory_properties: vk.PhysicalDeviceMemoryProperties,
+        quad_buffer_size_bytes: vk.DeviceSize,
+    ) InitError!FrameSync {
+        // Reset the pool once per frame so transient command buffer memory is reclaimed in bulk.
+        const command_pool = try vk_device.createCommandPool(logical_device, &.{
+            .flags = .{ .transient = true },
+            .queue_family_index = graphics_queue_family,
+        }, null);
+        errdefer vk_device.destroyCommandPool(logical_device, command_pool, null);
+        assert(command_pool != .null);
+
+        var command_buffers: [1]vk.CommandBuffer = undefined;
+        try vk_device.allocateCommandBuffers(logical_device, &.{
+            .command_pool = command_pool,
+            .level = .primary,
+            .command_buffer_count = command_buffers.len,
+        }, &command_buffers);
+        const command_buffer = command_buffers[0];
+
+        const image_available = try vk_device.createSemaphore(logical_device, &.{
+            .flags = .{},
+        }, null);
+        errdefer vk_device.destroySemaphore(logical_device, image_available, null);
+        assert(image_available != .null);
+
+        // Start signaled so frame 0 does not deadlock on the initial waitForFences.
+        const in_flight_fence = try vk_device.createFence(logical_device, &.{
+            .flags = .{ .signaled = true },
+        }, null);
+        errdefer vk_device.destroyFence(logical_device, in_flight_fence, null);
+        assert(in_flight_fence != .null);
+
+        var quad_buffer = try HostBuffer.init(
+            vk_device,
+            logical_device,
+            memory_properties,
+            quad_buffer_size_bytes,
+            .{ .storage_buffer = true },
+            .prefer_device_local,
+        );
+        errdefer quad_buffer.deinit(vk_device, logical_device);
+
+        return .{
+            .command_pool = command_pool,
+            .command_buffer = command_buffer,
+            .image_available = image_available,
+            .in_flight_fence = in_flight_fence,
+            .quad_buffer = quad_buffer,
+        };
+    }
+
+    fn deinit(
+        self: *FrameSync,
+        vk_device: vk.DeviceWrapper,
+        logical_device: vk.Device,
+    ) void {
+        assert(self.command_pool != .null);
+        assert(self.image_available != .null);
+        assert(self.in_flight_fence != .null);
+        assert(self.quad_buffer.handle != .null);
+
+        self.quad_buffer.deinit(vk_device, logical_device);
+        vk_device.destroyFence(logical_device, self.in_flight_fence, null);
+        vk_device.destroySemaphore(logical_device, self.image_available, null);
+        vk_device.destroyCommandPool(logical_device, self.command_pool, null);
+
+        self.command_pool = .null;
+        self.command_buffer = undefined;
+        self.image_available = .null;
+        self.in_flight_fence = .null;
+
+        assert(self.command_pool == .null);
+        assert(self.image_available == .null);
+        assert(self.in_flight_fence == .null);
+        assert(self.quad_buffer.handle == .null);
+    }
+
+    fn initAll(
+        vk_device: vk.DeviceWrapper,
+        logical_device: vk.Device,
+        graphics_queue_family: u32,
+        memory_properties: vk.PhysicalDeviceMemoryProperties,
+        quad_buffer_size_bytes: vk.DeviceSize,
+    ) InitError![count_max]FrameSync {
+        comptime assert(count_max > 0);
+        assert(quad_buffer_size_bytes > 0);
+
+        var frames: [count_max]FrameSync = undefined;
+        var frame_count_initialized: u32 = 0;
+        errdefer deinitSlice(
+            vk_device,
+            logical_device,
+            frames[0..@as(usize, frame_count_initialized)],
+        );
+
+        for (&frames) |*frame| {
+            frame.* = try FrameSync.init(
+                vk_device,
+                logical_device,
+                graphics_queue_family,
+                memory_properties,
+                quad_buffer_size_bytes,
+            );
+            frame_count_initialized += 1;
+        }
+
+        assert(frame_count_initialized == count_max);
+        return frames;
+    }
+
+    fn deinitAll(
+        vk_device: vk.DeviceWrapper,
+        logical_device: vk.Device,
+        frames: *[count_max]FrameSync,
+    ) void {
+        deinitSlice(vk_device, logical_device, frames);
+    }
+
+    fn deinitSlice(
+        vk_device: vk.DeviceWrapper,
+        logical_device: vk.Device,
+        frames: []FrameSync,
+    ) void {
+        assert(frames.len <= count_max);
+
+        var frame_index: u32 = @intCast(frames.len);
+        while (frame_index > 0) {
+            frame_index -= 1;
+            const frame = &frames[@as(usize, frame_index)];
+            assert(frame.command_pool != .null);
+            frame.deinit(vk_device, logical_device);
+            assert(frame.command_pool == .null);
+        }
+    }
+};

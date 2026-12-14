@@ -15,8 +15,8 @@ pub fn main(init: std.process.Init) !void {
 
     var renderer: fr.SoftwareRenderer = undefined;
     try renderer.init(allocator, .{
+        .common = .{ .missing_texture_color = .magenta },
         .platform = &platform,
-        .missing_texture_color = .magenta,
         .workers = .{ .io = init.io },
     });
     defer renderer.deinit(allocator);

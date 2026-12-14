@@ -28,14 +28,15 @@ pub fn main(init: std.process.Init) !void {
 
     var renderer: fr.SoftwareRenderer = undefined;
     try renderer.init(allocator, .{
+        .common = .{ .missing_texture_color = .magenta },
         .platform = &platform,
-        .missing_texture_color = .magenta,
         .workers = .{ .io = init.io },
     });
     defer renderer.deinit(allocator);
 
-    const width: f32 = @floatFromInt(renderer.back_buffer.width);
-    const height: f32 = @floatFromInt(renderer.back_buffer.height);
+    const drawable_size = renderer.drawableSize();
+    const width: f32 = @floatFromInt(drawable_size.width);
+    const height: f32 = @floatFromInt(drawable_size.height);
     const centre_x = width / 2;
     const centre_y = height / 2;
     const draw_cases = [_]DrawCase{

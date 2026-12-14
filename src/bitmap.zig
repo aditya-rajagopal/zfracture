@@ -4,7 +4,48 @@ width: u16,
 height: u16,
 // Top-down rows of tightly packed 0xAARRGGBB pixels.
 // RGB is premultiplied in linear space, then encoded; alpha is stored unchanged.
-pixels: []u32,
+pixels: []const u32,
+
+pub fn loadFromFile(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    file_path: []const u8,
+) ?Bitmap {
+    std.debug.assert(file_path.len > 0);
+    const file = std.Io.Dir.cwd().openFile(io, file_path, .{}) catch {
+        std.log.err("Failed to open texture: {s}", .{file_path});
+        return null;
+    };
+    defer file.close(io);
+
+    var diagnostic: ?[]const u8 = null;
+    const image = png.fromFile(
+        file,
+        io,
+        arena,
+        gpa,
+        &diagnostic,
+        .{ .flip_vertical_on_load = false, .requested_channels = 4 },
+    ) catch {
+        if (diagnostic) |message| {
+            std.log.err("Failed to load texture png: {s}", .{message});
+        }
+        return null;
+    };
+    const bitmap = prepareFromPNG(image);
+    std.debug.assert(bitmap.width > 0);
+    std.debug.assert(bitmap.height > 0);
+    std.debug.assert(bitmap.pixels.len == @as(usize, bitmap.width) * bitmap.height);
+    return bitmap;
+}
+
+pub fn deinit(self: *Bitmap, gpa: std.mem.Allocator) void {
+    std.debug.assert(self.width > 0);
+    std.debug.assert(self.height > 0);
+    gpa.free(self.pixels);
+    self.* = undefined;
+}
 
 pub fn prepareFromPNG(image: png.Image) Bitmap {
     std.debug.assert(image.channels == 4);

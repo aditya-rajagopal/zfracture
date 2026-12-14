@@ -24,6 +24,8 @@ struct QuadPushConstants {
     float framebuffer_width;
     float framebuffer_height;
     uint first_quad;
+    float inv_texture_width;
+    float inv_texture_height;
 };
 
 [[vk::push_constant]]
@@ -42,6 +44,7 @@ struct VertexOutput {
     float4 position : SV_Position;
     float4 color : COLOR0;
     float2 uv : TEXCOORD0;
+    nointerpolation float4 uv_clamp : TEXCOORD1;
 };
 
 static const float2 quad_corners[6] = {
@@ -69,18 +72,26 @@ VertexOutput vertexMain(uint vertex_index : SV_VertexID, uint instance_index : S
         float2(push.viewport_center_x, push.viewport_center_y);
     float2 ndc = (screen / float2(push.framebuffer_width, push.framebuffer_height)) * 2.0 - 1.0;
 
+    float2 uv_min = float2(quad.uv_min_x, quad.uv_min_y);
+    float2 uv_max = float2(quad.uv_max_x, quad.uv_max_y);
+    float2 uv_low = min(uv_min, uv_max);
+    float2 uv_high = max(uv_min, uv_max);
+    float2 half_texel = 0.5 * float2(push.inv_texture_width, push.inv_texture_height);
+    // Clamp samples to half a texel inside the source rect so bilinear filtering never bleeds
+    // neighboring atlas cells; max() guards against 1-ULP inversion on 1-texel regions.
+    float2 clamp_min = uv_low + half_texel;
+    float2 clamp_max = max(clamp_min, uv_high - half_texel);
+
     VertexOutput output;
     output.position = float4(ndc, 0.0, 1.0);
     output.color = float4(quad.color_r, quad.color_g, quad.color_b, quad.color_a);
-    output.uv = lerp(
-        float2(quad.uv_min_x, quad.uv_min_y),
-        float2(quad.uv_max_x, quad.uv_max_y),
-        corner,
-    );
+    output.uv = lerp(uv_min, uv_max, corner);
+    output.uv_clamp = float4(clamp_min, clamp_max);
     return output;
 }
 
 [shader("fragment")]
 float4 fragmentMain(VertexOutput input) : SV_Target {
-    return quad_texture.Sample(quad_sampler, input.uv) * input.color;
+    float2 clamped_uv = clamp(input.uv, input.uv_clamp.xy, input.uv_clamp.zw);
+    return quad_texture.Sample(quad_sampler, clamped_uv) * input.color;
 }

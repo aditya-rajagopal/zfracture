@@ -1,9 +1,38 @@
 const std = @import("std");
 const types = @import("types.zig");
 const collision = @import("collision.zig");
-const monogram = @import("monogram.zig");
+pub const monogram = @import("monogram.zig");
 const Color = types.Color;
 const AABB = @import("shapes.zig").AABB;
+
+pub const CommonConfig = struct {
+    /// Maximum supported value for `draw_count_max` across all renderer backends.
+    pub const draw_count_limit: u32 = 1_048_576;
+
+    missing_texture_color: Color = .magenta,
+    /// Maximum quads (rectangles plus non-space expanded text glyphs) emitted per frame.
+    /// Must be in `1..=draw_count_limit`; exceeding it at render time panics.
+    /// Mid-frame `pushClear` commands do not count toward this limit.
+    /// `VulkanRenderer` counts every submitted quad in a non-empty viewport with a valid
+    /// `source_rect` (clipping and subpixel culling happen on the GPU); `SoftwareRenderer`
+    /// counts only quads surviving CPU viewport-clip and pixel-centre culling. Size this
+    /// budget for submitted quads when targeting both backends.
+    draw_count_max: u32 = 16_384,
+};
+
+pub const TextureSize = struct {
+    width: u16,
+    height: u16,
+};
+
+pub const DrawStats = struct {
+    /// Quads emitted by the backend: submitted quads in non-empty viewports on `VulkanRenderer`,
+    /// or post-clip/post-cull quads binned for rasterization on `SoftwareRenderer`.
+    quad_count: u32 = 0,
+    /// Batched `vkCmdDraw` calls on `VulkanRenderer`; unbatched visible draws on
+    /// `SoftwareRenderer`.
+    draw_call_count: u32 = 0,
+};
 
 pub const View = struct {
     meters_per_pixel: f32,
@@ -63,6 +92,8 @@ pub const RectConfig = struct {
     source_rect: ?Rect = null,
     filter: TextureFilter = .bilinear,
     tint_srgb: ?Color = null,
+    flip_x: bool = false,
+    flip_y: bool = false,
 };
 
 pub const TextConfig = struct {
@@ -136,21 +167,34 @@ pub const CommandBuffer = struct {
     string_bytes_used: usize = 0,
     width: u16 = 0,
     height: u16 = 0,
+    clear_color: Color = .black,
     view: View = undefined,
     visible_bounds: AABB = undefined,
 
-    pub fn reset(self: *CommandBuffer, width: u16, height: u16, clear_color: Color, view: View) void {
+    pub fn reset(
+        self: *CommandBuffer,
+        width: u16,
+        height: u16,
+        clear_color: Color,
+        view: View,
+    ) void {
         if (width == 0 or height == 0) @panic("Command buffer viewport must be nonempty");
         self.width = width;
         self.height = height;
+        self.clear_color = clear_color;
         self.string_bytes_used = 0;
         self.commands.clearRetainingCapacity();
-        self.pushClear(clear_color);
         self.pushView(view);
     }
 
+    pub fn remainingCommandCapacity(self: *const CommandBuffer) usize {
+        std.debug.assert(self.commands.items.len <= self.commands.capacity);
+        return self.commands.capacity - self.commands.items.len;
+    }
+
     pub fn pushView(self: *CommandBuffer, view: View) void {
-        std.debug.assert(self.width > 0 and self.height > 0);
+        std.debug.assert(self.width > 0);
+        std.debug.assert(self.height > 0);
         std.debug.assert(view.meters_per_pixel > 0);
         const viewport = view.viewport orelse Rect{ .width = self.width, .height = self.height };
         self.view = view;
@@ -158,12 +202,19 @@ pub const CommandBuffer = struct {
         const clip = viewport.clippedTo(self.width, self.height);
         const min = self.worldFromScreen(@floatFromInt(clip.x), @floatFromInt(clip.y));
         const max = self.worldFromScreen(@floatFromInt(clip.right()), @floatFromInt(clip.bottom()));
-        self.commands.appendBounded(.{ .set_view = self.view }) catch @panic("Frontend command buffer capacity exceeded");
+        self.commands.appendBounded(.{ .set_view = self.view }) catch
+            @panic("Frontend command buffer capacity exceeded");
         self.visible_bounds = .{ .min_x = min.x, .min_y = min.y, .max_x = max.x, .max_y = max.y };
     }
 
+    /// Clears the active clipped viewport mid-frame. Initial full-frame clears are set via `reset`.
     pub fn pushClear(self: *CommandBuffer, color: Color) void {
-        self.commands.appendBounded(.{ .clear_screen = .{ .r = color.r, .g = color.g, .b = color.b } }) catch @panic("Frontend command buffer capacity exceeded");
+        std.debug.assert(self.width > 0);
+        std.debug.assert(self.height > 0);
+        std.debug.assert(self.commands.items.len > 0);
+        self.commands.appendBounded(.{
+            .clear_screen = .{ .r = color.r, .g = color.g, .b = color.b },
+        }) catch @panic("Frontend command buffer capacity exceeded");
     }
 
     pub fn pushRect(
@@ -174,7 +225,8 @@ pub const CommandBuffer = struct {
         height: f32,
         config: RectConfig,
     ) void {
-        std.debug.assert(self.width > 0 and self.height > 0);
+        std.debug.assert(self.width > 0);
+        std.debug.assert(self.height > 0);
         if (width <= 0 or height <= 0) return;
         const rectangle = RectangleGeometry.init(
             pivot_world_x,
@@ -193,6 +245,8 @@ pub const CommandBuffer = struct {
             .source_rect = config.source_rect,
             .filter = config.filter,
             .tint_srgb = config.tint_srgb,
+            .flip_x = config.flip_x,
+            .flip_y = config.flip_y,
         } }) catch @panic("Frontend command buffer capacity exceeded");
     }
 
@@ -320,6 +374,8 @@ pub const DrawRectangleCommand = struct {
     source_rect: ?Rect = null,
     filter: TextureFilter = .bilinear,
     tint_srgb: ?Color = null,
+    flip_x: bool = false,
+    flip_y: bool = false,
 };
 
 pub const DrawTextCommand = struct {

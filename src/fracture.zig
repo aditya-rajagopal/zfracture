@@ -23,6 +23,7 @@ pub const vk = @import("vulkan");
 
 pub const Renderer = @import("renderer.zig");
 pub const SoftwareRenderer = @import("software_renderer.zig");
+pub const VulkanRenderer = @import("vulkan_renderer.zig");
 pub const Texture = @import("renderer.zig").Texture;
 
 pub const SoundSystem = @import("sound.zig");

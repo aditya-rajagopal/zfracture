@@ -33,8 +33,8 @@ pub fn main(init: std.process.Init) !void {
 
     var renderer: fr.SoftwareRenderer = undefined;
     try renderer.init(allocator, .{
+        .common = .{ .missing_texture_color = .magenta },
         .platform = &platform,
-        .missing_texture_color = .magenta,
         .workers = .{ .io = init.io },
     });
     defer renderer.deinit(allocator);
@@ -45,11 +45,12 @@ pub fn main(init: std.process.Init) !void {
     const frame_duration: std.Io.Duration = .fromNanoseconds(std.time.ns_per_s / 60);
     var pacing_error: ?fr.Platform.PaceFrameError = null;
 
-    const monogram = fr.SoftwareRenderer.monogram;
-    const font = try renderer.allocTexture(allocator, monogram.width, monogram.height);
-
-    const bm = renderer.getTextureOrNull(font) orelse return error.Failed;
-    @memcpy(bm.pixels, &monogram.pixels);
+    const monogram = fr.Renderer.monogram;
+    const font = try renderer.createTexture(allocator, .{
+        .width = monogram.width,
+        .height = monogram.height,
+        .pixels = &monogram.pixels,
+    });
 
     var frame_time: f64 = 0;
 
@@ -86,8 +87,9 @@ pub fn main(init: std.process.Init) !void {
 
         try writer.print("Frame time: {d:.5}ms", .{frame_time});
 
-        const half_width = @as(f32, @floatFromInt(renderer.back_buffer.width)) / 2.0;
-        const half_height = @as(f32, @floatFromInt(renderer.back_buffer.height)) / 2.0;
+        const drawable_size = renderer.drawableSize();
+        const half_width = @as(f32, @floatFromInt(drawable_size.width)) / 2.0;
+        const half_height = @as(f32, @floatFromInt(drawable_size.height)) / 2.0;
 
         const cmd = renderer.beginDrawing(.black, .{
             .camera_x = half_width,
