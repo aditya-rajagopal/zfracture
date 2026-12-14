@@ -34,6 +34,15 @@ pub const DrawStats = struct {
     draw_call_count: u32 = 0,
 };
 
+// TODO(arpg-3d): Tailor the 3D pipeline to a bounded-pitch ARPG camera instead of a general engine:
+// - Keep a tight `near`/`far` depth band (~5m..45m); plain `d32_sfloat` needs no Reversed-Z.
+// - Cull on a 2D ground-plane AABB projected from the frustum (skip 3D octrees, LODs, and skybox).
+// - Use a single texel-snapped orthographic shadow map for sun/moonlight (no multi-cascade CSM).
+// - Pack static meshes into one `DEVICE_LOCAL` mega-buffer and instance packs via per-frame SSBOs.
+// - Render world to linear HDR (`r16g16b16a16_sfloat` + depth + normals) and run compute Hi-Z +
+//   2.5D Radiance Cascades (Alexander Sannikov / PoE 2) for O(1)-light-count spell GI & soft
+//   occlusion, with 10-15% overscan or a camera-centered world grid to avoid screen-edge pop-in.
+// - Tone-map (ACES/AgX) + bloom into the sRGB swapchain, then draw 2D HUD/UI/text cleanly on top.
 pub const View = struct {
     meters_per_pixel: f32,
     camera_x: f32,
