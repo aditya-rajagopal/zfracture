@@ -11,32 +11,50 @@ const HostBuffer = fr.vulkan.resources.HostBuffer;
 const findDeviceLocalMemoryType = fr.vulkan.resources.findDeviceLocalMemoryType;
 const makeColorImageBarrier = fr.vulkan.resources.makeColorImageBarrier;
 
-const cube_shader_bytes align(@alignOf(u32)) = @embedFile("cube_shader").*;
-const cube_vertex_count: u32 = 36;
+const mesh_shader_bytes align(@alignOf(u32)) = @embedFile("mesh_shader").*;
 const instance_count_max: u32 = 1024;
 const push_constant_size_max: u32 = 128;
 
-// Scalar-layout match for `struct GPUInstance` in `assets/shaders/cube.slang`.
+// Fixed-function vertex layout matching `VertexInput` locations 0..2 in `mesh.slang`.
+const Vertex3D = extern struct {
+    position: [3]f32,
+    normal: [3]f32,
+    uv: [2]f32,
+};
+
+// Scalar-layout match for `struct GPUInstance` in `assets/shaders/mesh.slang`.
 const GPUInstance = extern struct {
-    model: Mat4,
+    transform: Transform,
     tint: [4]f32,
 };
 
-// Scalar-layout match for `struct CubePushConstants` in `assets/shaders/cube.slang`.
-const CubePushConstants = extern struct {
+// Scalar-layout match for `struct MeshPushConstants` in `assets/shaders/mesh.slang`.
+const MeshPushConstants = extern struct {
     view_projection: Mat4,
     first_instance: u32,
 };
 
 comptime {
-    assert(cube_shader_bytes.len > 0);
-    assert(cube_shader_bytes.len % @sizeOf(u32) == 0);
+    assert(mesh_shader_bytes.len > 0);
+    assert(mesh_shader_bytes.len % @sizeOf(u32) == 0);
     assert(@sizeOf(Vec3) == 12);
+    assert(@sizeOf(Quaternion) == 16);
+    assert(@sizeOf(Transform) == 40);
+    assert(@offsetOf(Transform, "position") == 0);
+    assert(@offsetOf(Transform, "scale") == 12);
+    assert(@offsetOf(Transform, "rotation") == 24);
     assert(@sizeOf(Mat4) == 64);
-    assert(@sizeOf(GPUInstance) == 80);
-    assert(@sizeOf(CubePushConstants) == 68);
-    assert(@sizeOf(CubePushConstants) <= push_constant_size_max);
-    assert(@sizeOf(CubePushConstants) % 4 == 0);
+    assert(@sizeOf(Vertex3D) == 32);
+    assert(@offsetOf(Vertex3D, "position") == 0);
+    assert(@offsetOf(Vertex3D, "normal") == 12);
+    assert(@offsetOf(Vertex3D, "uv") == 24);
+    assert(@sizeOf(Vertex3D) % @alignOf(u32) == 0);
+    assert(@sizeOf(GPUInstance) == 56);
+    assert(@offsetOf(GPUInstance, "transform") == 0);
+    assert(@offsetOf(GPUInstance, "tint") == 40);
+    assert(@sizeOf(MeshPushConstants) == 68);
+    assert(@sizeOf(MeshPushConstants) <= push_constant_size_max);
+    assert(@sizeOf(MeshPushConstants) % 4 == 0);
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -89,12 +107,29 @@ pub fn main(init: std.process.Init) !void {
     defer depth_buffer.deinit(vk_device, logical_device);
     depth_buffer.logSummary();
 
-    var cube_pipeline = try CubePipeline.init(
+    var mesh_pipeline = try MeshPipeline.init(
         vk_device,
         logical_device,
         swapchain.surface_format.format,
     );
-    defer cube_pipeline.deinit(vk_device, logical_device);
+    defer mesh_pipeline.deinit(vk_device, logical_device);
+
+    var mesh_builder: MeshBuilder = .{};
+    const scene_meshes: SceneMeshes = .{
+        .cube = try mesh_builder.appendMesh(&unit_cube_vertices, &unit_cube_indices),
+        .pyramid = try mesh_builder.appendMesh(&unit_pyramid_vertices, &unit_pyramid_indices),
+    };
+    var mesh_buffer = try MeshBuffer.init(
+        vk_device,
+        logical_device,
+        device.graphics_queue,
+        device.selected_device.graphics_queue_family,
+        device.memory_properties,
+        mesh_builder.vertexSlice(),
+        mesh_builder.indexSlice(),
+    );
+    defer mesh_buffer.deinit(vk_device, logical_device);
+    mesh_buffer.logSummary();
 
     const instance_buffer_size_bytes: vk.DeviceSize =
         @as(vk.DeviceSize, instance_count_max) * @sizeOf(GPUInstance);
@@ -106,7 +141,7 @@ pub fn main(init: std.process.Init) !void {
         instance_buffer_size_bytes,
     );
     defer FrameSync.deinitAll(vk_device, logical_device, &frames);
-    frames[0].instance_buffer.logSummary("Cube instance SSBO (per-frame)");
+    frames[0].instance_buffer.logSummary("Mesh instance SSBO (per-frame)");
 
     // Registered last so LIFO teardown waits for the GPU before destroying frames or images.
     defer device.waitIdle();
@@ -172,7 +207,10 @@ pub fn main(init: std.process.Init) !void {
             }
             continue;
         }
-        if (swapchain_needs_recreate) {
+        const size_changed =
+            live_size.width != swapchain.extent.width or
+            live_size.height != swapchain.extent.height;
+        if (swapchain_needs_recreate or size_changed) {
             const recreated = try recreateSwapchainAndDepth(
                 device.vk_instance,
                 vk_device,
@@ -185,28 +223,30 @@ pub fn main(init: std.process.Init) !void {
                 &retired_swapchains,
                 completed_frame_count,
                 &depth_buffer,
-                &cube_pipeline,
+                &mesh_pipeline,
             );
             swapchain_needs_recreate = !recreated;
             if (swapchain_needs_recreate) continue;
         }
 
-        const instances = buildShowcaseInstances(elapsed_seconds);
+        const scene = buildShowcaseScene(elapsed_seconds, scene_meshes);
         const aspect_ratio: f32 = @as(f32, @floatFromInt(swapchain.extent.width)) /
             @as(f32, @floatFromInt(swapchain.extent.height));
         const view_projection = camera.viewProjectionMatrix(aspect_ratio);
 
-        const frame_outcome = try renderCubeFrame(
+        const frame_outcome = try renderMeshFrame(
             vk_device,
             logical_device,
             device.graphics_queue,
             device.present_queue,
             &swapchain,
             &depth_buffer,
-            &cube_pipeline,
+            &mesh_pipeline,
+            &mesh_buffer,
             &frames[@as(usize, frame_index)],
             view_projection,
-            &instances,
+            &scene.instances,
+            &scene.batches,
         );
 
         switch (frame_outcome.result) {
@@ -272,39 +312,116 @@ const SceneInput = struct {
     }
 };
 
-/// Builds two animated cubes: a central rotating cube and a smaller cube whose beat-frequency
-/// orbit passes cleanly in front, cuts through the center, and passes behind to verify depth.
-fn buildShowcaseInstances(elapsed_seconds: f32) [2]GPUInstance {
+const SceneMeshes = struct {
+    cube: MeshRange,
+    pyramid: MeshRange,
+};
+
+const DrawBatch = struct {
+    mesh: MeshRange,
+    first_instance: u32,
+    instance_count: u32,
+};
+
+const ShowcaseScene = struct {
+    instances: [4]GPUInstance,
+    batches: [2]DrawBatch,
+};
+
+/// Builds a central rotating cube plus three orbiting satellites (one cube and two pyramids)
+/// grouped into two instanced draw batches to exercise mega-buffer slicing and `first_instance`.
+fn buildShowcaseScene(elapsed_seconds: f32, meshes: SceneMeshes) ShowcaseScene {
     assert(std.math.isFinite(elapsed_seconds));
     assert(elapsed_seconds >= 0.0);
+    assert(meshes.cube.index_count > 0);
+    assert(meshes.pyramid.index_count > 0);
 
-    const central_rotation = Mat4.rotateY(elapsed_seconds * 0.7).mul(
-        Mat4.rotateX(elapsed_seconds * 0.45),
+    const central_rotation = Quaternion.rotateY(elapsed_seconds * 0.7).mul(
+        Quaternion.rotateX(elapsed_seconds * 0.45),
     );
-    const central_model = central_rotation.mul(Mat4.scale(Vec3.init(1.3, 1.3, 1.3)));
+    const central_cube_transform = Transform.init(Vec3.zero, central_rotation, Vec3.splat(1.3));
 
-    const orbit_angle = elapsed_seconds * 1.15;
-    const orbit_radius = 1.25 + 0.55 * @sin(orbit_angle * 1.5);
-    const orbit_position = Vec3.init(
-        @cos(orbit_angle) * orbit_radius,
-        @sin(orbit_angle * 2.0) * 0.35,
-        @sin(orbit_angle) * orbit_radius,
+    const orbit_base_angle = elapsed_seconds * 1.15;
+    const third_turn: f32 = (2.0 * std.math.pi) / 3.0;
+
+    const satellite_cube_angle = orbit_base_angle;
+    const satellite_cube_radius = 1.25 + 0.55 * @sin(satellite_cube_angle * 1.5);
+    const satellite_cube_position = Vec3.init(
+        @cos(satellite_cube_angle) * satellite_cube_radius,
+        @sin(satellite_cube_angle * 2.0) * 0.35,
+        @sin(satellite_cube_angle) * satellite_cube_radius,
     );
-    const satellite_rotation = Mat4.rotateZ(elapsed_seconds * 1.4).mul(
-        Mat4.rotateY(-elapsed_seconds * 0.9),
+    const satellite_cube_rotation = Quaternion.rotateZ(elapsed_seconds * 1.4).mul(
+        Quaternion.rotateY(-elapsed_seconds * 0.9),
     );
-    const satellite_model = Mat4.translate(orbit_position)
-        .mul(satellite_rotation)
-        .mul(Mat4.scale(Vec3.init(0.75, 0.75, 0.75)));
+    const satellite_cube_transform = Transform.init(
+        satellite_cube_position,
+        satellite_cube_rotation,
+        Vec3.splat(0.72),
+    );
+
+    const pyramid_first_angle = orbit_base_angle + third_turn;
+    const pyramid_first_radius = 1.45 + 0.60 * @sin(pyramid_first_angle * 1.3);
+    const pyramid_first_position = Vec3.init(
+        @cos(pyramid_first_angle) * pyramid_first_radius,
+        @sin(pyramid_first_angle * 1.7) * 0.65,
+        @sin(pyramid_first_angle) * pyramid_first_radius,
+    );
+    const pyramid_first_rotation = Quaternion.rotateY(elapsed_seconds * 1.25).mul(
+        Quaternion.rotateX(elapsed_seconds * 0.75),
+    );
+    const pyramid_first_transform = Transform.init(
+        pyramid_first_position,
+        pyramid_first_rotation,
+        Vec3.splat(0.88),
+    );
+
+    const pyramid_second_angle = orbit_base_angle + (2.0 * third_turn);
+    const pyramid_second_radius = 1.45 + 0.60 * @cos(pyramid_second_angle * 1.3);
+    const pyramid_second_position = Vec3.init(
+        @cos(pyramid_second_angle) * pyramid_second_radius,
+        -@sin(pyramid_second_angle * 1.7) * 0.65,
+        @sin(pyramid_second_angle) * pyramid_second_radius,
+    );
+    const pyramid_second_rotation = Quaternion.rotateZ(-elapsed_seconds * 1.1).mul(
+        Quaternion.rotateY(elapsed_seconds * 1.5),
+    );
+    const pyramid_second_transform = Transform.init(
+        pyramid_second_position,
+        pyramid_second_rotation,
+        Vec3.splat(0.88),
+    );
 
     return .{
-        .{
-            .model = central_model,
-            .tint = .{ 1.0, 1.0, 1.0, 1.0 },
+        .instances = .{
+            .{
+                .transform = central_cube_transform,
+                .tint = .{ 1.0, 1.0, 1.0, 1.0 },
+            },
+            .{
+                .transform = satellite_cube_transform,
+                .tint = .{ 0.76, 0.92, 1.0, 1.0 },
+            },
+            .{
+                .transform = pyramid_first_transform,
+                .tint = .{ 1.0, 0.92, 0.76, 1.0 },
+            },
+            .{
+                .transform = pyramid_second_transform,
+                .tint = .{ 1.0, 0.80, 0.92, 1.0 },
+            },
         },
-        .{
-            .model = satellite_model,
-            .tint = .{ 0.72, 0.88, 1.0, 1.0 },
+        .batches = .{
+            .{
+                .mesh = meshes.cube,
+                .first_instance = 0,
+                .instance_count = 2,
+            },
+            .{
+                .mesh = meshes.pyramid,
+                .first_instance = 2,
+                .instance_count = 2,
+            },
         },
     };
 }
@@ -343,6 +460,7 @@ const Vec3 = extern struct {
     z: f32,
 
     const zero: Vec3 = .{ .x = 0.0, .y = 0.0, .z = 0.0 };
+    const one: Vec3 = .{ .x = 1.0, .y = 1.0, .z = 1.0 };
     const unit_x: Vec3 = .{ .x = 1.0, .y = 0.0, .z = 0.0 };
     const unit_y: Vec3 = .{ .x = 0.0, .y = 1.0, .z = 0.0 };
     const unit_z: Vec3 = .{ .x = 0.0, .y = 0.0, .z = 1.0 };
@@ -352,6 +470,11 @@ const Vec3 = extern struct {
         assert(std.math.isFinite(y));
         assert(std.math.isFinite(z));
         return .{ .x = x, .y = y, .z = z };
+    }
+
+    fn splat(value: f32) Vec3 {
+        assert(std.math.isFinite(value));
+        return .{ .x = value, .y = value, .z = value };
     }
 
     fn add(a: Vec3, b: Vec3) Vec3 {
@@ -400,6 +523,99 @@ const Vec3 = extern struct {
         const inverse_magnitude = 1.0 / magnitude;
         assert(std.math.isFinite(inverse_magnitude));
         return vector.scale(inverse_magnitude);
+    }
+};
+
+// Unit Hamilton quaternion (`x, y, z` imaginary vector, `w` scalar) matching `float4` in Slang.
+const Quaternion = extern struct {
+    x: f32,
+    y: f32,
+    z: f32,
+    w: f32,
+
+    const identity: Quaternion = .{ .x = 0.0, .y = 0.0, .z = 0.0, .w = 1.0 };
+
+    fn fromAxisAngle(axis: Vec3, angle_radians: f32) Quaternion {
+        assert(std.math.isFinite(angle_radians));
+        const unit_axis = axis.normalize();
+        const half_angle = angle_radians * 0.5;
+        const sine = @sin(half_angle);
+        const cosine = @cos(half_angle);
+        return .{
+            .x = unit_axis.x * sine,
+            .y = unit_axis.y * sine,
+            .z = unit_axis.z * sine,
+            .w = cosine,
+        };
+    }
+
+    fn rotateX(angle_radians: f32) Quaternion {
+        assert(std.math.isFinite(angle_radians));
+        const half_angle = angle_radians * 0.5;
+        return .{ .x = @sin(half_angle), .y = 0.0, .z = 0.0, .w = @cos(half_angle) };
+    }
+
+    fn rotateY(angle_radians: f32) Quaternion {
+        assert(std.math.isFinite(angle_radians));
+        const half_angle = angle_radians * 0.5;
+        return .{ .x = 0.0, .y = @sin(half_angle), .z = 0.0, .w = @cos(half_angle) };
+    }
+
+    fn rotateZ(angle_radians: f32) Quaternion {
+        assert(std.math.isFinite(angle_radians));
+        const half_angle = angle_radians * 0.5;
+        return .{ .x = 0.0, .y = 0.0, .z = @sin(half_angle), .w = @cos(half_angle) };
+    }
+
+    /// Composes rotations in column-vector order: applies `right` first, then `left`.
+    fn mul(left: Quaternion, right: Quaternion) Quaternion {
+        return .{
+            .x = left.w * right.x + left.x * right.w + left.y * right.z - left.z * right.y,
+            .y = left.w * right.y - left.x * right.z + left.y * right.w + left.z * right.x,
+            .z = left.w * right.z + left.x * right.y - left.y * right.x + left.z * right.w,
+            .w = left.w * right.w - left.x * right.x - left.y * right.y - left.z * right.z,
+        };
+    }
+
+    fn normalize(self: Quaternion) Quaternion {
+        const length_sq =
+            self.x * self.x + self.y * self.y + self.z * self.z + self.w * self.w;
+        assert(std.math.isFinite(length_sq));
+        assert(length_sq > 0.0);
+        const inverse_length = 1.0 / @sqrt(length_sq);
+        assert(std.math.isFinite(inverse_length));
+        return .{
+            .x = self.x * inverse_length,
+            .y = self.y * inverse_length,
+            .z = self.z * inverse_length,
+            .w = self.w * inverse_length,
+        };
+    }
+};
+
+// Local-to-world TRS transform matching `struct Transform` in `assets/shaders/mesh.slang`.
+// Requiring strictly positive per-axis scale preserves outward winding and lets the shader
+// transform normals via `normalize(rotateByQuaternion(rotation, normal / scale))`.
+const Transform = extern struct {
+    position: Vec3 = Vec3.zero,
+    scale: Vec3 = Vec3.one,
+    rotation: Quaternion = Quaternion.identity,
+
+    fn init(position: Vec3, rotation: Quaternion, scale: Vec3) Transform {
+        assert(std.math.isFinite(position.x));
+        assert(std.math.isFinite(position.y));
+        assert(std.math.isFinite(position.z));
+        assert(std.math.isFinite(scale.x));
+        assert(std.math.isFinite(scale.y));
+        assert(std.math.isFinite(scale.z));
+        assert(scale.x > 0.0);
+        assert(scale.y > 0.0);
+        assert(scale.z > 0.0);
+        return .{
+            .position = position,
+            .scale = scale,
+            .rotation = rotation.normalize(),
+        };
     }
 };
 
@@ -677,7 +893,480 @@ const DepthBuffer = struct {
     }
 };
 
-const CubePipeline = struct {
+// TODO: Move `DeviceBuffer` and staged buffer upload into `src/vulkan/resources.zig` during
+// post-6D compression once 3D model and texture upload helpers settle.
+const DeviceBuffer = struct {
+    handle: vk.Buffer = .null,
+    memory: vk.DeviceMemory = .null,
+    size_bytes: vk.DeviceSize = 0,
+    memory_type_index: u32 = 0,
+
+    const InitError =
+        error{NoSuitableMemoryType} ||
+        vk.DeviceWrapper.CreateBufferError ||
+        vk.DeviceWrapper.AllocateMemoryError ||
+        vk.DeviceWrapper.BindBufferMemoryError;
+
+    fn init(
+        vk_device: vk.DeviceWrapper,
+        logical_device: vk.Device,
+        memory_properties: vk.PhysicalDeviceMemoryProperties,
+        size_bytes: vk.DeviceSize,
+        usage: vk.BufferUsageFlags,
+    ) InitError!DeviceBuffer {
+        assert(size_bytes > 0);
+        assert(usage.toInt() != 0);
+
+        const handle = try vk_device.createBuffer(logical_device, &.{
+            .size = size_bytes,
+            .usage = usage,
+            .sharing_mode = .exclusive,
+        }, null);
+        errdefer vk_device.destroyBuffer(logical_device, handle, null);
+        assert(handle != .null);
+
+        const requirements = vk_device.getBufferMemoryRequirements(logical_device, handle);
+        assert(requirements.size >= size_bytes);
+        assert(requirements.memory_type_bits != 0);
+
+        const memory_type_index = try findDeviceLocalMemoryType(
+            memory_properties,
+            requirements.memory_type_bits,
+        );
+        const memory = try vk_device.allocateMemory(logical_device, &.{
+            .allocation_size = requirements.size,
+            .memory_type_index = memory_type_index,
+        }, null);
+        errdefer vk_device.freeMemory(logical_device, memory, null);
+        assert(memory != .null);
+
+        try vk_device.bindBufferMemory(logical_device, handle, memory, 0);
+
+        return .{
+            .handle = handle,
+            .memory = memory,
+            .size_bytes = size_bytes,
+            .memory_type_index = memory_type_index,
+        };
+    }
+
+    fn deinit(
+        self: *DeviceBuffer,
+        vk_device: vk.DeviceWrapper,
+        logical_device: vk.Device,
+    ) void {
+        assert(self.handle != .null);
+        assert(self.memory != .null);
+
+        vk_device.destroyBuffer(logical_device, self.handle, null);
+        vk_device.freeMemory(logical_device, self.memory, null);
+        self.* = .{};
+
+        assert(self.handle == .null);
+        assert(self.memory == .null);
+    }
+
+    fn recordCopyFrom(
+        self: *const DeviceBuffer,
+        vk_device: vk.DeviceWrapper,
+        command_buffer: vk.CommandBuffer,
+        staging_buffer: *const HostBuffer,
+        source_offset_bytes: vk.DeviceSize,
+    ) void {
+        assert(self.handle != .null);
+        assert(self.size_bytes > 0);
+        assert(staging_buffer.handle != .null);
+        assert(source_offset_bytes <= staging_buffer.size_bytes);
+        assert(self.size_bytes <= staging_buffer.size_bytes - source_offset_bytes);
+
+        const regions = [_]vk.BufferCopy{.{
+            .src_offset = source_offset_bytes,
+            .dst_offset = 0,
+            .size = self.size_bytes,
+        }};
+        vk_device.cmdCopyBuffer(command_buffer, staging_buffer.handle, self.handle, &regions);
+    }
+};
+
+const MeshRange = struct {
+    first_index: u32,
+    index_count: u32,
+    vertex_offset: i32,
+};
+
+const MeshBuilder = struct {
+    vertices: [vertex_count_max]Vertex3D = undefined,
+    indices: [index_count_max]u32 = undefined,
+    vertex_count: u32 = 0,
+    index_count: u32 = 0,
+
+    const vertex_count_max: u32 = 256;
+    const index_count_max: u32 = 512;
+
+    const AppendError = error{
+        MeshBufferCapacityExceeded,
+        VertexOffsetOverflow,
+        IndexOutOfBounds,
+    };
+
+    fn appendMesh(
+        self: *MeshBuilder,
+        mesh_vertices: []const Vertex3D,
+        mesh_indices: []const u32,
+    ) AppendError!MeshRange {
+        assert(mesh_vertices.len > 0);
+        assert(mesh_indices.len > 0);
+        assert(mesh_indices.len % 3 == 0);
+        assert(self.vertex_count <= vertex_count_max);
+        assert(self.index_count <= index_count_max);
+
+        const append_vertex_count = std.math.cast(u32, mesh_vertices.len) orelse
+            return error.MeshBufferCapacityExceeded;
+        if (append_vertex_count > vertex_count_max - self.vertex_count) {
+            return error.MeshBufferCapacityExceeded;
+        }
+        const append_index_count = std.math.cast(u32, mesh_indices.len) orelse
+            return error.MeshBufferCapacityExceeded;
+        if (append_index_count > index_count_max - self.index_count) {
+            return error.MeshBufferCapacityExceeded;
+        }
+        const vertex_offset = std.math.cast(i32, self.vertex_count) orelse
+            return error.VertexOffsetOverflow;
+
+        for (mesh_vertices) |vertex| {
+            for (vertex.position) |component| assert(std.math.isFinite(component));
+            for (vertex.normal) |component| assert(std.math.isFinite(component));
+            for (vertex.uv) |component| assert(std.math.isFinite(component));
+        }
+        for (mesh_indices) |index| {
+            if (index >= append_vertex_count) return error.IndexOutOfBounds;
+        }
+
+        const first_index = self.index_count;
+        const vertex_start: usize = @intCast(self.vertex_count);
+        const index_start: usize = @intCast(self.index_count);
+        @memcpy(self.vertices[vertex_start..][0..mesh_vertices.len], mesh_vertices);
+        @memcpy(self.indices[index_start..][0..mesh_indices.len], mesh_indices);
+
+        self.vertex_count += append_vertex_count;
+        self.index_count += append_index_count;
+
+        return .{
+            .first_index = first_index,
+            .index_count = append_index_count,
+            .vertex_offset = vertex_offset,
+        };
+    }
+
+    fn vertexSlice(self: *const MeshBuilder) []const Vertex3D {
+        assert(self.vertex_count <= vertex_count_max);
+        return self.vertices[0..@as(usize, self.vertex_count)];
+    }
+
+    fn indexSlice(self: *const MeshBuilder) []const u32 {
+        assert(self.index_count <= index_count_max);
+        return self.indices[0..@as(usize, self.index_count)];
+    }
+};
+
+const MeshBuffer = struct {
+    vertex_buffer: DeviceBuffer = .{},
+    index_buffer: DeviceBuffer = .{},
+    vertex_count: u32 = 0,
+    index_count: u32 = 0,
+
+    const InitError =
+        error{MeshBufferTooLarge} ||
+        DeviceBuffer.InitError ||
+        HostBuffer.InitError ||
+        vk.DeviceWrapper.CreateCommandPoolError ||
+        vk.DeviceWrapper.AllocateCommandBuffersError ||
+        vk.DeviceWrapper.CreateFenceError ||
+        vk.DeviceWrapper.BeginCommandBufferError ||
+        vk.DeviceWrapper.EndCommandBufferError ||
+        vk.DeviceWrapper.QueueSubmit2Error ||
+        vk.DeviceWrapper.WaitForFencesError;
+
+    /// Uploads concatenated static meshes into device-local vertex and index buffers using a
+    /// single staging allocation and one-shot transfer submission.
+    fn init(
+        vk_device: vk.DeviceWrapper,
+        logical_device: vk.Device,
+        graphics_queue: vk.Queue,
+        graphics_queue_family: u32,
+        memory_properties: vk.PhysicalDeviceMemoryProperties,
+        vertices: []const Vertex3D,
+        indices: []const u32,
+    ) InitError!MeshBuffer {
+        assert(vertices.len > 0);
+        assert(indices.len > 0);
+
+        const vertex_count = std.math.cast(u32, vertices.len) orelse
+            return error.MeshBufferTooLarge;
+        const index_count = std.math.cast(u32, indices.len) orelse
+            return error.MeshBufferTooLarge;
+        const vertex_size_bytes: vk.DeviceSize =
+            @as(vk.DeviceSize, vertex_count) * @sizeOf(Vertex3D);
+        const index_size_bytes: vk.DeviceSize =
+            @as(vk.DeviceSize, index_count) * @sizeOf(u32);
+        const staging_size_bytes = vertex_size_bytes + index_size_bytes;
+        const staging_byte_count = std.math.cast(u32, staging_size_bytes) orelse
+            return error.MeshBufferTooLarge;
+
+        var vertex_buffer = try DeviceBuffer.init(
+            vk_device,
+            logical_device,
+            memory_properties,
+            vertex_size_bytes,
+            .{ .transfer_dst = true, .vertex_buffer = true },
+        );
+        errdefer vertex_buffer.deinit(vk_device, logical_device);
+
+        var index_buffer = try DeviceBuffer.init(
+            vk_device,
+            logical_device,
+            memory_properties,
+            index_size_bytes,
+            .{ .transfer_dst = true, .index_buffer = true },
+        );
+        errdefer index_buffer.deinit(vk_device, logical_device);
+
+        var staging_buffer = try HostBuffer.init(
+            vk_device,
+            logical_device,
+            memory_properties,
+            staging_size_bytes,
+            .{ .transfer_src = true },
+            .prefer_host_local,
+        );
+        defer staging_buffer.deinit(vk_device, logical_device);
+
+        const vertex_bytes = std.mem.sliceAsBytes(vertices);
+        const index_bytes = std.mem.sliceAsBytes(indices);
+        assert(vertex_bytes.len == vertex_size_bytes);
+        assert(index_bytes.len == index_size_bytes);
+        assert(vertex_bytes.len % @alignOf(u32) == 0);
+
+        const staging_bytes = staging_buffer.mappedSlice(u8, staging_byte_count);
+        @memcpy(staging_bytes[0..vertex_bytes.len], vertex_bytes);
+        @memcpy(staging_bytes[vertex_bytes.len..][0..index_bytes.len], index_bytes);
+
+        const command_pool = try vk_device.createCommandPool(logical_device, &.{
+            .flags = .{ .transient = true },
+            .queue_family_index = graphics_queue_family,
+        }, null);
+        defer vk_device.destroyCommandPool(logical_device, command_pool, null);
+
+        var command_buffers: [1]vk.CommandBuffer = undefined;
+        try vk_device.allocateCommandBuffers(logical_device, &.{
+            .command_pool = command_pool,
+            .level = .primary,
+            .command_buffer_count = command_buffers.len,
+        }, &command_buffers);
+        const command_buffer = command_buffers[0];
+
+        const upload_fence = try vk_device.createFence(logical_device, &.{ .flags = .{} }, null);
+        defer vk_device.destroyFence(logical_device, upload_fence, null);
+
+        try vk_device.beginCommandBuffer(command_buffer, &.{
+            .flags = .{ .one_time_submit = true },
+        });
+        vertex_buffer.recordCopyFrom(vk_device, command_buffer, &staging_buffer, 0);
+        index_buffer.recordCopyFrom(vk_device, command_buffer, &staging_buffer, vertex_size_bytes);
+        try vk_device.endCommandBuffer(command_buffer);
+
+        const command_buffer_infos = [_]vk.CommandBufferSubmitInfo{.{
+            .command_buffer = command_buffer,
+            .device_mask = 0,
+        }};
+        const submit_info = vk.SubmitInfo2{
+            .command_buffer_info_count = command_buffer_infos.len,
+            .p_command_buffer_infos = &command_buffer_infos,
+        };
+        try vk_device.queueSubmit2(graphics_queue, &.{submit_info}, upload_fence);
+
+        // Waiting on the upload fence makes both device-local copies visible to later frames.
+        const wait_result = try vk_device.waitForFences(
+            logical_device,
+            &.{upload_fence},
+            .true,
+            std.math.maxInt(u64),
+        );
+        assert(wait_result == .success);
+
+        return .{
+            .vertex_buffer = vertex_buffer,
+            .index_buffer = index_buffer,
+            .vertex_count = vertex_count,
+            .index_count = index_count,
+        };
+    }
+
+    fn deinit(
+        self: *MeshBuffer,
+        vk_device: vk.DeviceWrapper,
+        logical_device: vk.Device,
+    ) void {
+        assert(self.vertex_buffer.handle != .null);
+        assert(self.index_buffer.handle != .null);
+
+        self.index_buffer.deinit(vk_device, logical_device);
+        self.vertex_buffer.deinit(vk_device, logical_device);
+        self.* = .{};
+
+        assert(self.vertex_buffer.handle == .null);
+        assert(self.index_buffer.handle == .null);
+    }
+
+    fn logSummary(self: *const MeshBuffer) void {
+        assert(self.vertex_buffer.handle != .null);
+        assert(self.index_buffer.handle != .null);
+
+        std.log.info(
+            "Mesh buffer: {d} vertices ({d} B, memory_type={d}), " ++
+                "{d} indices ({d} B, memory_type={d})",
+            .{
+                self.vertex_count,
+                self.vertex_buffer.size_bytes,
+                self.vertex_buffer.memory_type_index,
+                self.index_count,
+                self.index_buffer.size_bytes,
+                self.index_buffer.memory_type_index,
+            },
+        );
+    }
+};
+
+// Unit cube centered at the origin: 6 faces x 4 vertices with CCW outward winding and hard-edge
+// face normals so every face carries its own normal and [0, 1] UV coordinates.
+const unit_cube_vertices = [_]Vertex3D{
+    // Front (+Z)
+    .{ .position = .{ -0.5, -0.5, 0.5 }, .normal = .{ 0.0, 0.0, 1.0 }, .uv = .{ 0.0, 1.0 } },
+    .{ .position = .{ 0.5, -0.5, 0.5 }, .normal = .{ 0.0, 0.0, 1.0 }, .uv = .{ 1.0, 1.0 } },
+    .{ .position = .{ 0.5, 0.5, 0.5 }, .normal = .{ 0.0, 0.0, 1.0 }, .uv = .{ 1.0, 0.0 } },
+    .{ .position = .{ -0.5, 0.5, 0.5 }, .normal = .{ 0.0, 0.0, 1.0 }, .uv = .{ 0.0, 0.0 } },
+    // Back (-Z)
+    .{ .position = .{ 0.5, -0.5, -0.5 }, .normal = .{ 0.0, 0.0, -1.0 }, .uv = .{ 0.0, 1.0 } },
+    .{ .position = .{ -0.5, -0.5, -0.5 }, .normal = .{ 0.0, 0.0, -1.0 }, .uv = .{ 1.0, 1.0 } },
+    .{ .position = .{ -0.5, 0.5, -0.5 }, .normal = .{ 0.0, 0.0, -1.0 }, .uv = .{ 1.0, 0.0 } },
+    .{ .position = .{ 0.5, 0.5, -0.5 }, .normal = .{ 0.0, 0.0, -1.0 }, .uv = .{ 0.0, 0.0 } },
+    // Right (+X)
+    .{ .position = .{ 0.5, -0.5, 0.5 }, .normal = .{ 1.0, 0.0, 0.0 }, .uv = .{ 0.0, 1.0 } },
+    .{ .position = .{ 0.5, -0.5, -0.5 }, .normal = .{ 1.0, 0.0, 0.0 }, .uv = .{ 1.0, 1.0 } },
+    .{ .position = .{ 0.5, 0.5, -0.5 }, .normal = .{ 1.0, 0.0, 0.0 }, .uv = .{ 1.0, 0.0 } },
+    .{ .position = .{ 0.5, 0.5, 0.5 }, .normal = .{ 1.0, 0.0, 0.0 }, .uv = .{ 0.0, 0.0 } },
+    // Left (-X)
+    .{ .position = .{ -0.5, -0.5, -0.5 }, .normal = .{ -1.0, 0.0, 0.0 }, .uv = .{ 0.0, 1.0 } },
+    .{ .position = .{ -0.5, -0.5, 0.5 }, .normal = .{ -1.0, 0.0, 0.0 }, .uv = .{ 1.0, 1.0 } },
+    .{ .position = .{ -0.5, 0.5, 0.5 }, .normal = .{ -1.0, 0.0, 0.0 }, .uv = .{ 1.0, 0.0 } },
+    .{ .position = .{ -0.5, 0.5, -0.5 }, .normal = .{ -1.0, 0.0, 0.0 }, .uv = .{ 0.0, 0.0 } },
+    // Top (+Y)
+    .{ .position = .{ -0.5, 0.5, 0.5 }, .normal = .{ 0.0, 1.0, 0.0 }, .uv = .{ 0.0, 1.0 } },
+    .{ .position = .{ 0.5, 0.5, 0.5 }, .normal = .{ 0.0, 1.0, 0.0 }, .uv = .{ 1.0, 1.0 } },
+    .{ .position = .{ 0.5, 0.5, -0.5 }, .normal = .{ 0.0, 1.0, 0.0 }, .uv = .{ 1.0, 0.0 } },
+    .{ .position = .{ -0.5, 0.5, -0.5 }, .normal = .{ 0.0, 1.0, 0.0 }, .uv = .{ 0.0, 0.0 } },
+    // Bottom (-Y)
+    .{ .position = .{ -0.5, -0.5, -0.5 }, .normal = .{ 0.0, -1.0, 0.0 }, .uv = .{ 0.0, 1.0 } },
+    .{ .position = .{ 0.5, -0.5, -0.5 }, .normal = .{ 0.0, -1.0, 0.0 }, .uv = .{ 1.0, 1.0 } },
+    .{ .position = .{ 0.5, -0.5, 0.5 }, .normal = .{ 0.0, -1.0, 0.0 }, .uv = .{ 1.0, 0.0 } },
+    .{ .position = .{ -0.5, -0.5, 0.5 }, .normal = .{ 0.0, -1.0, 0.0 }, .uv = .{ 0.0, 0.0 } },
+};
+
+const unit_cube_indices = [_]u32{
+    0, 1, 2, 0, 2, 3, // Front (+Z)
+    4, 5, 6, 4, 6, 7, // Back (-Z)
+    8, 9, 10, 8, 10, 11, // Right (+X)
+    12, 13, 14, 12, 14, 15, // Left (-X)
+    16, 17, 18, 16, 18, 19, // Top (+Y)
+    20, 21, 22, 20, 22, 23, // Bottom (-Y)
+};
+
+// Unit square pyramid (base at y = -0.5, apex at y = +0.5): 4 sloped CCW triangles plus a
+// 4-vertex square base, with exact normalized outward face normals.
+const pyramid_slope_y: f32 = 1.0 / @as(f32, @sqrt(5.0));
+const pyramid_slope_xz: f32 = 2.0 / @as(f32, @sqrt(5.0));
+
+const unit_pyramid_vertices = [_]Vertex3D{
+    // Front (+Z slope)
+    .{
+        .position = .{ -0.5, -0.5, 0.5 },
+        .normal = .{ 0.0, pyramid_slope_y, pyramid_slope_xz },
+        .uv = .{ 0.0, 1.0 },
+    },
+    .{
+        .position = .{ 0.5, -0.5, 0.5 },
+        .normal = .{ 0.0, pyramid_slope_y, pyramid_slope_xz },
+        .uv = .{ 1.0, 1.0 },
+    },
+    .{
+        .position = .{ 0.0, 0.5, 0.0 },
+        .normal = .{ 0.0, pyramid_slope_y, pyramid_slope_xz },
+        .uv = .{ 0.5, 0.0 },
+    },
+    // Right (+X slope)
+    .{
+        .position = .{ 0.5, -0.5, 0.5 },
+        .normal = .{ pyramid_slope_xz, pyramid_slope_y, 0.0 },
+        .uv = .{ 0.0, 1.0 },
+    },
+    .{
+        .position = .{ 0.5, -0.5, -0.5 },
+        .normal = .{ pyramid_slope_xz, pyramid_slope_y, 0.0 },
+        .uv = .{ 1.0, 1.0 },
+    },
+    .{
+        .position = .{ 0.0, 0.5, 0.0 },
+        .normal = .{ pyramid_slope_xz, pyramid_slope_y, 0.0 },
+        .uv = .{ 0.5, 0.0 },
+    },
+    // Back (-Z slope)
+    .{
+        .position = .{ 0.5, -0.5, -0.5 },
+        .normal = .{ 0.0, pyramid_slope_y, -pyramid_slope_xz },
+        .uv = .{ 0.0, 1.0 },
+    },
+    .{
+        .position = .{ -0.5, -0.5, -0.5 },
+        .normal = .{ 0.0, pyramid_slope_y, -pyramid_slope_xz },
+        .uv = .{ 1.0, 1.0 },
+    },
+    .{
+        .position = .{ 0.0, 0.5, 0.0 },
+        .normal = .{ 0.0, pyramid_slope_y, -pyramid_slope_xz },
+        .uv = .{ 0.5, 0.0 },
+    },
+    // Left (-X slope)
+    .{
+        .position = .{ -0.5, -0.5, -0.5 },
+        .normal = .{ -pyramid_slope_xz, pyramid_slope_y, 0.0 },
+        .uv = .{ 0.0, 1.0 },
+    },
+    .{
+        .position = .{ -0.5, -0.5, 0.5 },
+        .normal = .{ -pyramid_slope_xz, pyramid_slope_y, 0.0 },
+        .uv = .{ 1.0, 1.0 },
+    },
+    .{
+        .position = .{ 0.0, 0.5, 0.0 },
+        .normal = .{ -pyramid_slope_xz, pyramid_slope_y, 0.0 },
+        .uv = .{ 0.5, 0.0 },
+    },
+    // Base (-Y)
+    .{ .position = .{ -0.5, -0.5, -0.5 }, .normal = .{ 0.0, -1.0, 0.0 }, .uv = .{ 0.0, 1.0 } },
+    .{ .position = .{ 0.5, -0.5, -0.5 }, .normal = .{ 0.0, -1.0, 0.0 }, .uv = .{ 1.0, 1.0 } },
+    .{ .position = .{ 0.5, -0.5, 0.5 }, .normal = .{ 0.0, -1.0, 0.0 }, .uv = .{ 1.0, 0.0 } },
+    .{ .position = .{ -0.5, -0.5, 0.5 }, .normal = .{ 0.0, -1.0, 0.0 }, .uv = .{ 0.0, 0.0 } },
+};
+
+const unit_pyramid_indices = [_]u32{
+    0, 1, 2, // Front (+Z slope)
+    3, 4, 5, // Right (+X slope)
+    6, 7, 8, // Back (-Z slope)
+    9, 10, 11, // Left (-X slope)
+    12, 13, 14, 12, 14, 15, // Base (-Y)
+};
+
+const MeshPipeline = struct {
     descriptor_set_layout: vk.DescriptorSetLayout = .null,
     layout: vk.PipelineLayout = .null,
     handle: vk.Pipeline = .null,
@@ -693,13 +1382,13 @@ const CubePipeline = struct {
         vk_device: vk.DeviceWrapper,
         logical_device: vk.Device,
         color_format: vk.Format,
-    ) InitError!CubePipeline {
+    ) InitError!MeshPipeline {
         assert(color_format != .undefined);
-        assert(cube_shader_bytes.len % @sizeOf(u32) == 0);
+        assert(mesh_shader_bytes.len % @sizeOf(u32) == 0);
 
         const shader_module = try vk_device.createShaderModule(logical_device, &.{
-            .code_size = cube_shader_bytes.len,
-            .p_code = @ptrCast(&cube_shader_bytes),
+            .code_size = mesh_shader_bytes.len,
+            .p_code = @ptrCast(&mesh_shader_bytes),
         }, null);
         defer vk_device.destroyShaderModule(logical_device, shader_module, null);
 
@@ -721,7 +1410,7 @@ const CubePipeline = struct {
         const push_constant_ranges = [_]vk.PushConstantRange{.{
             .stage_flags = .{ .vertex = true },
             .offset = 0,
-            .size = @sizeOf(CubePushConstants),
+            .size = @sizeOf(MeshPushConstants),
         }};
         const layout = try vk_device.createPipelineLayout(logical_device, &.{
             .set_layout_count = set_layouts.len,
@@ -745,8 +1434,38 @@ const CubePipeline = struct {
             },
         };
 
-        // Cube geometry is vertex-pulled inside `cube.slang`; instances come from the SSBO.
-        const vertex_input_state = vk.PipelineVertexInputStateCreateInfo{};
+        // Fixed-function vertex input reads `Vertex3D` from binding 0; instances come from SSBO.
+        const vertex_bindings = [_]vk.VertexInputBindingDescription{.{
+            .binding = 0,
+            .stride = @sizeOf(Vertex3D),
+            .input_rate = .vertex,
+        }};
+        const vertex_attributes = [_]vk.VertexInputAttributeDescription{
+            .{
+                .location = 0,
+                .binding = 0,
+                .format = .r32g32b32_sfloat,
+                .offset = @offsetOf(Vertex3D, "position"),
+            },
+            .{
+                .location = 1,
+                .binding = 0,
+                .format = .r32g32b32_sfloat,
+                .offset = @offsetOf(Vertex3D, "normal"),
+            },
+            .{
+                .location = 2,
+                .binding = 0,
+                .format = .r32g32_sfloat,
+                .offset = @offsetOf(Vertex3D, "uv"),
+            },
+        };
+        const vertex_input_state = vk.PipelineVertexInputStateCreateInfo{
+            .vertex_binding_description_count = vertex_bindings.len,
+            .p_vertex_binding_descriptions = &vertex_bindings,
+            .vertex_attribute_description_count = vertex_attributes.len,
+            .p_vertex_attribute_descriptions = &vertex_attributes,
+        };
         const input_assembly_state = vk.PipelineInputAssemblyStateCreateInfo{
             .topology = .triangle_list,
             .primitive_restart_enable = .false,
@@ -864,7 +1583,7 @@ const CubePipeline = struct {
     }
 
     fn deinit(
-        self: *CubePipeline,
+        self: *MeshPipeline,
         vk_device: vk.DeviceWrapper,
         logical_device: vk.Device,
     ) void {
@@ -1048,28 +1767,33 @@ const FrameOutcome = struct {
     submitted: bool = false,
 };
 
-fn renderCubeFrame(
+fn renderMeshFrame(
     vk_device: vk.DeviceWrapper,
     logical_device: vk.Device,
     graphics_queue: vk.Queue,
     present_queue: vk.Queue,
     swapchain: *Swapchain,
     depth_buffer: *const DepthBuffer,
-    cube_pipeline: *const CubePipeline,
+    mesh_pipeline: *const MeshPipeline,
+    mesh_buffer: *const MeshBuffer,
     frame: *const FrameSync,
     view_projection: Mat4,
     instances: []const GPUInstance,
+    batches: []const DrawBatch,
 ) !FrameOutcome {
     assert(swapchain.handle != .null);
     assert(swapchain.image_count > 0);
     assert(swapchain.extent.width == depth_buffer.extent.width);
     assert(swapchain.extent.height == depth_buffer.extent.height);
-    assert(swapchain.surface_format.format == cube_pipeline.color_format);
+    assert(swapchain.surface_format.format == mesh_pipeline.color_format);
     assert(depth_buffer.image != .null);
     assert(depth_buffer.view != .null);
-    assert(cube_pipeline.handle != .null);
+    assert(mesh_pipeline.handle != .null);
+    assert(mesh_buffer.vertex_buffer.handle != .null);
+    assert(mesh_buffer.index_buffer.handle != .null);
     assert(instances.len > 0);
     assert(instances.len <= instance_count_max);
+    assert(batches.len > 0);
 
     const fence_wait = try vk_device.waitForFences(
         logical_device,
@@ -1116,17 +1840,19 @@ fn renderCubeFrame(
     const frame_instances = frame.instance_buffer.mappedSlice(GPUInstance, instance_count);
     @memcpy(frame_instances, instances);
 
-    try recordCubeCommands(
+    try recordMeshCommands(
         vk_device,
         frame.command_buffer,
         swapchain.imageSlice()[image_index],
         swapchain.imageViewSlice()[image_index],
         depth_buffer,
         swapchain.extent,
-        cube_pipeline,
+        mesh_pipeline,
+        mesh_buffer,
         &frame.instance_buffer,
         view_projection,
         instance_count,
+        batches,
     );
 
     const render_finished = swapchain.renderFinishedSlice()[image_index];
@@ -1195,17 +1921,19 @@ fn renderCubeFrame(
     return .{ .result = .ok, .submitted = true };
 }
 
-fn recordCubeCommands(
+fn recordMeshCommands(
     vk_device: vk.DeviceWrapper,
     command_buffer: vk.CommandBuffer,
     color_image: vk.Image,
     color_view: vk.ImageView,
     depth_buffer: *const DepthBuffer,
     extent: vk.Extent2D,
-    cube_pipeline: *const CubePipeline,
+    mesh_pipeline: *const MeshPipeline,
+    mesh_buffer: *const MeshBuffer,
     instance_buffer: *const HostBuffer,
     view_projection: Mat4,
     instance_count: u32,
+    batches: []const DrawBatch,
 ) !void {
     assert(color_image != .null);
     assert(color_view != .null);
@@ -1213,11 +1941,14 @@ fn recordCubeCommands(
     assert(depth_buffer.view != .null);
     assert(extent.width > 0);
     assert(extent.height > 0);
-    assert(cube_pipeline.handle != .null);
-    assert(cube_pipeline.layout != .null);
+    assert(mesh_pipeline.handle != .null);
+    assert(mesh_pipeline.layout != .null);
+    assert(mesh_buffer.vertex_buffer.handle != .null);
+    assert(mesh_buffer.index_buffer.handle != .null);
     assert(instance_buffer.handle != .null);
     assert(instance_count > 0);
     assert(instance_count <= instance_count_max);
+    assert(batches.len > 0);
 
     try vk_device.beginCommandBuffer(command_buffer, &.{
         .flags = .{ .one_time_submit = true },
@@ -1306,7 +2037,7 @@ fn recordCubeCommands(
         .offset = .{ .x = 0, .y = 0 },
         .extent = extent,
     };
-    vk_device.cmdBindPipeline(command_buffer, .graphics, cube_pipeline.handle);
+    vk_device.cmdBindPipeline(command_buffer, .graphics, mesh_pipeline.handle);
     vk_device.cmdSetViewport(command_buffer, 0, &.{viewport});
     vk_device.cmdSetScissor(command_buffer, 0, &.{scissor});
 
@@ -1315,7 +2046,7 @@ fn recordCubeCommands(
         .offset = 0,
         .range = instance_buffer.size_bytes,
     }};
-    vk_device.cmdPushDescriptorSet(command_buffer, .graphics, cube_pipeline.layout, 0, &.{.{
+    vk_device.cmdPushDescriptorSet(command_buffer, .graphics, mesh_pipeline.layout, 0, &.{.{
         .dst_set = .null,
         .dst_binding = 0,
         .dst_array_element = 0,
@@ -1324,19 +2055,45 @@ fn recordCubeCommands(
         .p_buffer_info = &buffer_infos,
     }});
 
-    const push_constants: CubePushConstants = .{
-        .view_projection = view_projection,
-        .first_instance = 0,
-    };
-    vk_device.cmdPushConstants(
+    vk_device.cmdBindVertexBuffers(
         command_buffer,
-        cube_pipeline.layout,
-        .{ .vertex = true },
         0,
-        @sizeOf(CubePushConstants),
-        &push_constants,
+        &.{mesh_buffer.vertex_buffer.handle},
+        &.{0},
     );
-    vk_device.cmdDraw(command_buffer, cube_vertex_count, instance_count, 0, 0);
+    vk_device.cmdBindIndexBuffer(command_buffer, mesh_buffer.index_buffer.handle, 0, .uint32);
+
+    for (batches) |batch| {
+        assert(batch.mesh.index_count > 0);
+        assert(batch.mesh.first_index <= mesh_buffer.index_count);
+        assert(batch.mesh.index_count <= mesh_buffer.index_count - batch.mesh.first_index);
+        assert(batch.mesh.vertex_offset >= 0);
+        assert(@as(u32, @intCast(batch.mesh.vertex_offset)) < mesh_buffer.vertex_count);
+        assert(batch.instance_count > 0);
+        assert(batch.first_instance <= instance_count);
+        assert(batch.instance_count <= instance_count - batch.first_instance);
+
+        const push_constants: MeshPushConstants = .{
+            .view_projection = view_projection,
+            .first_instance = batch.first_instance,
+        };
+        vk_device.cmdPushConstants(
+            command_buffer,
+            mesh_pipeline.layout,
+            .{ .vertex = true },
+            0,
+            @sizeOf(MeshPushConstants),
+            &push_constants,
+        );
+        vk_device.cmdDrawIndexed(
+            command_buffer,
+            batch.mesh.index_count,
+            batch.instance_count,
+            batch.mesh.first_index,
+            batch.mesh.vertex_offset,
+            0,
+        );
+    }
 
     vk_device.cmdEndRendering(command_buffer);
 
@@ -1368,11 +2125,11 @@ fn recreateSwapchainAndDepth(
     retired_swapchains: *RetiredSwapchains,
     completed_frame_count: u64,
     depth_buffer: *DepthBuffer,
-    cube_pipeline: *CubePipeline,
+    mesh_pipeline: *MeshPipeline,
 ) !bool {
     assert(swapchain.handle != .null);
     assert(depth_buffer.image != .null);
-    assert(cube_pipeline.handle != .null);
+    assert(mesh_pipeline.handle != .null);
     assert(drawable_size.width > 0);
     assert(drawable_size.height > 0);
 
@@ -1413,14 +2170,14 @@ fn recreateSwapchainAndDepth(
     depth_buffer.deinit(vk_device, logical_device);
     depth_buffer.* = replacement_depth;
 
-    if (swapchain.surface_format.format != cube_pipeline.color_format) {
-        const replacement_pipeline = try CubePipeline.init(
+    if (swapchain.surface_format.format != mesh_pipeline.color_format) {
+        const replacement_pipeline = try MeshPipeline.init(
             vk_device,
             logical_device,
             swapchain.surface_format.format,
         );
-        cube_pipeline.deinit(vk_device, logical_device);
-        cube_pipeline.* = replacement_pipeline;
+        mesh_pipeline.deinit(vk_device, logical_device);
+        mesh_pipeline.* = replacement_pipeline;
     }
 
     swapchain.logSummary();

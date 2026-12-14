@@ -27,14 +27,14 @@ pub fn build(b: *std.Build) !void {
         .root_source_file = quad_shader_file,
     });
 
-    const cube_shader_file = compileSlangShader(
+    const mesh_shader_file = compileSlangShader(
         b,
         optimize,
-        b.path("assets/shaders/cube.slang"),
-        "cube.spv",
+        b.path("assets/shaders/mesh.slang"),
+        "mesh.spv",
     );
-    const cube_shader_module = b.createModule(.{
-        .root_source_file = cube_shader_file,
+    const mesh_shader_module = b.createModule(.{
+        .root_source_file = mesh_shader_file,
     });
 
     // ================================== MODULES ==================================/
@@ -90,7 +90,7 @@ pub fn build(b: *std.Build) !void {
             },
         });
         if (std.mem.eql(u8, example, "gpu_3d")) {
-            entrypoint.addImport("cube_shader", cube_shader_module);
+            entrypoint.addImport("mesh_shader", mesh_shader_module);
         }
 
         const exe = b.addExecutable(.{
