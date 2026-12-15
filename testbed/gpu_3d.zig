@@ -170,6 +170,7 @@ pub fn main(init: std.process.Init) !void {
     var scene_textures = try SceneTextures.init(io, gpa, &device);
     defer scene_textures.deinit(vk_device, logical_device);
 
+    // @TODO(adi): We need to move this to a binary format
     const startup_geometry = blk: {
         var mesh_builder = try MeshBuilder.init(gpa);
         defer mesh_builder.deinit(gpa);
