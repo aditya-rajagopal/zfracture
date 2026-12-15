@@ -11,6 +11,7 @@ struct GPUInstance {
     float4 base_color; // Linear RGBA.
     float roughness;
     float metallic;
+    float normal_scale; // 0.0 disables normal perturbation; glTF normalTexture.scale otherwise.
 };
 
 struct FrameUniforms {
@@ -47,22 +48,29 @@ Texture2D<float4> base_color_texture;
 Texture2D<float4> orm_texture;
 
 [[vk::binding(4, 0)]]
+Texture2D<float4> normal_texture;
+
+[[vk::binding(5, 0)]]
 SamplerState material_sampler;
 
 struct VertexInput {
     [[vk::location(0)]] float3 position;
     [[vk::location(1)]] float3 normal;
     [[vk::location(2)]] float2 uv;
+    // xyz = +U tangent, w = +/-1 handedness (B = cross(N, T) * w).
+    [[vk::location(3)]] float4 tangent;
 };
 
 struct VertexOutput {
     float4 position : SV_Position;
     float3 world_position : POSITION0;
     float3 world_normal : NORMAL0;
+    float4 world_tangent : TANGENT0;
     float2 uv : TEXCOORD0;
     float4 base_color : COLOR0;
     nointerpolation float roughness : TEXCOORD1;
     nointerpolation float metallic : TEXCOORD2;
+    nointerpolation float normal_scale : TEXCOORD3;
 };
 
 float3 rotateByQuaternion(float4 rotation, float3 vector) {
@@ -99,26 +107,67 @@ VertexOutput vertexMain(VertexInput input, uint instance_index : SV_InstanceID) 
         rotateByQuaternion(instance.transform.rotation, scaled_position) +
         instance.transform.position;
 
-    // Strictly positive TRS scale has inverse-transpose (R * S)^-T = R * S^-1.
+    // Strictly positive TRS scale has inverse-transpose (R * S)^-T = R * S^-1 for normals,
+    // while surface tangents transform directly by R * S.
     float3 world_normal = normalize(
         rotateByQuaternion(instance.transform.rotation, input.normal / instance.transform.scale)
     );
+    // A zero tangent marks "no usable tangent frame"; keep it zero (normalize(0) is NaN) so the
+    // fragment stage skips normal-map perturbation.
+    float3 rotated_tangent = rotateByQuaternion(
+        instance.transform.rotation,
+        input.tangent.xyz * instance.transform.scale
+    );
+    float rotated_tangent_length_sq = dot(rotated_tangent, rotated_tangent);
+    float3 world_tangent = rotated_tangent_length_sq > 1e-12
+        ? rotated_tangent * rsqrt(rotated_tangent_length_sq)
+        : float3(0.0, 0.0, 0.0);
 
     VertexOutput output;
     output.position = mul(frame.view_projection, float4(world_position, 1.0));
     output.world_position = world_position;
     output.world_normal = world_normal;
+    output.world_tangent = float4(world_tangent, input.tangent.w);
     output.uv = input.uv;
     output.base_color = instance.base_color;
     output.roughness = instance.roughness;
     output.metallic = instance.metallic;
+    output.normal_scale = instance.normal_scale;
     return output;
 }
 
 [shader("fragment")]
 float4 fragmentMain(VertexOutput input) : SV_Target {
-    // Re-normalize after rasterizer interpolation so smooth meshes stay unit length.
-    float3 normal = normalize(input.world_normal);
+    // Re-normalize after rasterizer interpolation, then apply tangent-space normal mapping.
+    // When `normal_scale == 0.0` (no normal map), `tangent_normal` reduces to (0, 0, +1) -> N.
+    float3 geometric_normal = normalize(input.world_normal);
+    float3 normal = geometric_normal;
+    // Sample unconditionally so texture derivatives stay well-defined across the 2x2 pixel quad,
+    // then perturb only when `normal_scale != 0.0` and the interpolated tangent is non-degenerate.
+    float3 map_sample = normal_texture.Sample(material_sampler, input.uv).rgb * 2.0 - 1.0;
+    float3 orthogonal_tangent = input.world_tangent.xyz -
+        geometric_normal * dot(geometric_normal, input.world_tangent.xyz);
+    float tangent_length_sq = dot(orthogonal_tangent, orthogonal_tangent);
+    if (input.normal_scale != 0.0 && tangent_length_sq > 1e-12) {
+        float3 tangent = orthogonal_tangent * rsqrt(tangent_length_sq);
+        // Use only the sign of `w`: interpolating mixed +/-1 across a triangle would otherwise
+        // shrink the bitangent toward zero.
+        float handedness = input.world_tangent.w < 0.0 ? -1.0 : 1.0;
+        float3 bitangent = cross(geometric_normal, tangent) * handedness;
+        float3 tangent_normal = float3(
+            map_sample.x * input.normal_scale,
+            map_sample.y * input.normal_scale,
+            map_sample.z
+        );
+        float3 perturbed =
+            tangent * tangent_normal.x +
+            bitangent * tangent_normal.y +
+            geometric_normal * tangent_normal.z;
+        float perturbed_length_sq = dot(perturbed, perturbed);
+        if (perturbed_length_sq > 1e-12) {
+            normal = perturbed * rsqrt(perturbed_length_sq);
+        }
+    }
 
     if (frame.debug_view == 1) {
         // Approximate sRGB-to-linear decode so axis colors stay vivid on the sRGB swapchain.

@@ -37,10 +37,16 @@ pub const SelectedDevice = struct {
     present_queue_family: u32,
     supports_compute_on_graphics_queue: bool,
     supports_device_local_host_visible: bool,
+    supports_sampler_anisotropy: bool,
     swapchain_maintenance_1: SwapchainMaintenanceVariant,
     properties: vk.PhysicalDeviceProperties,
     driver_properties: vk.PhysicalDeviceDriverProperties,
     score: u32,
+};
+
+const Vulkan14FeatureSupport = struct {
+    swapchain_maintenance_1: SwapchainMaintenanceVariant,
+    sampler_anisotropy: bool,
 };
 
 const SurfaceMaintenanceSupport = struct {
@@ -214,6 +220,15 @@ pub fn init(config: InitConfig) !Device {
         .p_next = &features_12,
         .shader_draw_parameters = .true,
     };
+    var features_2: vk.PhysicalDeviceFeatures2 = .{
+        .p_next = &features_11,
+        .features = .{
+            .sampler_anisotropy = if (selected_device.supports_sampler_anisotropy)
+                .true
+            else
+                .false,
+        },
+    };
 
     var device_extension_storage: [2][*:0]const u8 = undefined;
     var device_extension_count: u32 = 0;
@@ -234,7 +249,7 @@ pub fn init(config: InitConfig) !Device {
     }
 
     const logical_device_create_info = vk.DeviceCreateInfo{
-        .p_next = &features_11,
+        .p_next = &features_2,
         .flags = .{},
         .queue_create_info_count = queue_count,
         .p_queue_create_infos = &queue_create_infos,
@@ -417,7 +432,7 @@ fn evaluatePhysicalDevice(
         return null;
     };
 
-    const swapchain_maintenance_1 = queryVulkan14Features(
+    const feature_support = queryVulkan14Features(
         vk_instance,
         physical_device,
         extension_maintenance,
@@ -453,7 +468,8 @@ fn evaluatePhysicalDevice(
         .present_queue_family = queues.present_family,
         .supports_compute_on_graphics_queue = queues.supports_compute,
         .supports_device_local_host_visible = supports_device_local_host_visible,
-        .swapchain_maintenance_1 = swapchain_maintenance_1,
+        .supports_sampler_anisotropy = feature_support.sampler_anisotropy,
+        .swapchain_maintenance_1 = feature_support.swapchain_maintenance_1,
         .properties = properties,
         .driver_properties = driver_properties,
         .score = score,
@@ -464,7 +480,7 @@ fn queryVulkan14Features(
     vk_instance: vk.InstanceWrapper,
     physical_device: vk.PhysicalDevice,
     extension_maintenance: SwapchainMaintenanceVariant,
-) ?SwapchainMaintenanceVariant {
+) ?Vulkan14FeatureSupport {
     var features_swapchain_maintenance_1: vk.PhysicalDeviceSwapchainMaintenance1FeaturesKHR = .{};
     var features_14: vk.PhysicalDeviceVulkan14Features = .{
         .p_next = if (extension_maintenance != .none) &features_swapchain_maintenance_1 else null,
@@ -483,6 +499,7 @@ fn queryVulkan14Features(
     const has_dynamic_rendering = features_13.dynamic_rendering == .true;
     const has_synchronization_2 = features_13.synchronization_2 == .true;
     const has_push_descriptor = features_14.push_descriptor == .true;
+    const has_sampler_anisotropy = features2.features.sampler_anisotropy == .true;
     const active_maintenance: SwapchainMaintenanceVariant = if (extension_maintenance != .none and
         features_swapchain_maintenance_1.swapchain_maintenance_1 == .true)
         extension_maintenance
@@ -491,13 +508,14 @@ fn queryVulkan14Features(
     std.log.debug(
         "    Vulkan 1.4 features: shader_draw_parameters={}, scalar_block_layout={}, " ++
             "dynamic_rendering={}, synchronization_2={}, push_descriptor={}, " ++
-            "swapchain_maintenance1={t}",
+            "sampler_anisotropy={}, swapchain_maintenance1={t}",
         .{
             has_shader_draw_parameters,
             has_scalar_block_layout,
             has_dynamic_rendering,
             has_synchronization_2,
             has_push_descriptor,
+            has_sampler_anisotropy,
             active_maintenance,
         },
     );
@@ -510,7 +528,10 @@ fn queryVulkan14Features(
     {
         return null;
     }
-    return active_maintenance;
+    return .{
+        .swapchain_maintenance_1 = active_maintenance,
+        .sampler_anisotropy = has_sampler_anisotropy,
+    };
 }
 
 fn queryDeviceExtensions(
@@ -748,8 +769,14 @@ fn logSelectedDevice(selected: SelectedDevice) void {
         },
     );
     std.log.info(
-        "    Memory: device_local_host_visible={}, swapchain_maintenance1={t}",
-        .{ selected.supports_device_local_host_visible, selected.swapchain_maintenance_1 },
+        "    Memory: device_local_host_visible={}, swapchain_maintenance1={t}, " ++
+            "sampler_anisotropy={} (max={d:.1}x)",
+        .{
+            selected.supports_device_local_host_visible,
+            selected.swapchain_maintenance_1,
+            selected.supports_sampler_anisotropy,
+            selected.properties.limits.max_sampler_anisotropy,
+        },
     );
 }
 

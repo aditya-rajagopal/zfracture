@@ -14,6 +14,7 @@ pub const shapes = @import("shapes.zig");
 pub const collision = @import("collision.zig");
 
 pub const png = @import("stdx/png.zig");
+pub const glb = @import("stdx/glb.zig");
 pub const tracer = @import("stdx/tracer.zig");
 pub const profile = @import("profiling.zig");
 

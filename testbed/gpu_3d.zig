@@ -15,11 +15,12 @@ const mesh_shader_bytes align(@alignOf(u32)) = @embedFile("mesh_shader").*;
 const instance_count_max: u32 = 1024;
 const push_constant_size_max: u32 = 128;
 
-// Fixed-function vertex layout matching `VertexInput` locations 0..2 in `mesh.slang`.
+// Fixed-function vertex layout matching `VertexInput` locations 0..3 in `mesh.slang`.
 const Vertex3D = extern struct {
     position: [3]f32,
     normal: [3]f32,
     uv: [2]f32,
+    tangent: [4]f32, // xyz = +U tangent, w = +/-1 handedness (B = cross(N, T) * w).
 };
 
 const DebugView = enum(u32) {
@@ -50,6 +51,7 @@ const GPUInstance = extern struct {
     base_color: [4]f32,
     roughness: f32,
     metallic: f32,
+    normal_scale: f32 = 0.0,
 };
 
 // 16-byte-aligned scalar-layout match for `struct FrameUniforms` in `assets/shaders/mesh.slang`.
@@ -82,16 +84,18 @@ comptime {
     assert(@offsetOf(Transform, "scale") == 12);
     assert(@offsetOf(Transform, "rotation") == 24);
     assert(@sizeOf(Mat4) == 64);
-    assert(@sizeOf(Vertex3D) == 32);
+    assert(@sizeOf(Vertex3D) == 48);
     assert(@offsetOf(Vertex3D, "position") == 0);
     assert(@offsetOf(Vertex3D, "normal") == 12);
     assert(@offsetOf(Vertex3D, "uv") == 24);
+    assert(@offsetOf(Vertex3D, "tangent") == 32);
     assert(@sizeOf(Vertex3D) % @alignOf(u32) == 0);
-    assert(@sizeOf(GPUInstance) == 64);
+    assert(@sizeOf(GPUInstance) == 68);
     assert(@offsetOf(GPUInstance, "transform") == 0);
     assert(@offsetOf(GPUInstance, "base_color") == 40);
     assert(@offsetOf(GPUInstance, "roughness") == 56);
     assert(@offsetOf(GPUInstance, "metallic") == 60);
+    assert(@offsetOf(GPUInstance, "normal_scale") == 64);
     assert(@sizeOf(FrameUniforms) == 144);
     assert(@offsetOf(FrameUniforms, "view_projection") == 0);
     assert(@offsetOf(FrameUniforms, "camera_position") == 64);
@@ -163,34 +167,70 @@ pub fn main(init: std.process.Init) !void {
     );
     defer mesh_pipeline.deinit(vk_device, logical_device);
 
-    var mesh_builder: MeshBuilder = .{};
-    const scene_meshes: SceneMeshes = .{
-        .tiled_floor = try mesh_builder.appendMesh(&tiled_floor_vertices, &unit_cube_indices),
-        .cube = try mesh_builder.appendMesh(&unit_cube_vertices, &unit_cube_indices),
-        .pyramid = try mesh_builder.appendMesh(&unit_pyramid_vertices, &unit_pyramid_indices),
+    var scene_textures = try SceneTextures.init(io, gpa, &device);
+    defer scene_textures.deinit(vk_device, logical_device);
+
+    const startup_geometry = blk: {
+        var mesh_builder = try MeshBuilder.init(gpa);
+        defer mesh_builder.deinit(gpa);
+
+        var glb_scratch_arena = std.heap.ArenaAllocator.init(gpa);
+        defer glb_scratch_arena.deinit();
+
+        var png_scratch_arena = std.heap.ArenaAllocator.init(gpa);
+        defer png_scratch_arena.deinit();
+
+        const loaded_meshes: SceneMeshes = .{
+            .tiled_floor = try mesh_builder.appendMesh(&tiled_floor_vertices, &unit_cube_indices),
+            .cube = try mesh_builder.appendMesh(&unit_cube_vertices, &unit_cube_indices),
+            .pyramid = try mesh_builder.appendMesh(&unit_pyramid_vertices, &unit_pyramid_indices),
+        };
+        var loaded_avocado = try GLBModel.loadFromFile(
+            io,
+            gpa,
+            &glb_scratch_arena,
+            &png_scratch_arena,
+            &device,
+            &mesh_builder,
+            "assets/mesh/Avocado.glb",
+        );
+        errdefer loaded_avocado.deinit(vk_device, logical_device);
+
+        var loaded_water_bottle = try GLBModel.loadFromFile(
+            io,
+            gpa,
+            &glb_scratch_arena,
+            &png_scratch_arena,
+            &device,
+            &mesh_builder,
+            "assets/mesh/WaterBottle.glb",
+        );
+        errdefer loaded_water_bottle.deinit(vk_device, logical_device);
+
+        const loaded_buffer = try MeshBuffer.init(
+            vk_device,
+            logical_device,
+            device.graphics_queue,
+            device.selected_device.graphics_queue_family,
+            device.memory_properties,
+            mesh_builder.vertexSlice(),
+            mesh_builder.indexSlice(),
+        );
+        break :blk .{
+            .meshes = loaded_meshes,
+            .buffer = loaded_buffer,
+            .avocado = loaded_avocado,
+            .water_bottle = loaded_water_bottle,
+        };
     };
-    var mesh_buffer = try MeshBuffer.init(
-        vk_device,
-        logical_device,
-        device.graphics_queue,
-        device.selected_device.graphics_queue_family,
-        device.memory_properties,
-        mesh_builder.vertexSlice(),
-        mesh_builder.indexSlice(),
-    );
+    const scene_meshes = startup_geometry.meshes;
+    var mesh_buffer = startup_geometry.buffer;
+    var avocado_model = startup_geometry.avocado;
+    var water_bottle_model = startup_geometry.water_bottle;
+    defer water_bottle_model.deinit(vk_device, logical_device);
+    defer avocado_model.deinit(vk_device, logical_device);
     defer mesh_buffer.deinit(vk_device, logical_device);
     mesh_buffer.logSummary();
-
-    var scene_textures = try SceneTextures.init(
-        io,
-        gpa,
-        vk_device,
-        logical_device,
-        device.graphics_queue,
-        device.selected_device.graphics_queue_family,
-        device.memory_properties,
-    );
-    defer scene_textures.deinit(vk_device, logical_device);
 
     const instance_buffer_size_bytes: vk.DeviceSize =
         @as(vk.DeviceSize, instance_count_max) * @sizeOf(GPUInstance);
@@ -308,7 +348,13 @@ pub fn main(init: std.process.Init) !void {
 
         camera.update(input_state, action, swapchain.extent.height, delta_time_seconds);
 
-        const scene = buildShowcaseScene(elapsed_seconds, scene_meshes, &scene_textures);
+        const scene = buildShowcaseScene(
+            elapsed_seconds,
+            scene_meshes,
+            &scene_textures,
+            &avocado_model,
+            &water_bottle_model,
+        );
         const aspect_ratio: f32 = @as(f32, @floatFromInt(swapchain.extent.width)) /
             @as(f32, @floatFromInt(swapchain.extent.height));
         const frame_uniforms = buildFrameUniforms(
@@ -330,8 +376,8 @@ pub fn main(init: std.process.Init) !void {
             scene_textures.sampler.handle,
             &frames[@as(usize, frame_index)],
             &frame_uniforms,
-            &scene.instances,
-            &scene.batches,
+            scene.instanceSlice(),
+            scene.batchSlice(),
         );
 
         switch (frame_outcome.result) {
@@ -477,19 +523,89 @@ const DrawBatch = struct {
     instance_count: u32,
     base_color_view: vk.ImageView,
     orm_view: vk.ImageView,
+    normal_view: vk.ImageView,
 };
 
 const ShowcaseScene = struct {
-    instances: [5]GPUInstance,
-    batches: [4]DrawBatch,
+    instances: [instance_capacity]GPUInstance = undefined,
+    batches: [batch_capacity]DrawBatch = undefined,
+    instance_count: u32 = 0,
+    batch_count: u32 = 0,
+
+    const instance_capacity: u32 = 64;
+    const batch_capacity: u32 = 64;
+
+    fn appendInstance(self: *ShowcaseScene, instance: GPUInstance) u32 {
+        assert(self.instance_count < instance_capacity);
+        const index = self.instance_count;
+        self.instances[@as(usize, index)] = instance;
+        self.instance_count += 1;
+        return index;
+    }
+
+    fn appendBatch(self: *ShowcaseScene, batch: DrawBatch) void {
+        assert(self.batch_count < batch_capacity);
+        self.batches[@as(usize, self.batch_count)] = batch;
+        self.batch_count += 1;
+    }
+
+    fn appendModel(
+        self: *ShowcaseScene,
+        model: *const GLBModel,
+        transform: Transform,
+        fallback_textures: *const SceneTextures,
+    ) void {
+        assert(model.primitive_count > 0);
+        for (model.primitiveSlice()) |primitive| {
+            const first_instance = self.appendInstance(.{
+                .transform = transform,
+                .base_color = primitive.base_color_factor,
+                .roughness = primitive.roughness_factor,
+                .metallic = primitive.metallic_factor,
+                .normal_scale = primitive.normal_scale,
+            });
+            const base_color_view = if (primitive.base_color_texture_index) |texture_index|
+                model.textures[@as(usize, texture_index)].view
+            else
+                fallback_textures.white_srgb.view;
+            const orm_view = if (primitive.orm_texture_index) |texture_index|
+                model.textures[@as(usize, texture_index)].view
+            else
+                fallback_textures.white_unorm.view;
+            const normal_view = if (primitive.normal_texture_index) |texture_index|
+                model.textures[@as(usize, texture_index)].view
+            else
+                fallback_textures.flat_normal_unorm.view;
+            self.appendBatch(.{
+                .mesh = primitive.mesh,
+                .first_instance = first_instance,
+                .instance_count = 1,
+                .base_color_view = base_color_view,
+                .orm_view = orm_view,
+                .normal_view = normal_view,
+            });
+        }
+    }
+
+    fn instanceSlice(self: *const ShowcaseScene) []const GPUInstance {
+        assert(self.instance_count <= instance_capacity);
+        return self.instances[0..@as(usize, self.instance_count)];
+    }
+
+    fn batchSlice(self: *const ShowcaseScene) []const DrawBatch {
+        assert(self.batch_count <= batch_capacity);
+        return self.batches[0..@as(usize, self.batch_count)];
+    }
 };
 
-/// Builds a tiled paving floor slab, a central glossy cube, and three orbiting satellites (one
-/// cobblestone cube and two metallic pyramids, one scaled non-uniformly to test `normal / scale`).
+/// Builds the floor slab, central glossy cube, three orbiting satellites, and the two loaded GLB
+/// models (`Avocado.glb` and `WaterBottle.glb`) floating gently off to the left side.
 fn buildShowcaseScene(
     elapsed_seconds: f32,
     meshes: SceneMeshes,
     textures: *const SceneTextures,
+    avocado: *const GLBModel,
+    water_bottle: *const GLBModel,
 ) ShowcaseScene {
     assert(std.math.isFinite(elapsed_seconds));
     assert(elapsed_seconds >= 0.0);
@@ -498,8 +614,11 @@ fn buildShowcaseScene(
     assert(meshes.pyramid.index_count > 0);
     assert(textures.white_srgb.view != .null);
     assert(textures.white_unorm.view != .null);
+    assert(textures.flat_normal_unorm.view != .null);
     assert(textures.paving_srgb.view != .null);
     assert(textures.cobblestone_srgb.view != .null);
+    assert(avocado.primitive_count > 0);
+    assert(water_bottle.primitive_count > 0);
 
     const floor_transform = Transform.init(
         Vec3.init(0.0, -1.65, 0.0),
@@ -563,70 +682,89 @@ fn buildShowcaseScene(
         Vec3.init(1.5, 0.55, 1.0),
     );
 
-    return .{
-        .instances = .{
-            .{
-                .transform = floor_transform,
-                .base_color = .{ 1.0, 1.0, 1.0, 1.0 },
-                .roughness = 0.85,
-                .metallic = 0.0,
-            },
-            .{
-                .transform = central_cube_transform,
-                .base_color = .{ 0.72, 0.16, 0.14, 1.0 },
-                .roughness = 0.25,
-                .metallic = 0.0,
-            },
-            .{
-                .transform = satellite_cube_transform,
-                .base_color = .{ 1.0, 1.0, 1.0, 1.0 },
-                .roughness = 0.65,
-                .metallic = 0.0,
-            },
-            .{
-                .transform = pyramid_first_transform,
-                .base_color = .{ 0.95, 0.72, 0.28, 1.0 },
-                .roughness = 0.28,
-                .metallic = 1.0,
-            },
-            .{
-                .transform = pyramid_second_transform,
-                .base_color = .{ 0.86, 0.89, 0.94, 1.0 },
-                .roughness = 0.18,
-                .metallic = 1.0,
-            },
-        },
-        .batches = .{
-            .{
-                .mesh = meshes.tiled_floor,
-                .first_instance = 0,
-                .instance_count = 1,
-                .base_color_view = textures.cobblestone_srgb.view,
-                .orm_view = textures.white_unorm.view,
-            },
-            .{
-                .mesh = meshes.cube,
-                .first_instance = 1,
-                .instance_count = 1,
-                .base_color_view = textures.white_srgb.view,
-                .orm_view = textures.white_unorm.view,
-            },
-            .{
-                .mesh = meshes.cube,
-                .first_instance = 2,
-                .instance_count = 1,
-                .base_color_view = textures.paving_srgb.view,
-                .orm_view = textures.white_unorm.view,
-            },
-            .{
-                .mesh = meshes.pyramid,
-                .first_instance = 3,
-                .instance_count = 2,
-                .base_color_view = textures.white_srgb.view,
-                .orm_view = textures.white_unorm.view,
-            },
-        },
-    };
+    // Float both GLB models off to the -X side, clear of the r ~= 2.8 orbit ring and well above
+    // the y = -1.55 floor slab, with a gentle hover and slow Y rotation.
+    const avocado_transform = Transform.init(
+        Vec3.init(-3.8, 0.05 + 0.10 * @sin(elapsed_seconds * 1.1), 0.9),
+        Quaternion.rotateY(elapsed_seconds * 0.45),
+        Vec3.splat(1.40),
+    );
+    const water_bottle_transform = Transform.init(
+        Vec3.init(-3.4, 0.25 + 0.10 * @sin(elapsed_seconds * 1.1 + 1.4), -1.4),
+        Quaternion.rotateY(-elapsed_seconds * 0.35),
+        Vec3.splat(1.75),
+    );
+
+    var scene: ShowcaseScene = .{};
+    const floor_instance = scene.appendInstance(.{
+        .transform = floor_transform,
+        .base_color = .{ 1.0, 1.0, 1.0, 1.0 },
+        .roughness = 0.85,
+        .metallic = 0.0,
+    });
+    scene.appendBatch(.{
+        .mesh = meshes.tiled_floor,
+        .first_instance = floor_instance,
+        .instance_count = 1,
+        .base_color_view = textures.cobblestone_srgb.view,
+        .orm_view = textures.white_unorm.view,
+        .normal_view = textures.flat_normal_unorm.view,
+    });
+
+    const central_instance = scene.appendInstance(.{
+        .transform = central_cube_transform,
+        .base_color = .{ 0.72, 0.16, 0.14, 1.0 },
+        .roughness = 0.25,
+        .metallic = 0.0,
+    });
+    scene.appendBatch(.{
+        .mesh = meshes.cube,
+        .first_instance = central_instance,
+        .instance_count = 1,
+        .base_color_view = textures.white_srgb.view,
+        .orm_view = textures.white_unorm.view,
+        .normal_view = textures.flat_normal_unorm.view,
+    });
+
+    const satellite_instance = scene.appendInstance(.{
+        .transform = satellite_cube_transform,
+        .base_color = .{ 1.0, 1.0, 1.0, 1.0 },
+        .roughness = 0.65,
+        .metallic = 0.0,
+    });
+    scene.appendBatch(.{
+        .mesh = meshes.cube,
+        .first_instance = satellite_instance,
+        .instance_count = 1,
+        .base_color_view = textures.paving_srgb.view,
+        .orm_view = textures.white_unorm.view,
+        .normal_view = textures.flat_normal_unorm.view,
+    });
+
+    const first_pyramid_instance = scene.appendInstance(.{
+        .transform = pyramid_first_transform,
+        .base_color = .{ 0.95, 0.72, 0.28, 1.0 },
+        .roughness = 0.28,
+        .metallic = 1.0,
+    });
+    _ = scene.appendInstance(.{
+        .transform = pyramid_second_transform,
+        .base_color = .{ 0.86, 0.89, 0.94, 1.0 },
+        .roughness = 0.18,
+        .metallic = 1.0,
+    });
+    scene.appendBatch(.{
+        .mesh = meshes.pyramid,
+        .first_instance = first_pyramid_instance,
+        .instance_count = 2,
+        .base_color_view = textures.white_srgb.view,
+        .orm_view = textures.white_unorm.view,
+        .normal_view = textures.flat_normal_unorm.view,
+    });
+
+    scene.appendModel(avocado, avocado_transform, textures);
+    scene.appendModel(water_bottle, water_bottle_transform, textures);
+    return scene;
 }
 
 fn buildFrameUniforms(
@@ -1188,6 +1326,7 @@ const Texture2D = struct {
     view: vk.ImageView = .null,
     width: u32 = 0,
     height: u32 = 0,
+    mip_levels: u32 = 0,
     format: vk.Format = .undefined,
     memory_type_index: u32 = 0,
 
@@ -1213,11 +1352,20 @@ const Texture2D = struct {
         vk.DeviceWrapper.QueueSubmit2Error ||
         vk.DeviceWrapper.WaitForFencesError;
 
-    const LoadPNGError =
+    const LoadPNGReaderError =
         error{InvalidTextureDimensions} ||
-        std.Io.File.OpenError ||
         fr.png.PNGError ||
         UploadError;
+
+    const LoadPNGError =
+        std.Io.File.OpenError ||
+        LoadPNGReaderError;
+
+    fn calculateMipLevels(width: u32, height: u32) u32 {
+        assert(width > 0);
+        assert(height > 0);
+        return std.math.log2_int(u32, @max(width, height)) + 1;
+    }
 
     fn create(
         vk_device: vk.DeviceWrapper,
@@ -1225,23 +1373,30 @@ const Texture2D = struct {
         memory_properties: vk.PhysicalDeviceMemoryProperties,
         width: u32,
         height: u32,
+        mip_levels: u32,
         format: vk.Format,
     ) CreateError!Texture2D {
         assert(width > 0);
         assert(height > 0);
         assert(width <= dimension_max);
         assert(height <= dimension_max);
+        assert(mip_levels >= 1);
+        assert(mip_levels <= calculateMipLevels(width, height));
         assert(format == .r8g8b8a8_srgb or format == .r8g8b8a8_unorm);
 
         const image = try vk_device.createImage(logical_device, &.{
             .image_type = .@"2d",
             .format = format,
             .extent = .{ .width = width, .height = height, .depth = 1 },
-            .mip_levels = 1,
+            .mip_levels = mip_levels,
             .array_layers = 1,
             .samples = .{ .@"1" = true },
             .tiling = .optimal,
-            .usage = .{ .transfer_dst = true, .sampled = true },
+            .usage = .{
+                .transfer_src = mip_levels > 1,
+                .transfer_dst = true,
+                .sampled = true,
+            },
             .sharing_mode = .exclusive,
             .initial_layout = .undefined,
         }, null);
@@ -1279,7 +1434,7 @@ const Texture2D = struct {
             .subresource_range = .{
                 .aspect_mask = .{ .color = true },
                 .base_mip_level = 0,
-                .level_count = 1,
+                .level_count = mip_levels,
                 .base_array_layer = 0,
                 .layer_count = 1,
             },
@@ -1293,19 +1448,28 @@ const Texture2D = struct {
             .view = view,
             .width = width,
             .height = height,
+            .mip_levels = mip_levels,
             .format = format,
             .memory_type_index = memory_type_index,
         };
     }
 
+    fn makeMipBarrier(
+        image: vk.Image,
+        mip_level: u32,
+        transition: fr.vulkan.resources.ColorBarrierTransition,
+    ) vk.ImageMemoryBarrier2 {
+        var barrier = makeColorImageBarrier(image, transition);
+        barrier.subresource_range.base_mip_level = mip_level;
+        barrier.subresource_range.level_count = 1;
+        return barrier;
+    }
+
     /// Uploads tightly packed straight-RGBA pixels into a device-local 2D texture in `format`
-    /// (`.r8g8b8a8_srgb` for color maps, `.r8g8b8a8_unorm` for linear material data).
+    /// (`.r8g8b8a8_srgb` for color maps, `.r8g8b8a8_unorm` for linear material data) and generates
+    /// the full mipmap chain via `vkCmdBlitImage` in the same command buffer.
     fn uploadFromRGBA(
-        vk_device: vk.DeviceWrapper,
-        logical_device: vk.Device,
-        graphics_queue: vk.Queue,
-        graphics_queue_family: u32,
-        memory_properties: vk.PhysicalDeviceMemoryProperties,
+        device: *const Device,
         width: u32,
         height: u32,
         format: vk.Format,
@@ -1319,6 +1483,19 @@ const Texture2D = struct {
         assert(format == .r8g8b8a8_srgb or format == .r8g8b8a8_unorm);
         assert(label.len > 0);
 
+        const vk_device = device.vk_device;
+        const logical_device = device.logical_device;
+        const mip_levels = calculateMipLevels(width, height);
+        if (mip_levels > 1) {
+            const format_properties = device.vk_instance.getPhysicalDeviceFormatProperties(
+                device.selected_device.handle,
+                format,
+            );
+            assert(format_properties.optimal_tiling_features.sampled_image_filter_linear);
+            assert(format_properties.optimal_tiling_features.blit_src);
+            assert(format_properties.optimal_tiling_features.blit_dst);
+        }
+
         const size_bytes: vk.DeviceSize = @as(vk.DeviceSize, width) * height * bytes_per_pixel;
         const byte_count = std.math.cast(u32, size_bytes) orelse return error.TextureTooLarge;
         assert(rgba_bytes.len == byte_count);
@@ -1326,9 +1503,10 @@ const Texture2D = struct {
         var texture = try Texture2D.create(
             vk_device,
             logical_device,
-            memory_properties,
+            device.memory_properties,
             width,
             height,
+            mip_levels,
             format,
         );
         errdefer texture.deinit(vk_device, logical_device);
@@ -1336,7 +1514,7 @@ const Texture2D = struct {
         var staging_buffer = try HostBuffer.init(
             vk_device,
             logical_device,
-            memory_properties,
+            device.memory_properties,
             size_bytes,
             .{ .transfer_src = true },
             .prefer_host_local,
@@ -1347,7 +1525,7 @@ const Texture2D = struct {
 
         const command_pool = try vk_device.createCommandPool(logical_device, &.{
             .flags = .{ .transient = true },
-            .queue_family_index = graphics_queue_family,
+            .queue_family_index = device.selected_device.graphics_queue_family,
         }, null);
         defer vk_device.destroyCommandPool(logical_device, command_pool, null);
 
@@ -1366,8 +1544,9 @@ const Texture2D = struct {
             .flags = .{ .one_time_submit = true },
         });
 
-        const to_transfer_barriers = [_]vk.ImageMemoryBarrier2{makeColorImageBarrier(
+        const mip0_to_transfer = [_]vk.ImageMemoryBarrier2{makeMipBarrier(
             texture.image,
+            0,
             .{
                 .source_stage_mask = .{},
                 .source_access_mask = .{},
@@ -1378,8 +1557,8 @@ const Texture2D = struct {
             },
         )};
         vk_device.cmdPipelineBarrier2(command_buffer, &.{
-            .image_memory_barrier_count = to_transfer_barriers.len,
-            .p_image_memory_barriers = &to_transfer_barriers,
+            .image_memory_barrier_count = mip0_to_transfer.len,
+            .p_image_memory_barriers = &mip0_to_transfer,
         });
 
         const copy_region = vk.BufferImageCopy{
@@ -1403,10 +1582,104 @@ const Texture2D = struct {
             &.{copy_region},
         );
 
-        const to_shader_barriers = [_]vk.ImageMemoryBarrier2{makeColorImageBarrier(
+        var mip_width: u32 = width;
+        var mip_height: u32 = height;
+        var mip_level: u32 = 1;
+        while (mip_level < mip_levels) : (mip_level += 1) {
+            const next_width: u32 = @max(1, mip_width >> 1);
+            const next_height: u32 = @max(1, mip_height >> 1);
+            const previous_write_stage: vk.PipelineStageFlags2 = if (mip_level == 1)
+                .{ .copy = true }
+            else
+                .{ .blit = true };
+
+            const pre_blit_barriers = [_]vk.ImageMemoryBarrier2{
+                makeMipBarrier(texture.image, mip_level - 1, .{
+                    .source_stage_mask = previous_write_stage,
+                    .source_access_mask = .{ .transfer_write = true },
+                    .target_stage_mask = .{ .blit = true },
+                    .target_access_mask = .{ .transfer_read = true },
+                    .old_layout = .transfer_dst_optimal,
+                    .new_layout = .transfer_src_optimal,
+                }),
+                makeMipBarrier(texture.image, mip_level, .{
+                    .source_stage_mask = .{},
+                    .source_access_mask = .{},
+                    .target_stage_mask = .{ .blit = true },
+                    .target_access_mask = .{ .transfer_write = true },
+                    .old_layout = .undefined,
+                    .new_layout = .transfer_dst_optimal,
+                }),
+            };
+            vk_device.cmdPipelineBarrier2(command_buffer, &.{
+                .image_memory_barrier_count = pre_blit_barriers.len,
+                .p_image_memory_barriers = &pre_blit_barriers,
+            });
+
+            const blit_region = vk.ImageBlit{
+                .src_subresource = .{
+                    .aspect_mask = .{ .color = true },
+                    .mip_level = mip_level - 1,
+                    .base_array_layer = 0,
+                    .layer_count = 1,
+                },
+                .src_offsets = .{
+                    .{ .x = 0, .y = 0, .z = 0 },
+                    .{ .x = @intCast(mip_width), .y = @intCast(mip_height), .z = 1 },
+                },
+                .dst_subresource = .{
+                    .aspect_mask = .{ .color = true },
+                    .mip_level = mip_level,
+                    .base_array_layer = 0,
+                    .layer_count = 1,
+                },
+                .dst_offsets = .{
+                    .{ .x = 0, .y = 0, .z = 0 },
+                    .{ .x = @intCast(next_width), .y = @intCast(next_height), .z = 1 },
+                },
+            };
+            vk_device.cmdBlitImage(
+                command_buffer,
+                texture.image,
+                .transfer_src_optimal,
+                texture.image,
+                .transfer_dst_optimal,
+                &.{blit_region},
+                .linear,
+            );
+
+            const previous_to_shader = [_]vk.ImageMemoryBarrier2{makeMipBarrier(
+                texture.image,
+                mip_level - 1,
+                .{
+                    .source_stage_mask = .{ .blit = true },
+                    .source_access_mask = .{ .transfer_read = true },
+                    .target_stage_mask = .{ .fragment_shader = true },
+                    .target_access_mask = .{ .shader_sampled_read = true },
+                    .old_layout = .transfer_src_optimal,
+                    .new_layout = .shader_read_only_optimal,
+                },
+            )};
+            vk_device.cmdPipelineBarrier2(command_buffer, &.{
+                .image_memory_barrier_count = previous_to_shader.len,
+                .p_image_memory_barriers = &previous_to_shader,
+            });
+
+            mip_width = next_width;
+            mip_height = next_height;
+        }
+        assert(mip_width == 1);
+        assert(mip_height == 1);
+
+        const last_write_stage: vk.PipelineStageFlags2 = if (mip_levels == 1)
+            .{ .copy = true }
+        else
+            .{ .blit = true };
+        const final_to_shader = [_]vk.ImageMemoryBarrier2{makeMipBarrier(
             texture.image,
+            mip_levels - 1,
             .{
-                .source_stage_mask = .{ .copy = true },
+                .source_stage_mask = last_write_stage,
                 .source_access_mask = .{ .transfer_write = true },
                 .target_stage_mask = .{ .fragment_shader = true },
                 .target_access_mask = .{ .shader_sampled_read = true },
@@ -1415,8 +1688,8 @@ const Texture2D = struct {
             },
         )};
         vk_device.cmdPipelineBarrier2(command_buffer, &.{
-            .image_memory_barrier_count = to_shader_barriers.len,
-            .p_image_memory_barriers = &to_shader_barriers,
+            .image_memory_barrier_count = final_to_shader.len,
+            .p_image_memory_barriers = &final_to_shader,
         });
 
         try vk_device.endCommandBuffer(command_buffer);
@@ -1429,7 +1702,7 @@ const Texture2D = struct {
             .command_buffer_info_count = command_buffer_infos.len,
             .p_command_buffer_infos = &command_buffer_infos,
         };
-        try vk_device.queueSubmit2(graphics_queue, &.{submit_info}, upload_fence);
+        try vk_device.queueSubmit2(device.graphics_queue, &.{submit_info}, upload_fence);
 
         const wait_result = try vk_device.waitForFences(
             logical_device,
@@ -1443,17 +1716,51 @@ const Texture2D = struct {
         return texture;
     }
 
+    /// Decodes a PNG stream straight to RGBA (no premultiply or BGRA swizzle) and uploads it to
+    /// GPU memory, releasing temporary CPU pixel storage before returning.
+    fn uploadFromPNGReader(
+        reader: *std.Io.Reader,
+        gpa: std.mem.Allocator,
+        arena: std.mem.Allocator,
+        device: *const Device,
+        label: []const u8,
+        format: vk.Format,
+    ) LoadPNGReaderError!Texture2D {
+        assert(label.len > 0);
+        assert(format == .r8g8b8a8_srgb or format == .r8g8b8a8_unorm);
+
+        var diagnostic: ?[]const u8 = null;
+        const image = fr.png.parse(
+            reader,
+            arena,
+            gpa,
+            &diagnostic,
+            .{ .flip_vertical_on_load = false, .requested_channels = 4 },
+        ) catch |err| {
+            if (diagnostic) |message| {
+                std.log.err("Failed to decode PNG {s}: {s}", .{ label, message });
+            }
+            return err;
+        };
+        defer gpa.free(image.data);
+
+        assert(image.channels == 4);
+        if (image.width == 0 or image.height == 0 or
+            image.width > dimension_max or image.height > dimension_max)
+        {
+            return error.InvalidTextureDimensions;
+        }
+
+        return uploadFromRGBA(device, image.width, image.height, format, image.data, label);
+    }
+
     /// Decodes a PNG file straight to RGBA (no premultiply or BGRA swizzle) and uploads it to
     /// GPU memory, releasing temporary CPU pixel storage before returning.
     fn uploadFromPNGFile(
         io: std.Io,
         gpa: std.mem.Allocator,
         arena: std.mem.Allocator,
-        vk_device: vk.DeviceWrapper,
-        logical_device: vk.Device,
-        graphics_queue: vk.Queue,
-        graphics_queue_family: u32,
-        memory_properties: vk.PhysicalDeviceMemoryProperties,
+        device: *const Device,
         file_path: []const u8,
         format: vk.Format,
     ) LoadPNGError!Texture2D {
@@ -1486,18 +1793,7 @@ const Texture2D = struct {
             return error.InvalidTextureDimensions;
         }
 
-        return uploadFromRGBA(
-            vk_device,
-            logical_device,
-            graphics_queue,
-            graphics_queue_family,
-            memory_properties,
-            image.width,
-            image.height,
-            format,
-            image.data,
-            file_path,
-        );
+        return uploadFromRGBA(device, image.width, image.height, format, image.data, file_path);
     }
 
     fn deinit(
@@ -1523,13 +1819,22 @@ const Texture2D = struct {
         assert(self.image != .null);
         assert(self.width > 0);
         assert(self.height > 0);
+        assert(self.mip_levels > 0);
 
         const size_bytes: vk.DeviceSize =
             @as(vk.DeviceSize, self.width) * self.height * bytes_per_pixel;
         const size_kib = @divCeil(size_bytes, 1024);
         std.log.info(
-            "Texture {s}: {d}x{d} ({t}, {d} KiB, memory_type={d})",
-            .{ label, self.width, self.height, self.format, size_kib, self.memory_type_index },
+            "Texture {s}: {d}x{d} ({t}, mips={d}, base={d} KiB, memory_type={d})",
+            .{
+                label,
+                self.width,
+                self.height,
+                self.format,
+                self.mip_levels,
+                size_kib,
+                self.memory_type_index,
+            },
         );
     }
 };
@@ -1537,31 +1842,43 @@ const Texture2D = struct {
 const MaterialSampler = struct {
     handle: vk.Sampler = .null,
 
+    const preferred_anisotropy_max: f32 = 8.0;
     const InitError = vk.DeviceWrapper.CreateSamplerError;
 
-    /// Creates a linear-filtering repeat-wrapping 3D material sampler.
-    fn init(
-        vk_device: vk.DeviceWrapper,
-        logical_device: vk.Device,
-    ) InitError!MaterialSampler {
-        const handle = try vk_device.createSampler(logical_device, &.{
+    /// Creates a trilinear repeat-wrapping 3D material sampler with up to 8x anisotropy when
+    /// enabled on the device.
+    fn init(device: *const Device) InitError!MaterialSampler {
+        const use_anisotropy = device.selected_device.supports_sampler_anisotropy;
+        const device_limit = device.selected_device.properties.limits.max_sampler_anisotropy;
+        const max_anisotropy: f32 = if (use_anisotropy)
+            @min(preferred_anisotropy_max, device_limit)
+        else
+            1.0;
+        assert(std.math.isFinite(max_anisotropy));
+        assert(max_anisotropy >= 1.0);
+
+        const handle = try device.vk_device.createSampler(device.logical_device, &.{
             .mag_filter = .linear,
             .min_filter = .linear,
-            .mipmap_mode = .nearest,
+            .mipmap_mode = .linear,
             .address_mode_u = .repeat,
             .address_mode_v = .repeat,
             .address_mode_w = .repeat,
             .mip_lod_bias = 0.0,
-            .anisotropy_enable = .false,
-            .max_anisotropy = 1.0,
+            .anisotropy_enable = if (use_anisotropy) .true else .false,
+            .max_anisotropy = max_anisotropy,
             .compare_enable = .false,
             .compare_op = .always,
             .min_lod = 0.0,
-            .max_lod = 0.0,
+            .max_lod = vk.LOD_CLAMP_NONE,
             .border_color = .int_opaque_black,
             .unnormalized_coordinates = .false,
         }, null);
         assert(handle != .null);
+        std.log.info(
+            "Material sampler: trilinear repeat, anisotropy={} ({d:.1}x)",
+            .{ use_anisotropy, max_anisotropy },
+        );
         return .{ .handle = handle };
     }
 
@@ -1580,6 +1897,7 @@ const MaterialSampler = struct {
 const SceneTextures = struct {
     white_srgb: Texture2D = .{},
     white_unorm: Texture2D = .{},
+    flat_normal_unorm: Texture2D = .{},
     paving_srgb: Texture2D = .{},
     cobblestone_srgb: Texture2D = .{},
     sampler: MaterialSampler = .{},
@@ -1589,20 +1907,15 @@ const SceneTextures = struct {
     fn init(
         io: std.Io,
         gpa: std.mem.Allocator,
-        vk_device: vk.DeviceWrapper,
-        logical_device: vk.Device,
-        graphics_queue: vk.Queue,
-        graphics_queue_family: u32,
-        memory_properties: vk.PhysicalDeviceMemoryProperties,
+        device: *const Device,
     ) InitError!SceneTextures {
+        const vk_device = device.vk_device;
+        const logical_device = device.logical_device;
         const white_rgba = [_]u8{ 255, 255, 255, 255 };
+        const flat_normal_rgba = [_]u8{ 128, 128, 255, 255 };
 
         var white_srgb = try Texture2D.uploadFromRGBA(
-            vk_device,
-            logical_device,
-            graphics_queue,
-            graphics_queue_family,
-            memory_properties,
+            device,
             1,
             1,
             .r8g8b8a8_srgb,
@@ -1612,11 +1925,7 @@ const SceneTextures = struct {
         errdefer white_srgb.deinit(vk_device, logical_device);
 
         var white_unorm = try Texture2D.uploadFromRGBA(
-            vk_device,
-            logical_device,
-            graphics_queue,
-            graphics_queue_family,
-            memory_properties,
+            device,
             1,
             1,
             .r8g8b8a8_unorm,
@@ -1624,6 +1933,16 @@ const SceneTextures = struct {
             "builtin:white_1x1_unorm",
         );
         errdefer white_unorm.deinit(vk_device, logical_device);
+
+        var flat_normal_unorm = try Texture2D.uploadFromRGBA(
+            device,
+            1,
+            1,
+            .r8g8b8a8_unorm,
+            &flat_normal_rgba,
+            "builtin:flat_normal_1x1_unorm",
+        );
+        errdefer flat_normal_unorm.deinit(vk_device, logical_device);
 
         // Scratch arena lives only for startup PNG decoding; steady-state frames never allocate.
         var png_scratch_arena = std.heap.ArenaAllocator.init(gpa);
@@ -1633,11 +1952,7 @@ const SceneTextures = struct {
             io,
             gpa,
             png_scratch_arena.allocator(),
-            vk_device,
-            logical_device,
-            graphics_queue,
-            graphics_queue_family,
-            memory_properties,
+            device,
             "assets/textures/paving2.png",
             .r8g8b8a8_srgb,
         );
@@ -1649,26 +1964,24 @@ const SceneTextures = struct {
             io,
             gpa,
             png_scratch_arena.allocator(),
-            vk_device,
-            logical_device,
-            graphics_queue,
-            graphics_queue_family,
-            memory_properties,
+            device,
             "assets/textures/cobblestone.png",
             .r8g8b8a8_srgb,
         );
         errdefer cobblestone_srgb.deinit(vk_device, logical_device);
 
-        const sampler = try MaterialSampler.init(vk_device, logical_device);
+        const sampler = try MaterialSampler.init(device);
 
         assert(white_srgb.view != .null);
         assert(white_unorm.view != .null);
+        assert(flat_normal_unorm.view != .null);
         assert(paving_srgb.view != .null);
         assert(cobblestone_srgb.view != .null);
         assert(sampler.handle != .null);
         return .{
             .white_srgb = white_srgb,
             .white_unorm = white_unorm,
+            .flat_normal_unorm = flat_normal_unorm,
             .paving_srgb = paving_srgb,
             .cobblestone_srgb = cobblestone_srgb,
             .sampler = sampler,
@@ -1686,6 +1999,7 @@ const SceneTextures = struct {
         self.sampler.deinit(vk_device, logical_device);
         self.cobblestone_srgb.deinit(vk_device, logical_device);
         self.paving_srgb.deinit(vk_device, logical_device);
+        self.flat_normal_unorm.deinit(vk_device, logical_device);
         self.white_unorm.deinit(vk_device, logical_device);
         self.white_srgb.deinit(vk_device, logical_device);
         self.* = .{};
@@ -1797,13 +2111,13 @@ const MeshRange = struct {
 };
 
 const MeshBuilder = struct {
-    vertices: [vertex_count_max]Vertex3D = undefined,
-    indices: [index_count_max]u32 = undefined,
+    vertices: []Vertex3D = &.{},
+    indices: []u32 = &.{},
     vertex_count: u32 = 0,
     index_count: u32 = 0,
 
-    const vertex_count_max: u32 = 256;
-    const index_count_max: u32 = 512;
+    const vertex_count_max: u32 = 65_536;
+    const index_count_max: u32 = 262_144;
 
     const AppendError = error{
         MeshBufferCapacityExceeded,
@@ -1811,11 +2125,32 @@ const MeshBuilder = struct {
         IndexOutOfBounds,
     };
 
+    fn init(gpa: std.mem.Allocator) std.mem.Allocator.Error!MeshBuilder {
+        const vertices = try gpa.alloc(Vertex3D, @as(usize, vertex_count_max));
+        errdefer gpa.free(vertices);
+
+        const indices = try gpa.alloc(u32, @as(usize, index_count_max));
+        return .{
+            .vertices = vertices,
+            .indices = indices,
+        };
+    }
+
+    fn deinit(self: *MeshBuilder, gpa: std.mem.Allocator) void {
+        assert(self.vertices.len == vertex_count_max);
+        assert(self.indices.len == index_count_max);
+        gpa.free(self.indices);
+        gpa.free(self.vertices);
+        self.* = .{};
+    }
+
     fn appendMesh(
         self: *MeshBuilder,
         mesh_vertices: []const Vertex3D,
         mesh_indices: []const u32,
     ) AppendError!MeshRange {
+        assert(self.vertices.len == vertex_count_max);
+        assert(self.indices.len == index_count_max);
         assert(mesh_vertices.len > 0);
         assert(mesh_indices.len > 0);
         assert(mesh_indices.len % 3 == 0);
@@ -1839,6 +2174,7 @@ const MeshBuilder = struct {
             for (vertex.position) |component| assert(std.math.isFinite(component));
             for (vertex.normal) |component| assert(std.math.isFinite(component));
             for (vertex.uv) |component| assert(std.math.isFinite(component));
+            for (vertex.tangent) |component| assert(std.math.isFinite(component));
         }
         for (mesh_indices) |index| {
             if (index >= append_vertex_count) return error.IndexOutOfBounds;
@@ -1870,6 +2206,630 @@ const MeshBuilder = struct {
         return self.indices[0..@as(usize, self.index_count)];
     }
 };
+
+const GLBPrimitiveDraw = struct {
+    mesh: MeshRange,
+    base_color_factor: [4]f32,
+    roughness_factor: f32,
+    metallic_factor: f32,
+    normal_scale: f32,
+    base_color_texture_index: ?u32,
+    orm_texture_index: ?u32,
+    normal_texture_index: ?u32,
+};
+
+const GLBModel = struct {
+    primitives: [primitive_count_max]GLBPrimitiveDraw = undefined,
+    textures: [texture_count_max]Texture2D = undefined,
+    primitive_count: u32 = 0,
+    texture_count: u32 = 0,
+
+    const primitive_count_max: u32 = 32;
+    const texture_count_max: u32 = 16;
+
+    const TextureKey = struct {
+        image_index: u32,
+        format: vk.Format,
+    };
+
+    const LoadError =
+        error{
+            EmptyGLBModel,
+            DegenerateGLBModel,
+            GLBPrimitiveLimitExceeded,
+            GLBTextureLimitExceeded,
+            UnsupportedGLBImageFormat,
+            NonFiniteGLBVertex,
+            GLBNormalMapMissingTangents,
+        } ||
+        std.Io.File.OpenError ||
+        fr.glb.Error ||
+        MeshBuilder.AppendError ||
+        Texture2D.LoadPNGReaderError;
+
+    /// Loads a self-contained `.glb` file, bakes scene node transforms centered and normalized to
+    /// unit maximum extent into `mesh_builder`, and uploads referenced base-color (sRGB) and
+    /// metallic-roughness (UNORM) embedded PNGs directly via `Document.imageReader`.
+    fn loadFromFile(
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        glb_arena: *std.heap.ArenaAllocator,
+        png_arena: *std.heap.ArenaAllocator,
+        device: *const Device,
+        mesh_builder: *MeshBuilder,
+        file_path: []const u8,
+    ) LoadError!GLBModel {
+        assert(file_path.len > 0);
+
+        const file = try std.Io.Dir.cwd().openFile(io, file_path, .{});
+        defer file.close(io);
+
+        _ = glb_arena.reset(.retain_capacity);
+        const scratch = glb_arena.allocator();
+
+        var diagnostic: ?[]const u8 = null;
+        errdefer if (diagnostic) |message| {
+            std.log.err("Failed to load GLB {s}: {s}", .{ file_path, message });
+        };
+        const document = try fr.glb.fromFile(
+            file,
+            io,
+            scratch,
+            &diagnostic,
+            .default,
+        );
+
+        const bounds = (try document.sceneAABB(null, &diagnostic)) orelse {
+            return error.EmptyGLBModel;
+        };
+        const center = [3]f32{
+            (bounds.min[0] + bounds.max[0]) * 0.5,
+            (bounds.min[1] + bounds.max[1]) * 0.5,
+            (bounds.min[2] + bounds.max[2]) * 0.5,
+        };
+        const extent_x = bounds.max[0] - bounds.min[0];
+        const extent_y = bounds.max[1] - bounds.min[1];
+        const extent_z = bounds.max[2] - bounds.min[2];
+        const extent_max = @max(extent_x, @max(extent_y, extent_z));
+        if (!std.math.isFinite(extent_max) or extent_max <= 1e-6) {
+            return error.DegenerateGLBModel;
+        }
+        const normalize_scale = 1.0 / extent_max;
+        assert(std.math.isFinite(normalize_scale));
+
+        var model: GLBModel = .{};
+        errdefer model.deinit(device.vk_device, device.logical_device);
+
+        const warned_materials = try scratch.alloc(bool, document.materials.len);
+        @memset(warned_materials, false);
+
+        var texture_keys: [texture_count_max]TextureKey = undefined;
+        var total_vertices: u32 = 0;
+        var total_indices: u32 = 0;
+
+        var walker = document.sceneWalker(null);
+        while (try walker.next(&diagnostic)) |visited| {
+            const node = document.nodes[@as(usize, visited.node_index)];
+            const mesh_index = node.mesh orelse continue;
+            const mesh = document.meshes[@as(usize, mesh_index)];
+
+            for (mesh.primitives) |primitive| {
+                if (primitive.mode != .triangles) {
+                    std.log.warn(
+                        "Skipping non-triangle primitive ({t}) in {s}",
+                        .{ primitive.mode, file_path },
+                    );
+                    continue;
+                }
+                if (model.primitive_count >= primitive_count_max) {
+                    return error.GLBPrimitiveLimitExceeded;
+                }
+
+                const attributes = primitive.attributes;
+                // Normal maps are baked against the exporter's MikkTSpace tangents; tangents
+                // rebuilt here would not match them, so require the exported TANGENT attribute.
+                if (attributes.tangent == null and primitiveHasNormalMap(&document, primitive)) {
+                    std.log.err(
+                        "GLB {s}: primitive uses a normalTexture but has no TANGENT attribute; " ++
+                            "re-export with tangents enabled",
+                        .{file_path},
+                    );
+                    return error.GLBNormalMapMissingTangents;
+                }
+                const vertex_count = document.accessors[@as(usize, attributes.position)].count;
+                const vertices = try scratch.alloc(Vertex3D, @as(usize, vertex_count));
+
+                const fast_positions = document.accessorSlice(attributes.position, [3]f32);
+                const fast_normals = if (attributes.normal) |normal_index|
+                    document.accessorSlice(normal_index, [3]f32)
+                else
+                    null;
+                const fast_texcoords = if (attributes.texcoord_0) |uv_index|
+                    document.accessorSlice(uv_index, [2]f32)
+                else
+                    null;
+                const fast_tangents = if (attributes.tangent) |tangent_index|
+                    document.accessorSlice(tangent_index, [4]f32)
+                else
+                    null;
+
+                for (0..vertex_count) |vertex_index_usize| {
+                    const vertex_index: u32 = @intCast(vertex_index_usize);
+                    const local_position = if (fast_positions) |slice|
+                        slice[vertex_index_usize]
+                    else
+                        try document.readElement(
+                            attributes.position,
+                            [3]f32,
+                            vertex_index,
+                            &diagnostic,
+                        );
+                    const world_position = transformPointMatrix4(
+                        visited.world_matrix,
+                        local_position,
+                    );
+                    const normalized_position = [3]f32{
+                        (world_position[0] - center[0]) * normalize_scale,
+                        (world_position[1] - center[1]) * normalize_scale,
+                        (world_position[2] - center[2]) * normalize_scale,
+                    };
+                    for (normalized_position) |component| {
+                        if (!std.math.isFinite(component)) return error.NonFiniteGLBVertex;
+                    }
+
+                    const world_normal = if (fast_normals) |slice|
+                        fr.glb.transformNormal(visited.world_matrix, slice[vertex_index_usize])
+                    else if (attributes.normal) |normal_index| blk: {
+                        const local_normal = try document.readElement(
+                            normal_index,
+                            [3]f32,
+                            vertex_index,
+                            &diagnostic,
+                        );
+                        break :blk fr.glb.transformNormal(visited.world_matrix, local_normal);
+                    } else [3]f32{ 0.0, 0.0, 0.0 };
+
+                    const texcoord = if (fast_texcoords) |slice|
+                        slice[vertex_index_usize]
+                    else if (attributes.texcoord_0) |uv_index|
+                        try document.readElement(uv_index, [2]f32, vertex_index, &diagnostic)
+                    else
+                        [2]f32{ 0.0, 0.0 };
+
+                    const world_tangent = if (fast_tangents) |slice|
+                        transformTangentMatrix4(
+                            visited.world_matrix,
+                            world_normal,
+                            slice[vertex_index_usize],
+                            visited.is_mirrored,
+                        )
+                    else if (attributes.tangent) |tangent_index| blk: {
+                        const local_tangent = try document.readElement(
+                            tangent_index,
+                            [4]f32,
+                            vertex_index,
+                            &diagnostic,
+                        );
+                        break :blk transformTangentMatrix4(
+                            visited.world_matrix,
+                            world_normal,
+                            local_tangent,
+                            visited.is_mirrored,
+                        );
+                    } else [4]f32{ 0.0, 0.0, 0.0, 1.0 }; // No normal map: the shader skips it.
+
+                    vertices[vertex_index_usize] = .{
+                        .position = normalized_position,
+                        .normal = world_normal,
+                        .uv = texcoord,
+                        .tangent = world_tangent,
+                    };
+                }
+
+                const indices = if (primitive.indices) |indices_accessor_index| blk: {
+                    const index_count =
+                        document.accessors[@as(usize, indices_accessor_index)].count;
+                    const buffer = try scratch.alloc(u32, @as(usize, index_count));
+                    var index_writer = std.Io.Writer.fixed(std.mem.sliceAsBytes(buffer));
+                    try document.writeIndicesU32(
+                        indices_accessor_index,
+                        vertex_count,
+                        &index_writer,
+                        &diagnostic,
+                    );
+                    assert(index_writer.buffered().len == buffer.len * @sizeOf(u32));
+                    break :blk buffer;
+                } else blk: {
+                    const buffer = try scratch.alloc(u32, @as(usize, vertex_count));
+                    for (buffer, 0..) |*slot, index| slot.* = @intCast(index);
+                    break :blk buffer;
+                };
+
+                if (visited.is_mirrored) {
+                    var triangle_start: usize = 0;
+                    while (triangle_start + 2 < indices.len) : (triangle_start += 3) {
+                        std.mem.swap(
+                            u32,
+                            &indices[triangle_start + 1],
+                            &indices[triangle_start + 2],
+                        );
+                    }
+                }
+
+                if (attributes.normal == null) {
+                    synthesizeSmoothNormals(vertices, indices);
+                }
+
+                const mesh_range = try mesh_builder.appendMesh(vertices, indices);
+                total_vertices += vertex_count;
+                total_indices += @intCast(indices.len);
+
+                var base_color_factor = [4]f32{ 1.0, 1.0, 1.0, 1.0 };
+                var roughness_factor: f32 = 1.0;
+                var metallic_factor: f32 = 1.0;
+                var normal_scale: f32 = 0.0;
+                var base_color_texture_index: ?u32 = null;
+                var orm_texture_index: ?u32 = null;
+                var normal_texture_index: ?u32 = null;
+
+                if (primitive.material) |material_index| {
+                    const material = document.materials[@as(usize, material_index)];
+                    if (!warned_materials[@as(usize, material_index)]) {
+                        warnUnsupportedMaterialFeatures(file_path, &document, material);
+                        warned_materials[@as(usize, material_index)] = true;
+                    }
+                    const pbr = material.pbr_metallic_roughness;
+                    base_color_factor = pbr.base_color_factor;
+                    roughness_factor = pbr.roughness_factor;
+                    metallic_factor = pbr.metallic_factor;
+
+                    if (pbr.base_color_texture) |texture_ref| {
+                        if (document.textures[@as(usize, texture_ref.index)].source) |image_index| {
+                            base_color_texture_index = try model.getOrUploadTexture(
+                                &texture_keys,
+                                &document,
+                                image_index,
+                                .r8g8b8a8_srgb,
+                                gpa,
+                                png_arena,
+                                device,
+                                file_path,
+                            );
+                        }
+                    }
+                    if (pbr.metallic_roughness_texture) |texture_ref| {
+                        if (document.textures[@as(usize, texture_ref.index)].source) |image_index| {
+                            orm_texture_index = try model.getOrUploadTexture(
+                                &texture_keys,
+                                &document,
+                                image_index,
+                                .r8g8b8a8_unorm,
+                                gpa,
+                                png_arena,
+                                device,
+                                file_path,
+                            );
+                        }
+                    }
+                    if (material.normal_texture) |normal_ref| {
+                        if (document.textures[@as(usize, normal_ref.index)].source) |image_index| {
+                            normal_texture_index = try model.getOrUploadTexture(
+                                &texture_keys,
+                                &document,
+                                image_index,
+                                .r8g8b8a8_unorm,
+                                gpa,
+                                png_arena,
+                                device,
+                                file_path,
+                            );
+                            normal_scale = normal_ref.scale;
+                        }
+                    }
+                }
+
+                model.primitives[@as(usize, model.primitive_count)] = .{
+                    .mesh = mesh_range,
+                    .base_color_factor = base_color_factor,
+                    .roughness_factor = roughness_factor,
+                    .metallic_factor = metallic_factor,
+                    .normal_scale = normal_scale,
+                    .base_color_texture_index = base_color_texture_index,
+                    .orm_texture_index = orm_texture_index,
+                    .normal_texture_index = normal_texture_index,
+                };
+                model.primitive_count += 1;
+            }
+        }
+
+        if (model.primitive_count == 0) return error.EmptyGLBModel;
+
+        std.log.info(
+            "Loaded GLB {s}: {d} primitive(s), {d} vertices, {d} indices, {d} texture(s), " ++
+                "extent=({d:.3}, {d:.3}, {d:.3})",
+            .{
+                file_path,
+                model.primitive_count,
+                total_vertices,
+                total_indices,
+                model.texture_count,
+                extent_x,
+                extent_y,
+                extent_z,
+            },
+        );
+        return model;
+    }
+
+    fn getOrUploadTexture(
+        self: *GLBModel,
+        texture_keys: *[texture_count_max]TextureKey,
+        document: *const fr.glb.Document,
+        image_index: u32,
+        format: vk.Format,
+        gpa: std.mem.Allocator,
+        png_arena: *std.heap.ArenaAllocator,
+        device: *const Device,
+        file_path: []const u8,
+    ) LoadError!u32 {
+        assert(image_index < document.images.len);
+        assert(self.texture_count <= texture_count_max);
+
+        for (0..self.texture_count) |slot_usize| {
+            const key = texture_keys[slot_usize];
+            if (key.image_index == image_index and key.format == format) {
+                return @intCast(slot_usize);
+            }
+        }
+        if (self.texture_count >= texture_count_max) {
+            return error.GLBTextureLimitExceeded;
+        }
+        if (document.images[@as(usize, image_index)].mime_type != .png) {
+            return error.UnsupportedGLBImageFormat;
+        }
+
+        _ = png_arena.reset(.retain_capacity);
+        var label_buffer: [256]u8 = undefined;
+        var label_writer = std.Io.Writer.fixed(&label_buffer);
+        label_writer.print("{s}#image[{d}]", .{ file_path, image_index }) catch {};
+        const label = if (label_writer.buffered().len > 0) label_writer.buffered() else file_path;
+
+        var image_reader = document.imageReader(image_index);
+        const texture = try Texture2D.uploadFromPNGReader(
+            &image_reader,
+            gpa,
+            png_arena.allocator(),
+            device,
+            label,
+            format,
+        );
+        const slot = self.texture_count;
+        self.textures[@as(usize, slot)] = texture;
+        texture_keys[@as(usize, slot)] = .{ .image_index = image_index, .format = format };
+        self.texture_count += 1;
+        return slot;
+    }
+
+    /// True when `primitive` will bind a glTF normal map, matching the upload rule in
+    /// `loadFromFile` (a `normalTexture` whose texture has an image `source`).
+    fn primitiveHasNormalMap(document: *const fr.glb.Document, primitive: fr.glb.Primitive) bool {
+        const material_index = primitive.material orelse return false;
+        assert(material_index < document.materials.len);
+        const material = document.materials[@as(usize, material_index)];
+        const normal_ref = material.normal_texture orelse return false;
+        assert(normal_ref.index < document.textures.len);
+        return document.textures[@as(usize, normal_ref.index)].source != null;
+    }
+
+    fn warnUnsupportedMaterialFeatures(
+        file_path: []const u8,
+        document: *const fr.glb.Document,
+        material: fr.glb.Material,
+    ) void {
+        const material_name = material.name orelse "<unnamed>";
+        const pbr = material.pbr_metallic_roughness;
+        if (pbr.base_color_texture) |texture_ref| {
+            warnUnsupportedTextureRef(
+                file_path,
+                material_name,
+                "baseColorTexture",
+                document,
+                texture_ref,
+            );
+        }
+        if (pbr.metallic_roughness_texture) |texture_ref| {
+            warnUnsupportedTextureRef(
+                file_path,
+                material_name,
+                "metallicRoughnessTexture",
+                document,
+                texture_ref,
+            );
+        }
+        if (material.normal_texture) |normal_ref| {
+            warnUnsupportedTextureRef(
+                file_path,
+                material_name,
+                "normalTexture",
+                document,
+                .{ .index = normal_ref.index, .texcoord = normal_ref.texcoord },
+            );
+        }
+        if (material.occlusion_texture != null) {
+            std.log.warn(
+                "GLB {s} material '{s}': occlusionTexture is not yet supported and will be ignored",
+                .{ file_path, material_name },
+            );
+        }
+        const has_emissive_factor = material.emissive_factor[0] != 0.0 or
+            material.emissive_factor[1] != 0.0 or
+            material.emissive_factor[2] != 0.0;
+        if (material.emissive_texture != null or has_emissive_factor) {
+            std.log.warn(
+                "GLB {s} material '{s}': emissive map/factor is not yet supported " ++
+                    "and will be ignored",
+                .{ file_path, material_name },
+            );
+        }
+        if (material.alpha_mode != .@"opaque") {
+            std.log.warn(
+                "GLB {s} material '{s}': alphaMode {t} is not yet supported (rendered opaque)",
+                .{ file_path, material_name, material.alpha_mode },
+            );
+        }
+        if (material.double_sided) {
+            std.log.warn(
+                "GLB {s} material '{s}': doubleSided is not yet supported (back-face culled)",
+                .{ file_path, material_name },
+            );
+        }
+    }
+
+    fn warnUnsupportedTextureRef(
+        file_path: []const u8,
+        material_name: []const u8,
+        slot_name: []const u8,
+        document: *const fr.glb.Document,
+        texture_ref: fr.glb.TextureRef,
+    ) void {
+        if (texture_ref.texcoord != 0) {
+            std.log.warn(
+                "GLB {s} material '{s}' {s}: texCoord {d} is not supported; sampling UV set 0",
+                .{ file_path, material_name, slot_name, texture_ref.texcoord },
+            );
+        }
+        const texture = document.textures[@as(usize, texture_ref.index)];
+        const sampler_index = texture.sampler orelse return;
+        const sampler = document.samplers[@as(usize, sampler_index)];
+        const mag_matches = sampler.mag_filter == null or sampler.mag_filter.? == .linear;
+        const min_matches = sampler.min_filter == null or
+            sampler.min_filter.? == .linear or
+            sampler.min_filter.? == .linear_mipmap_linear or
+            sampler.min_filter.? == .linear_mipmap_nearest;
+        const wrap_matches = sampler.wrap_s == .repeat and sampler.wrap_t == .repeat;
+        if (!(mag_matches and min_matches and wrap_matches)) {
+            std.log.warn(
+                "GLB {s} material '{s}' {s}: sampler (mag={?t}, min={?t}, wrapS={t}, wrapT={t}) " ++
+                    "ignored; using shared trilinear/repeat sampler",
+                .{
+                    file_path,
+                    material_name,
+                    slot_name,
+                    sampler.mag_filter,
+                    sampler.min_filter,
+                    sampler.wrap_s,
+                    sampler.wrap_t,
+                },
+            );
+        }
+    }
+
+    fn primitiveSlice(self: *const GLBModel) []const GLBPrimitiveDraw {
+        assert(self.primitive_count <= primitive_count_max);
+        return self.primitives[0..@as(usize, self.primitive_count)];
+    }
+
+    fn deinit(
+        self: *GLBModel,
+        vk_device: vk.DeviceWrapper,
+        logical_device: vk.Device,
+    ) void {
+        assert(self.texture_count <= texture_count_max);
+
+        var texture_index = self.texture_count;
+        while (texture_index > 0) {
+            texture_index -= 1;
+            self.textures[@as(usize, texture_index)].deinit(vk_device, logical_device);
+        }
+        self.* = .{};
+        assert(self.texture_count == 0);
+        assert(self.primitive_count == 0);
+    }
+};
+
+fn transformPointMatrix4(matrix: [16]f32, point: [3]f32) [3]f32 {
+    return .{
+        matrix[0] * point[0] + matrix[4] * point[1] + matrix[8] * point[2] + matrix[12],
+        matrix[1] * point[0] + matrix[5] * point[1] + matrix[9] * point[2] + matrix[13],
+        matrix[2] * point[0] + matrix[6] * point[1] + matrix[10] * point[2] + matrix[14],
+    };
+}
+
+/// Transforms a glTF tangent direction by the upper 3x3 of `matrix`, Gram-Schmidt orthogonalizes
+/// it against `world_normal`, and flips handedness `w` when `is_mirrored` reflects the frame.
+/// A tangent that collapses (parallel to the normal or degenerate) becomes zero, so the shader
+/// leaves the surface unperturbed instead of applying the normal map in an arbitrary frame.
+fn transformTangentMatrix4(
+    matrix: [16]f32,
+    world_normal: [3]f32,
+    local_tangent: [4]f32,
+    is_mirrored: bool,
+) [4]f32 {
+    const raw = [3]f32{
+        matrix[0] * local_tangent[0] + matrix[4] * local_tangent[1] + matrix[8] * local_tangent[2],
+        matrix[1] * local_tangent[0] + matrix[5] * local_tangent[1] + matrix[9] * local_tangent[2],
+        matrix[2] * local_tangent[0] + matrix[6] * local_tangent[1] + matrix[10] * local_tangent[2],
+    };
+    const dot_normal =
+        raw[0] * world_normal[0] + raw[1] * world_normal[1] + raw[2] * world_normal[2];
+    const orthogonal = [3]f32{
+        raw[0] - world_normal[0] * dot_normal,
+        raw[1] - world_normal[1] * dot_normal,
+        raw[2] - world_normal[2] * dot_normal,
+    };
+    const length_sq =
+        orthogonal[0] * orthogonal[0] +
+        orthogonal[1] * orthogonal[1] +
+        orthogonal[2] * orthogonal[2];
+    const raw_sign: f32 = if (local_tangent[3] < 0.0) -1.0 else 1.0;
+    const handedness: f32 = if (is_mirrored) -raw_sign else raw_sign;
+    if (length_sq <= 1e-20 or !std.math.isFinite(length_sq)) {
+        return .{ 0.0, 0.0, 0.0, handedness };
+    }
+    const inverse_length = 1.0 / @sqrt(length_sq);
+    return .{
+        orthogonal[0] * inverse_length,
+        orthogonal[1] * inverse_length,
+        orthogonal[2] * inverse_length,
+        handedness,
+    };
+}
+
+fn synthesizeSmoothNormals(vertices: []Vertex3D, indices: []const u32) void {
+    assert(indices.len % 3 == 0);
+
+    var triangle_start: usize = 0;
+    while (triangle_start + 2 < indices.len) : (triangle_start += 3) {
+        const index_a: usize = @intCast(indices[triangle_start]);
+        const index_b: usize = @intCast(indices[triangle_start + 1]);
+        const index_c: usize = @intCast(indices[triangle_start + 2]);
+        const face_normal = fr.glb.computeFlatNormal(
+            vertices[index_a].position,
+            vertices[index_b].position,
+            vertices[index_c].position,
+        );
+        for ([_]usize{ index_a, index_b, index_c }) |vertex_index| {
+            vertices[vertex_index].normal[0] += face_normal[0];
+            vertices[vertex_index].normal[1] += face_normal[1];
+            vertices[vertex_index].normal[2] += face_normal[2];
+        }
+    }
+    for (vertices) |*vertex| {
+        const normal = vertex.normal;
+        const length_sq =
+            normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2];
+        if (length_sq <= 1e-20 or !std.math.isFinite(length_sq)) {
+            vertex.normal = .{ 0.0, 1.0, 0.0 };
+        } else {
+            const inverse_length = 1.0 / @sqrt(length_sq);
+            vertex.normal = .{
+                normal[0] * inverse_length,
+                normal[1] * inverse_length,
+                normal[2] * inverse_length,
+            };
+        }
+    }
+}
 
 const MeshBuffer = struct {
     vertex_buffer: DeviceBuffer = .{},
@@ -2045,11 +3005,17 @@ fn makeQuadFace(
     uv_u: f32,
     uv_v: f32,
 ) [4]Vertex3D {
+    const edge = Vec3.init(
+        corners[1][0] - corners[0][0],
+        corners[1][1] - corners[0][1],
+        corners[1][2] - corners[0][2],
+    ).normalize();
+    const tangent = [4]f32{ edge.x, edge.y, edge.z, 1.0 };
     return .{
-        .{ .position = corners[0], .normal = normal, .uv = .{ 0.0, uv_v } },
-        .{ .position = corners[1], .normal = normal, .uv = .{ uv_u, uv_v } },
-        .{ .position = corners[2], .normal = normal, .uv = .{ uv_u, 0.0 } },
-        .{ .position = corners[3], .normal = normal, .uv = .{ 0.0, 0.0 } },
+        .{ .position = corners[0], .normal = normal, .uv = .{ 0.0, uv_v }, .tangent = tangent },
+        .{ .position = corners[1], .normal = normal, .uv = .{ uv_u, uv_v }, .tangent = tangent },
+        .{ .position = corners[2], .normal = normal, .uv = .{ uv_u, 0.0 }, .tangent = tangent },
+        .{ .position = corners[3], .normal = normal, .uv = .{ 0.0, 0.0 }, .tangent = tangent },
     };
 }
 
@@ -2153,70 +3119,102 @@ const unit_pyramid_vertices = [_]Vertex3D{
         .position = .{ -0.5, -0.5, 0.5 },
         .normal = .{ 0.0, pyramid_slope_y, pyramid_slope_xz },
         .uv = .{ 0.0, 1.0 },
+        .tangent = .{ 1.0, 0.0, 0.0, 1.0 },
     },
     .{
         .position = .{ 0.5, -0.5, 0.5 },
         .normal = .{ 0.0, pyramid_slope_y, pyramid_slope_xz },
         .uv = .{ 1.0, 1.0 },
+        .tangent = .{ 1.0, 0.0, 0.0, 1.0 },
     },
     .{
         .position = .{ 0.0, 0.5, 0.0 },
         .normal = .{ 0.0, pyramid_slope_y, pyramid_slope_xz },
         .uv = .{ 0.5, 0.0 },
+        .tangent = .{ 1.0, 0.0, 0.0, 1.0 },
     },
     // Right (+X slope)
     .{
         .position = .{ 0.5, -0.5, 0.5 },
         .normal = .{ pyramid_slope_xz, pyramid_slope_y, 0.0 },
         .uv = .{ 0.0, 1.0 },
+        .tangent = .{ 0.0, 0.0, -1.0, 1.0 },
     },
     .{
         .position = .{ 0.5, -0.5, -0.5 },
         .normal = .{ pyramid_slope_xz, pyramid_slope_y, 0.0 },
         .uv = .{ 1.0, 1.0 },
+        .tangent = .{ 0.0, 0.0, -1.0, 1.0 },
     },
     .{
         .position = .{ 0.0, 0.5, 0.0 },
         .normal = .{ pyramid_slope_xz, pyramid_slope_y, 0.0 },
         .uv = .{ 0.5, 0.0 },
+        .tangent = .{ 0.0, 0.0, -1.0, 1.0 },
     },
     // Back (-Z slope)
     .{
         .position = .{ 0.5, -0.5, -0.5 },
         .normal = .{ 0.0, pyramid_slope_y, -pyramid_slope_xz },
         .uv = .{ 0.0, 1.0 },
+        .tangent = .{ -1.0, 0.0, 0.0, 1.0 },
     },
     .{
         .position = .{ -0.5, -0.5, -0.5 },
         .normal = .{ 0.0, pyramid_slope_y, -pyramid_slope_xz },
         .uv = .{ 1.0, 1.0 },
+        .tangent = .{ -1.0, 0.0, 0.0, 1.0 },
     },
     .{
         .position = .{ 0.0, 0.5, 0.0 },
         .normal = .{ 0.0, pyramid_slope_y, -pyramid_slope_xz },
         .uv = .{ 0.5, 0.0 },
+        .tangent = .{ -1.0, 0.0, 0.0, 1.0 },
     },
     // Left (-X slope)
     .{
         .position = .{ -0.5, -0.5, -0.5 },
         .normal = .{ -pyramid_slope_xz, pyramid_slope_y, 0.0 },
         .uv = .{ 0.0, 1.0 },
+        .tangent = .{ 0.0, 0.0, 1.0, 1.0 },
     },
     .{
         .position = .{ -0.5, -0.5, 0.5 },
         .normal = .{ -pyramid_slope_xz, pyramid_slope_y, 0.0 },
         .uv = .{ 1.0, 1.0 },
+        .tangent = .{ 0.0, 0.0, 1.0, 1.0 },
     },
     .{
         .position = .{ 0.0, 0.5, 0.0 },
         .normal = .{ -pyramid_slope_xz, pyramid_slope_y, 0.0 },
         .uv = .{ 0.5, 0.0 },
+        .tangent = .{ 0.0, 0.0, 1.0, 1.0 },
     },
     // Base (-Y)
-    .{ .position = .{ -0.5, -0.5, -0.5 }, .normal = .{ 0.0, -1.0, 0.0 }, .uv = .{ 0.0, 1.0 } },
-    .{ .position = .{ 0.5, -0.5, -0.5 }, .normal = .{ 0.0, -1.0, 0.0 }, .uv = .{ 1.0, 1.0 } },
-    .{ .position = .{ 0.5, -0.5, 0.5 }, .normal = .{ 0.0, -1.0, 0.0 }, .uv = .{ 1.0, 0.0 } },
-    .{ .position = .{ -0.5, -0.5, 0.5 }, .normal = .{ 0.0, -1.0, 0.0 }, .uv = .{ 0.0, 0.0 } },
+    .{
+        .position = .{ -0.5, -0.5, -0.5 },
+        .normal = .{ 0.0, -1.0, 0.0 },
+        .uv = .{ 0.0, 1.0 },
+        .tangent = .{ 1.0, 0.0, 0.0, 1.0 },
+    },
+    .{
+        .position = .{ 0.5, -0.5, -0.5 },
+        .normal = .{ 0.0, -1.0, 0.0 },
+        .uv = .{ 1.0, 1.0 },
+        .tangent = .{ 1.0, 0.0, 0.0, 1.0 },
+    },
+    .{
+        .position = .{ 0.5, -0.5, 0.5 },
+        .normal = .{ 0.0, -1.0, 0.0 },
+        .uv = .{ 1.0, 0.0 },
+        .tangent = .{ 1.0, 0.0, 0.0, 1.0 },
+    },
+    .{
+        .position = .{ -0.5, -0.5, 0.5 },
+        .normal = .{ 0.0, -1.0, 0.0 },
+        .uv = .{ 0.0, 0.0 },
+        .tangent = .{ 1.0, 0.0, 0.0, 1.0 },
+    },
 };
 
 const unit_pyramid_indices = [_]u32{
@@ -2280,6 +3278,12 @@ const MeshPipeline = struct {
             },
             .{
                 .binding = 4,
+                .descriptor_type = .sampled_image,
+                .descriptor_count = 1,
+                .stage_flags = .{ .fragment = true },
+            },
+            .{
+                .binding = 5,
                 .descriptor_type = .sampler,
                 .descriptor_count = 1,
                 .stage_flags = .{ .fragment = true },
@@ -2345,6 +3349,12 @@ const MeshPipeline = struct {
                 .binding = 0,
                 .format = .r32g32_sfloat,
                 .offset = @offsetOf(Vertex3D, "uv"),
+            },
+            .{
+                .location = 3,
+                .binding = 0,
+                .format = .r32g32b32a32_sfloat,
+                .offset = @offsetOf(Vertex3D, "tangent"),
             },
         };
         const vertex_input_state = vk.PipelineVertexInputStateCreateInfo{
@@ -2967,7 +3977,7 @@ fn recordMeshCommands(
         .image_view = .null,
         .image_layout = .undefined,
     }};
-    // Push frame-wide descriptors (bindings 0, 1, 4) once; per-batch calls update only 2 and 3.
+    // Push frame-wide descriptors (bindings 0, 1, 5) once; per-batch calls update 2, 3, and 4.
     vk_device.cmdPushDescriptorSet(command_buffer, .graphics, mesh_pipeline.layout, 0, &.{
         .{
             .dst_set = .null,
@@ -2987,7 +3997,7 @@ fn recordMeshCommands(
         },
         .{
             .dst_set = .null,
-            .dst_binding = 4,
+            .dst_binding = 5,
             .dst_array_element = 0,
             .descriptor_count = 1,
             .descriptor_type = .sampler,
@@ -3014,6 +4024,7 @@ fn recordMeshCommands(
         assert(batch.instance_count <= instance_count - batch.first_instance);
         assert(batch.base_color_view != .null);
         assert(batch.orm_view != .null);
+        assert(batch.normal_view != .null);
 
         const base_color_infos = [_]vk.DescriptorImageInfo{.{
             .sampler = .null,
@@ -3023,6 +4034,11 @@ fn recordMeshCommands(
         const orm_infos = [_]vk.DescriptorImageInfo{.{
             .sampler = .null,
             .image_view = batch.orm_view,
+            .image_layout = .shader_read_only_optimal,
+        }};
+        const normal_infos = [_]vk.DescriptorImageInfo{.{
+            .sampler = .null,
+            .image_view = batch.normal_view,
             .image_layout = .shader_read_only_optimal,
         }};
         vk_device.cmdPushDescriptorSet(command_buffer, .graphics, mesh_pipeline.layout, 0, &.{
@@ -3041,6 +4057,14 @@ fn recordMeshCommands(
                 .descriptor_count = 1,
                 .descriptor_type = .sampled_image,
                 .p_image_info = &orm_infos,
+            },
+            .{
+                .dst_set = .null,
+                .dst_binding = 4,
+                .dst_array_element = 0,
+                .descriptor_count = 1,
+                .descriptor_type = .sampled_image,
+                .p_image_info = &normal_infos,
             },
         });
 

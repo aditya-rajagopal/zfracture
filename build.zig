@@ -149,6 +149,7 @@ pub fn build(b: *std.Build) !void {
         "src/software_renderer.zig",
         "src/wav.zig",
         "src/stdx/png.zig",
+        "src/stdx/glb.zig",
         "src/stdx/tracer.zig",
         "src/profiling.zig",
     }) |path| {
