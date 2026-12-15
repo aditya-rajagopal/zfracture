@@ -40,6 +40,15 @@ StructuredBuffer<GPUInstance> instances;
 [[vk::binding(1, 0)]]
 ConstantBuffer<FrameUniforms> frame;
 
+[[vk::binding(2, 0)]]
+Texture2D<float4> base_color_texture;
+
+[[vk::binding(3, 0)]]
+Texture2D<float4> orm_texture;
+
+[[vk::binding(4, 0)]]
+SamplerState material_sampler;
+
 struct VertexInput {
     [[vk::location(0)]] float3 position;
     [[vk::location(1)]] float3 normal;
@@ -118,15 +127,19 @@ float4 fragmentMain(VertexOutput input) : SV_Target {
     }
 
     if (frame.debug_view == 2) {
-        int2 cell = int2(floor(clamp(input.uv, 0.0, 0.9999) * 4.0));
+        int2 cell = int2(floor(input.uv * 4.0));
         float checker = float((cell.x + cell.y) & 1);
         float uv_shade = lerp(0.55, 1.0, checker);
         return float4(input.base_color.rgb * uv_shade, input.base_color.a);
     }
 
-    float3 albedo = input.base_color.rgb;
-    float roughness = clamp(input.roughness, 0.04, 1.0);
-    float metallic = saturate(input.metallic);
+    // glTF 2.0 metallic-roughness: base_color is sRGB-decoded by hardware; ORM is linear UNORM
+    // with G = roughness, B = metallic (R is reserved for ambient occlusion).
+    float4 base_color_sample = base_color_texture.Sample(material_sampler, input.uv);
+    float4 orm_sample = orm_texture.Sample(material_sampler, input.uv);
+    float3 albedo = input.base_color.rgb * base_color_sample.rgb;
+    float roughness = clamp(input.roughness * orm_sample.g, 0.04, 1.0);
+    float metallic = saturate(input.metallic * orm_sample.b);
 
     float3 view_dir = normalize(frame.camera_position - input.world_position);
     // `frame.to_light` is normalized once per frame on the CPU.
@@ -173,5 +186,8 @@ float4 fragmentMain(VertexOutput input) : SV_Target {
     // TODO(adi): Output linear HDR to an offscreen r16g16b16a16_sfloat target and apply
     // ACES/AgX tone-mapping so bright metal specular peaks (> 1.0) roll off cleanly instead of
     // hard-clipping and shifting hue on the sRGB swapchain.
-    return float4(direct + indirect_diffuse + indirect_specular, input.base_color.a);
+    return float4(
+        direct + indirect_diffuse + indirect_specular,
+        input.base_color.a * base_color_sample.a
+    );
 }

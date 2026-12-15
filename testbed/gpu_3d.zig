@@ -107,6 +107,7 @@ comptime {
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
+    const gpa = std.heap.page_allocator;
 
     var platform: fr.Platform = .empty;
     try platform.init(.{ .title = "GPU 3D testbed", .width = 1280, .height = 720 });
@@ -164,6 +165,7 @@ pub fn main(init: std.process.Init) !void {
 
     var mesh_builder: MeshBuilder = .{};
     const scene_meshes: SceneMeshes = .{
+        .tiled_floor = try mesh_builder.appendMesh(&tiled_floor_vertices, &unit_cube_indices),
         .cube = try mesh_builder.appendMesh(&unit_cube_vertices, &unit_cube_indices),
         .pyramid = try mesh_builder.appendMesh(&unit_pyramid_vertices, &unit_pyramid_indices),
     };
@@ -178,6 +180,17 @@ pub fn main(init: std.process.Init) !void {
     );
     defer mesh_buffer.deinit(vk_device, logical_device);
     mesh_buffer.logSummary();
+
+    var scene_textures = try SceneTextures.init(
+        io,
+        gpa,
+        vk_device,
+        logical_device,
+        device.graphics_queue,
+        device.selected_device.graphics_queue_family,
+        device.memory_properties,
+    );
+    defer scene_textures.deinit(vk_device, logical_device);
 
     const instance_buffer_size_bytes: vk.DeviceSize =
         @as(vk.DeviceSize, instance_count_max) * @sizeOf(GPUInstance);
@@ -295,7 +308,7 @@ pub fn main(init: std.process.Init) !void {
 
         camera.update(input_state, action, swapchain.extent.height, delta_time_seconds);
 
-        const scene = buildShowcaseScene(elapsed_seconds, scene_meshes);
+        const scene = buildShowcaseScene(elapsed_seconds, scene_meshes, &scene_textures);
         const aspect_ratio: f32 = @as(f32, @floatFromInt(swapchain.extent.width)) /
             @as(f32, @floatFromInt(swapchain.extent.height));
         const frame_uniforms = buildFrameUniforms(
@@ -314,6 +327,7 @@ pub fn main(init: std.process.Init) !void {
             &depth_buffer,
             &mesh_pipeline,
             &mesh_buffer,
+            scene_textures.sampler.handle,
             &frames[@as(usize, frame_index)],
             &frame_uniforms,
             &scene.instances,
@@ -452,6 +466,7 @@ const SceneInput = struct {
 };
 
 const SceneMeshes = struct {
+    tiled_floor: MeshRange,
     cube: MeshRange,
     pyramid: MeshRange,
 };
@@ -460,20 +475,31 @@ const DrawBatch = struct {
     mesh: MeshRange,
     first_instance: u32,
     instance_count: u32,
+    base_color_view: vk.ImageView,
+    orm_view: vk.ImageView,
 };
 
 const ShowcaseScene = struct {
     instances: [5]GPUInstance,
-    batches: [2]DrawBatch,
+    batches: [4]DrawBatch,
 };
 
-/// Builds a matte floor slab, a central glossy cube, and three orbiting satellites (one dielectric
-/// cube and two metallic pyramids, one non-uniformly scaled to verify `normal / scale`).
-fn buildShowcaseScene(elapsed_seconds: f32, meshes: SceneMeshes) ShowcaseScene {
+/// Builds a tiled paving floor slab, a central glossy cube, and three orbiting satellites (one
+/// cobblestone cube and two metallic pyramids, one scaled non-uniformly to test `normal / scale`).
+fn buildShowcaseScene(
+    elapsed_seconds: f32,
+    meshes: SceneMeshes,
+    textures: *const SceneTextures,
+) ShowcaseScene {
     assert(std.math.isFinite(elapsed_seconds));
     assert(elapsed_seconds >= 0.0);
+    assert(meshes.tiled_floor.index_count > 0);
     assert(meshes.cube.index_count > 0);
     assert(meshes.pyramid.index_count > 0);
+    assert(textures.white_srgb.view != .null);
+    assert(textures.white_unorm.view != .null);
+    assert(textures.paving_srgb.view != .null);
+    assert(textures.cobblestone_srgb.view != .null);
 
     const floor_transform = Transform.init(
         Vec3.init(0.0, -1.65, 0.0),
@@ -541,7 +567,7 @@ fn buildShowcaseScene(elapsed_seconds: f32, meshes: SceneMeshes) ShowcaseScene {
         .instances = .{
             .{
                 .transform = floor_transform,
-                .base_color = .{ 0.20, 0.22, 0.26, 1.0 },
+                .base_color = .{ 1.0, 1.0, 1.0, 1.0 },
                 .roughness = 0.85,
                 .metallic = 0.0,
             },
@@ -553,8 +579,8 @@ fn buildShowcaseScene(elapsed_seconds: f32, meshes: SceneMeshes) ShowcaseScene {
             },
             .{
                 .transform = satellite_cube_transform,
-                .base_color = .{ 0.14, 0.56, 0.62, 1.0 },
-                .roughness = 0.45,
+                .base_color = .{ 1.0, 1.0, 1.0, 1.0 },
+                .roughness = 0.65,
                 .metallic = 0.0,
             },
             .{
@@ -572,14 +598,32 @@ fn buildShowcaseScene(elapsed_seconds: f32, meshes: SceneMeshes) ShowcaseScene {
         },
         .batches = .{
             .{
-                .mesh = meshes.cube,
+                .mesh = meshes.tiled_floor,
                 .first_instance = 0,
-                .instance_count = 3,
+                .instance_count = 1,
+                .base_color_view = textures.cobblestone_srgb.view,
+                .orm_view = textures.white_unorm.view,
+            },
+            .{
+                .mesh = meshes.cube,
+                .first_instance = 1,
+                .instance_count = 1,
+                .base_color_view = textures.white_srgb.view,
+                .orm_view = textures.white_unorm.view,
+            },
+            .{
+                .mesh = meshes.cube,
+                .first_instance = 2,
+                .instance_count = 1,
+                .base_color_view = textures.paving_srgb.view,
+                .orm_view = textures.white_unorm.view,
             },
             .{
                 .mesh = meshes.pyramid,
                 .first_instance = 3,
                 .instance_count = 2,
+                .base_color_view = textures.white_srgb.view,
+                .orm_view = textures.white_unorm.view,
             },
         },
     };
@@ -1136,6 +1180,521 @@ const DepthBuffer = struct {
     }
 };
 
+// TODO: Consolidate `Texture2D`, `DepthBuffer`, and `GpuTexture` over a shared `GPUImage`
+// primitive in `src/vulkan/resources.zig` during Phase 7A compression.
+const Texture2D = struct {
+    image: vk.Image = .null,
+    memory: vk.DeviceMemory = .null,
+    view: vk.ImageView = .null,
+    width: u32 = 0,
+    height: u32 = 0,
+    format: vk.Format = .undefined,
+    memory_type_index: u32 = 0,
+
+    const bytes_per_pixel: u32 = 4;
+    const dimension_max: u32 = 16_384;
+
+    const CreateError =
+        error{NoSuitableMemoryType} ||
+        vk.DeviceWrapper.CreateImageError ||
+        vk.DeviceWrapper.AllocateMemoryError ||
+        vk.DeviceWrapper.BindImageMemoryError ||
+        vk.DeviceWrapper.CreateImageViewError;
+
+    const UploadError =
+        error{TextureTooLarge} ||
+        CreateError ||
+        HostBuffer.InitError ||
+        vk.DeviceWrapper.CreateCommandPoolError ||
+        vk.DeviceWrapper.AllocateCommandBuffersError ||
+        vk.DeviceWrapper.CreateFenceError ||
+        vk.DeviceWrapper.BeginCommandBufferError ||
+        vk.DeviceWrapper.EndCommandBufferError ||
+        vk.DeviceWrapper.QueueSubmit2Error ||
+        vk.DeviceWrapper.WaitForFencesError;
+
+    const LoadPNGError =
+        error{InvalidTextureDimensions} ||
+        std.Io.File.OpenError ||
+        fr.png.PNGError ||
+        UploadError;
+
+    fn create(
+        vk_device: vk.DeviceWrapper,
+        logical_device: vk.Device,
+        memory_properties: vk.PhysicalDeviceMemoryProperties,
+        width: u32,
+        height: u32,
+        format: vk.Format,
+    ) CreateError!Texture2D {
+        assert(width > 0);
+        assert(height > 0);
+        assert(width <= dimension_max);
+        assert(height <= dimension_max);
+        assert(format == .r8g8b8a8_srgb or format == .r8g8b8a8_unorm);
+
+        const image = try vk_device.createImage(logical_device, &.{
+            .image_type = .@"2d",
+            .format = format,
+            .extent = .{ .width = width, .height = height, .depth = 1 },
+            .mip_levels = 1,
+            .array_layers = 1,
+            .samples = .{ .@"1" = true },
+            .tiling = .optimal,
+            .usage = .{ .transfer_dst = true, .sampled = true },
+            .sharing_mode = .exclusive,
+            .initial_layout = .undefined,
+        }, null);
+        errdefer vk_device.destroyImage(logical_device, image, null);
+        assert(image != .null);
+
+        const requirements = vk_device.getImageMemoryRequirements(logical_device, image);
+        const min_bytes = @as(vk.DeviceSize, width) * height * bytes_per_pixel;
+        assert(requirements.size >= min_bytes);
+        assert(requirements.memory_type_bits != 0);
+
+        const memory_type_index = try findDeviceLocalMemoryType(
+            memory_properties,
+            requirements.memory_type_bits,
+        );
+        const memory = try vk_device.allocateMemory(logical_device, &.{
+            .allocation_size = requirements.size,
+            .memory_type_index = memory_type_index,
+        }, null);
+        errdefer vk_device.freeMemory(logical_device, memory, null);
+        assert(memory != .null);
+
+        try vk_device.bindImageMemory(logical_device, image, memory, 0);
+
+        const view = try vk_device.createImageView(logical_device, &.{
+            .image = image,
+            .view_type = .@"2d",
+            .format = format,
+            .components = .{
+                .r = .identity,
+                .g = .identity,
+                .b = .identity,
+                .a = .identity,
+            },
+            .subresource_range = .{
+                .aspect_mask = .{ .color = true },
+                .base_mip_level = 0,
+                .level_count = 1,
+                .base_array_layer = 0,
+                .layer_count = 1,
+            },
+        }, null);
+        errdefer vk_device.destroyImageView(logical_device, view, null);
+        assert(view != .null);
+
+        return .{
+            .image = image,
+            .memory = memory,
+            .view = view,
+            .width = width,
+            .height = height,
+            .format = format,
+            .memory_type_index = memory_type_index,
+        };
+    }
+
+    /// Uploads tightly packed straight-RGBA pixels into a device-local 2D texture in `format`
+    /// (`.r8g8b8a8_srgb` for color maps, `.r8g8b8a8_unorm` for linear material data).
+    fn uploadFromRGBA(
+        vk_device: vk.DeviceWrapper,
+        logical_device: vk.Device,
+        graphics_queue: vk.Queue,
+        graphics_queue_family: u32,
+        memory_properties: vk.PhysicalDeviceMemoryProperties,
+        width: u32,
+        height: u32,
+        format: vk.Format,
+        rgba_bytes: []const u8,
+        label: []const u8,
+    ) UploadError!Texture2D {
+        assert(width > 0);
+        assert(height > 0);
+        assert(width <= dimension_max);
+        assert(height <= dimension_max);
+        assert(format == .r8g8b8a8_srgb or format == .r8g8b8a8_unorm);
+        assert(label.len > 0);
+
+        const size_bytes: vk.DeviceSize = @as(vk.DeviceSize, width) * height * bytes_per_pixel;
+        const byte_count = std.math.cast(u32, size_bytes) orelse return error.TextureTooLarge;
+        assert(rgba_bytes.len == byte_count);
+
+        var texture = try Texture2D.create(
+            vk_device,
+            logical_device,
+            memory_properties,
+            width,
+            height,
+            format,
+        );
+        errdefer texture.deinit(vk_device, logical_device);
+
+        var staging_buffer = try HostBuffer.init(
+            vk_device,
+            logical_device,
+            memory_properties,
+            size_bytes,
+            .{ .transfer_src = true },
+            .prefer_host_local,
+        );
+        defer staging_buffer.deinit(vk_device, logical_device);
+
+        @memcpy(staging_buffer.mappedSlice(u8, byte_count), rgba_bytes);
+
+        const command_pool = try vk_device.createCommandPool(logical_device, &.{
+            .flags = .{ .transient = true },
+            .queue_family_index = graphics_queue_family,
+        }, null);
+        defer vk_device.destroyCommandPool(logical_device, command_pool, null);
+
+        var command_buffers: [1]vk.CommandBuffer = undefined;
+        try vk_device.allocateCommandBuffers(logical_device, &.{
+            .command_pool = command_pool,
+            .level = .primary,
+            .command_buffer_count = command_buffers.len,
+        }, &command_buffers);
+        const command_buffer = command_buffers[0];
+
+        const upload_fence = try vk_device.createFence(logical_device, &.{ .flags = .{} }, null);
+        defer vk_device.destroyFence(logical_device, upload_fence, null);
+
+        try vk_device.beginCommandBuffer(command_buffer, &.{
+            .flags = .{ .one_time_submit = true },
+        });
+
+        const to_transfer_barriers = [_]vk.ImageMemoryBarrier2{makeColorImageBarrier(
+            texture.image,
+            .{
+                .source_stage_mask = .{},
+                .source_access_mask = .{},
+                .target_stage_mask = .{ .copy = true },
+                .target_access_mask = .{ .transfer_write = true },
+                .old_layout = .undefined,
+                .new_layout = .transfer_dst_optimal,
+            },
+        )};
+        vk_device.cmdPipelineBarrier2(command_buffer, &.{
+            .image_memory_barrier_count = to_transfer_barriers.len,
+            .p_image_memory_barriers = &to_transfer_barriers,
+        });
+
+        const copy_region = vk.BufferImageCopy{
+            .buffer_offset = 0,
+            .buffer_row_length = 0,
+            .buffer_image_height = 0,
+            .image_subresource = .{
+                .aspect_mask = .{ .color = true },
+                .mip_level = 0,
+                .base_array_layer = 0,
+                .layer_count = 1,
+            },
+            .image_offset = .{ .x = 0, .y = 0, .z = 0 },
+            .image_extent = .{ .width = width, .height = height, .depth = 1 },
+        };
+        vk_device.cmdCopyBufferToImage(
+            command_buffer,
+            staging_buffer.handle,
+            texture.image,
+            .transfer_dst_optimal,
+            &.{copy_region},
+        );
+
+        const to_shader_barriers = [_]vk.ImageMemoryBarrier2{makeColorImageBarrier(
+            texture.image,
+            .{
+                .source_stage_mask = .{ .copy = true },
+                .source_access_mask = .{ .transfer_write = true },
+                .target_stage_mask = .{ .fragment_shader = true },
+                .target_access_mask = .{ .shader_sampled_read = true },
+                .old_layout = .transfer_dst_optimal,
+                .new_layout = .shader_read_only_optimal,
+            },
+        )};
+        vk_device.cmdPipelineBarrier2(command_buffer, &.{
+            .image_memory_barrier_count = to_shader_barriers.len,
+            .p_image_memory_barriers = &to_shader_barriers,
+        });
+
+        try vk_device.endCommandBuffer(command_buffer);
+
+        const command_buffer_infos = [_]vk.CommandBufferSubmitInfo{.{
+            .command_buffer = command_buffer,
+            .device_mask = 0,
+        }};
+        const submit_info = vk.SubmitInfo2{
+            .command_buffer_info_count = command_buffer_infos.len,
+            .p_command_buffer_infos = &command_buffer_infos,
+        };
+        try vk_device.queueSubmit2(graphics_queue, &.{submit_info}, upload_fence);
+
+        const wait_result = try vk_device.waitForFences(
+            logical_device,
+            &.{upload_fence},
+            .true,
+            std.math.maxInt(u64),
+        );
+        assert(wait_result == .success);
+
+        texture.logSummary(label);
+        return texture;
+    }
+
+    /// Decodes a PNG file straight to RGBA (no premultiply or BGRA swizzle) and uploads it to
+    /// GPU memory, releasing temporary CPU pixel storage before returning.
+    fn uploadFromPNGFile(
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        arena: std.mem.Allocator,
+        vk_device: vk.DeviceWrapper,
+        logical_device: vk.Device,
+        graphics_queue: vk.Queue,
+        graphics_queue_family: u32,
+        memory_properties: vk.PhysicalDeviceMemoryProperties,
+        file_path: []const u8,
+        format: vk.Format,
+    ) LoadPNGError!Texture2D {
+        assert(file_path.len > 0);
+        assert(format == .r8g8b8a8_srgb or format == .r8g8b8a8_unorm);
+
+        const file = try std.Io.Dir.cwd().openFile(io, file_path, .{});
+        defer file.close(io);
+
+        var diagnostic: ?[]const u8 = null;
+        const image = fr.png.fromFile(
+            file,
+            io,
+            arena,
+            gpa,
+            &diagnostic,
+            .{ .flip_vertical_on_load = false, .requested_channels = 4 },
+        ) catch |err| {
+            if (diagnostic) |message| {
+                std.log.err("Failed to decode PNG {s}: {s}", .{ file_path, message });
+            }
+            return err;
+        };
+        defer gpa.free(image.data);
+
+        assert(image.channels == 4);
+        if (image.width == 0 or image.height == 0 or
+            image.width > dimension_max or image.height > dimension_max)
+        {
+            return error.InvalidTextureDimensions;
+        }
+
+        return uploadFromRGBA(
+            vk_device,
+            logical_device,
+            graphics_queue,
+            graphics_queue_family,
+            memory_properties,
+            image.width,
+            image.height,
+            format,
+            image.data,
+            file_path,
+        );
+    }
+
+    fn deinit(
+        self: *Texture2D,
+        vk_device: vk.DeviceWrapper,
+        logical_device: vk.Device,
+    ) void {
+        assert(self.view != .null);
+        assert(self.image != .null);
+        assert(self.memory != .null);
+
+        vk_device.destroyImageView(logical_device, self.view, null);
+        vk_device.destroyImage(logical_device, self.image, null);
+        vk_device.freeMemory(logical_device, self.memory, null);
+        self.* = .{};
+
+        assert(self.view == .null);
+        assert(self.image == .null);
+        assert(self.memory == .null);
+    }
+
+    fn logSummary(self: *const Texture2D, label: []const u8) void {
+        assert(self.image != .null);
+        assert(self.width > 0);
+        assert(self.height > 0);
+
+        const size_bytes: vk.DeviceSize =
+            @as(vk.DeviceSize, self.width) * self.height * bytes_per_pixel;
+        const size_kib = @divCeil(size_bytes, 1024);
+        std.log.info(
+            "Texture {s}: {d}x{d} ({t}, {d} KiB, memory_type={d})",
+            .{ label, self.width, self.height, self.format, size_kib, self.memory_type_index },
+        );
+    }
+};
+
+const MaterialSampler = struct {
+    handle: vk.Sampler = .null,
+
+    const InitError = vk.DeviceWrapper.CreateSamplerError;
+
+    /// Creates a linear-filtering repeat-wrapping 3D material sampler.
+    fn init(
+        vk_device: vk.DeviceWrapper,
+        logical_device: vk.Device,
+    ) InitError!MaterialSampler {
+        const handle = try vk_device.createSampler(logical_device, &.{
+            .mag_filter = .linear,
+            .min_filter = .linear,
+            .mipmap_mode = .nearest,
+            .address_mode_u = .repeat,
+            .address_mode_v = .repeat,
+            .address_mode_w = .repeat,
+            .mip_lod_bias = 0.0,
+            .anisotropy_enable = .false,
+            .max_anisotropy = 1.0,
+            .compare_enable = .false,
+            .compare_op = .always,
+            .min_lod = 0.0,
+            .max_lod = 0.0,
+            .border_color = .int_opaque_black,
+            .unnormalized_coordinates = .false,
+        }, null);
+        assert(handle != .null);
+        return .{ .handle = handle };
+    }
+
+    fn deinit(
+        self: *MaterialSampler,
+        vk_device: vk.DeviceWrapper,
+        logical_device: vk.Device,
+    ) void {
+        assert(self.handle != .null);
+        vk_device.destroySampler(logical_device, self.handle, null);
+        self.* = .{};
+        assert(self.handle == .null);
+    }
+};
+
+const SceneTextures = struct {
+    white_srgb: Texture2D = .{},
+    white_unorm: Texture2D = .{},
+    paving_srgb: Texture2D = .{},
+    cobblestone_srgb: Texture2D = .{},
+    sampler: MaterialSampler = .{},
+
+    const InitError = Texture2D.LoadPNGError || MaterialSampler.InitError;
+
+    fn init(
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        vk_device: vk.DeviceWrapper,
+        logical_device: vk.Device,
+        graphics_queue: vk.Queue,
+        graphics_queue_family: u32,
+        memory_properties: vk.PhysicalDeviceMemoryProperties,
+    ) InitError!SceneTextures {
+        const white_rgba = [_]u8{ 255, 255, 255, 255 };
+
+        var white_srgb = try Texture2D.uploadFromRGBA(
+            vk_device,
+            logical_device,
+            graphics_queue,
+            graphics_queue_family,
+            memory_properties,
+            1,
+            1,
+            .r8g8b8a8_srgb,
+            &white_rgba,
+            "builtin:white_1x1_srgb",
+        );
+        errdefer white_srgb.deinit(vk_device, logical_device);
+
+        var white_unorm = try Texture2D.uploadFromRGBA(
+            vk_device,
+            logical_device,
+            graphics_queue,
+            graphics_queue_family,
+            memory_properties,
+            1,
+            1,
+            .r8g8b8a8_unorm,
+            &white_rgba,
+            "builtin:white_1x1_unorm",
+        );
+        errdefer white_unorm.deinit(vk_device, logical_device);
+
+        // Scratch arena lives only for startup PNG decoding; steady-state frames never allocate.
+        var png_scratch_arena = std.heap.ArenaAllocator.init(gpa);
+        defer png_scratch_arena.deinit();
+
+        var paving_srgb = try Texture2D.uploadFromPNGFile(
+            io,
+            gpa,
+            png_scratch_arena.allocator(),
+            vk_device,
+            logical_device,
+            graphics_queue,
+            graphics_queue_family,
+            memory_properties,
+            "assets/textures/paving2.png",
+            .r8g8b8a8_srgb,
+        );
+        errdefer paving_srgb.deinit(vk_device, logical_device);
+
+        _ = png_scratch_arena.reset(.retain_capacity);
+
+        var cobblestone_srgb = try Texture2D.uploadFromPNGFile(
+            io,
+            gpa,
+            png_scratch_arena.allocator(),
+            vk_device,
+            logical_device,
+            graphics_queue,
+            graphics_queue_family,
+            memory_properties,
+            "assets/textures/cobblestone.png",
+            .r8g8b8a8_srgb,
+        );
+        errdefer cobblestone_srgb.deinit(vk_device, logical_device);
+
+        const sampler = try MaterialSampler.init(vk_device, logical_device);
+
+        assert(white_srgb.view != .null);
+        assert(white_unorm.view != .null);
+        assert(paving_srgb.view != .null);
+        assert(cobblestone_srgb.view != .null);
+        assert(sampler.handle != .null);
+        return .{
+            .white_srgb = white_srgb,
+            .white_unorm = white_unorm,
+            .paving_srgb = paving_srgb,
+            .cobblestone_srgb = cobblestone_srgb,
+            .sampler = sampler,
+        };
+    }
+
+    fn deinit(
+        self: *SceneTextures,
+        vk_device: vk.DeviceWrapper,
+        logical_device: vk.Device,
+    ) void {
+        assert(self.sampler.handle != .null);
+        assert(self.white_srgb.view != .null);
+
+        self.sampler.deinit(vk_device, logical_device);
+        self.cobblestone_srgb.deinit(vk_device, logical_device);
+        self.paving_srgb.deinit(vk_device, logical_device);
+        self.white_unorm.deinit(vk_device, logical_device);
+        self.white_srgb.deinit(vk_device, logical_device);
+        self.* = .{};
+
+        assert(self.sampler.handle == .null);
+        assert(self.white_srgb.view == .null);
+    }
+};
+
 // TODO: Move `DeviceBuffer` and staged buffer upload into `src/vulkan/resources.zig` during
 // post-6D compression once 3D model and texture upload helpers settle.
 const DeviceBuffer = struct {
@@ -1480,40 +2039,99 @@ const MeshBuffer = struct {
     }
 };
 
-// Unit cube centered at the origin: 6 faces x 4 vertices with CCW outward winding and hard-edge
-// face normals so every face carries its own normal and [0, 1] UV coordinates.
-const unit_cube_vertices = [_]Vertex3D{
-    // Front (+Z)
-    .{ .position = .{ -0.5, -0.5, 0.5 }, .normal = .{ 0.0, 0.0, 1.0 }, .uv = .{ 0.0, 1.0 } },
-    .{ .position = .{ 0.5, -0.5, 0.5 }, .normal = .{ 0.0, 0.0, 1.0 }, .uv = .{ 1.0, 1.0 } },
-    .{ .position = .{ 0.5, 0.5, 0.5 }, .normal = .{ 0.0, 0.0, 1.0 }, .uv = .{ 1.0, 0.0 } },
-    .{ .position = .{ -0.5, 0.5, 0.5 }, .normal = .{ 0.0, 0.0, 1.0 }, .uv = .{ 0.0, 0.0 } },
-    // Back (-Z)
-    .{ .position = .{ 0.5, -0.5, -0.5 }, .normal = .{ 0.0, 0.0, -1.0 }, .uv = .{ 0.0, 1.0 } },
-    .{ .position = .{ -0.5, -0.5, -0.5 }, .normal = .{ 0.0, 0.0, -1.0 }, .uv = .{ 1.0, 1.0 } },
-    .{ .position = .{ -0.5, 0.5, -0.5 }, .normal = .{ 0.0, 0.0, -1.0 }, .uv = .{ 1.0, 0.0 } },
-    .{ .position = .{ 0.5, 0.5, -0.5 }, .normal = .{ 0.0, 0.0, -1.0 }, .uv = .{ 0.0, 0.0 } },
-    // Right (+X)
-    .{ .position = .{ 0.5, -0.5, 0.5 }, .normal = .{ 1.0, 0.0, 0.0 }, .uv = .{ 0.0, 1.0 } },
-    .{ .position = .{ 0.5, -0.5, -0.5 }, .normal = .{ 1.0, 0.0, 0.0 }, .uv = .{ 1.0, 1.0 } },
-    .{ .position = .{ 0.5, 0.5, -0.5 }, .normal = .{ 1.0, 0.0, 0.0 }, .uv = .{ 1.0, 0.0 } },
-    .{ .position = .{ 0.5, 0.5, 0.5 }, .normal = .{ 1.0, 0.0, 0.0 }, .uv = .{ 0.0, 0.0 } },
-    // Left (-X)
-    .{ .position = .{ -0.5, -0.5, -0.5 }, .normal = .{ -1.0, 0.0, 0.0 }, .uv = .{ 0.0, 1.0 } },
-    .{ .position = .{ -0.5, -0.5, 0.5 }, .normal = .{ -1.0, 0.0, 0.0 }, .uv = .{ 1.0, 1.0 } },
-    .{ .position = .{ -0.5, 0.5, 0.5 }, .normal = .{ -1.0, 0.0, 0.0 }, .uv = .{ 1.0, 0.0 } },
-    .{ .position = .{ -0.5, 0.5, -0.5 }, .normal = .{ -1.0, 0.0, 0.0 }, .uv = .{ 0.0, 0.0 } },
-    // Top (+Y)
-    .{ .position = .{ -0.5, 0.5, 0.5 }, .normal = .{ 0.0, 1.0, 0.0 }, .uv = .{ 0.0, 1.0 } },
-    .{ .position = .{ 0.5, 0.5, 0.5 }, .normal = .{ 0.0, 1.0, 0.0 }, .uv = .{ 1.0, 1.0 } },
-    .{ .position = .{ 0.5, 0.5, -0.5 }, .normal = .{ 0.0, 1.0, 0.0 }, .uv = .{ 1.0, 0.0 } },
-    .{ .position = .{ -0.5, 0.5, -0.5 }, .normal = .{ 0.0, 1.0, 0.0 }, .uv = .{ 0.0, 0.0 } },
-    // Bottom (-Y)
-    .{ .position = .{ -0.5, -0.5, -0.5 }, .normal = .{ 0.0, -1.0, 0.0 }, .uv = .{ 0.0, 1.0 } },
-    .{ .position = .{ 0.5, -0.5, -0.5 }, .normal = .{ 0.0, -1.0, 0.0 }, .uv = .{ 1.0, 1.0 } },
-    .{ .position = .{ 0.5, -0.5, 0.5 }, .normal = .{ 0.0, -1.0, 0.0 }, .uv = .{ 1.0, 0.0 } },
-    .{ .position = .{ -0.5, -0.5, 0.5 }, .normal = .{ 0.0, -1.0, 0.0 }, .uv = .{ 0.0, 0.0 } },
-};
+fn makeQuadFace(
+    corners: [4][3]f32,
+    normal: [3]f32,
+    uv_u: f32,
+    uv_v: f32,
+) [4]Vertex3D {
+    return .{
+        .{ .position = corners[0], .normal = normal, .uv = .{ 0.0, uv_v } },
+        .{ .position = corners[1], .normal = normal, .uv = .{ uv_u, uv_v } },
+        .{ .position = corners[2], .normal = normal, .uv = .{ uv_u, 0.0 } },
+        .{ .position = corners[3], .normal = normal, .uv = .{ 0.0, 0.0 } },
+    };
+}
+
+/// Builds a unit box centered at the origin (6 faces x 4 vertices, CCW outward winding, hard-edge
+/// face normals) with configurable UV repeat so tiled slabs share geometry code with unit cubes.
+fn makeUnitBoxVertices(top_uv_repeat: f32, side_uv_u: f32, side_uv_v: f32) [24]Vertex3D {
+    assert(std.math.isFinite(top_uv_repeat));
+    assert(top_uv_repeat > 0.0);
+    assert(std.math.isFinite(side_uv_u));
+    assert(side_uv_u > 0.0);
+    assert(std.math.isFinite(side_uv_v));
+    assert(side_uv_v > 0.0);
+
+    const faces = [6][4]Vertex3D{
+        // Front (+Z)
+        makeQuadFace(
+            .{ .{ -0.5, -0.5, 0.5 }, .{ 0.5, -0.5, 0.5 }, .{ 0.5, 0.5, 0.5 }, .{ -0.5, 0.5, 0.5 } },
+            .{ 0.0, 0.0, 1.0 },
+            side_uv_u,
+            side_uv_v,
+        ),
+        // Back (-Z)
+        makeQuadFace(
+            .{
+                .{ 0.5, -0.5, -0.5 },
+                .{ -0.5, -0.5, -0.5 },
+                .{ -0.5, 0.5, -0.5 },
+                .{ 0.5, 0.5, -0.5 },
+            },
+            .{ 0.0, 0.0, -1.0 },
+            side_uv_u,
+            side_uv_v,
+        ),
+        // Right (+X)
+        makeQuadFace(
+            .{ .{ 0.5, -0.5, 0.5 }, .{ 0.5, -0.5, -0.5 }, .{ 0.5, 0.5, -0.5 }, .{ 0.5, 0.5, 0.5 } },
+            .{ 1.0, 0.0, 0.0 },
+            side_uv_u,
+            side_uv_v,
+        ),
+        // Left (-X)
+        makeQuadFace(
+            .{
+                .{ -0.5, -0.5, -0.5 },
+                .{ -0.5, -0.5, 0.5 },
+                .{ -0.5, 0.5, 0.5 },
+                .{ -0.5, 0.5, -0.5 },
+            },
+            .{ -1.0, 0.0, 0.0 },
+            side_uv_u,
+            side_uv_v,
+        ),
+        // Top (+Y)
+        makeQuadFace(
+            .{ .{ -0.5, 0.5, 0.5 }, .{ 0.5, 0.5, 0.5 }, .{ 0.5, 0.5, -0.5 }, .{ -0.5, 0.5, -0.5 } },
+            .{ 0.0, 1.0, 0.0 },
+            top_uv_repeat,
+            top_uv_repeat,
+        ),
+        // Bottom (-Y)
+        makeQuadFace(
+            .{
+                .{ -0.5, -0.5, -0.5 },
+                .{ 0.5, -0.5, -0.5 },
+                .{ 0.5, -0.5, 0.5 },
+                .{ -0.5, -0.5, 0.5 },
+            },
+            .{ 0.0, -1.0, 0.0 },
+            top_uv_repeat,
+            top_uv_repeat,
+        ),
+    };
+    var vertices: [24]Vertex3D = undefined;
+    for (faces, 0..) |face, face_index| {
+        vertices[face_index * 4 ..][0..4].* = face;
+    }
+    return vertices;
+}
+
+const unit_cube_vertices = makeUnitBoxVertices(1.0, 1.0, 1.0);
+// Scaled to 10x0.2x10 in the scene: 5x5 top tiles (2x2 world units/tile) and un-squashed sides.
+const tiled_floor_vertices = makeUnitBoxVertices(5.0, 5.0, 0.1);
 
 const unit_cube_indices = [_]u32{
     0, 1, 2, 0, 2, 3, // Front (+Z)
@@ -1647,6 +2265,24 @@ const MeshPipeline = struct {
                 .descriptor_type = .uniform_buffer,
                 .descriptor_count = 1,
                 .stage_flags = .{ .vertex = true, .fragment = true },
+            },
+            .{
+                .binding = 2,
+                .descriptor_type = .sampled_image,
+                .descriptor_count = 1,
+                .stage_flags = .{ .fragment = true },
+            },
+            .{
+                .binding = 3,
+                .descriptor_type = .sampled_image,
+                .descriptor_count = 1,
+                .stage_flags = .{ .fragment = true },
+            },
+            .{
+                .binding = 4,
+                .descriptor_type = .sampler,
+                .descriptor_count = 1,
+                .stage_flags = .{ .fragment = true },
             },
         };
         const descriptor_set_layout = try vk_device.createDescriptorSetLayout(logical_device, &.{
@@ -2042,6 +2678,7 @@ fn renderMeshFrame(
     depth_buffer: *const DepthBuffer,
     mesh_pipeline: *const MeshPipeline,
     mesh_buffer: *const MeshBuffer,
+    material_sampler: vk.Sampler,
     frame: *const FrameSync,
     frame_uniforms: *const FrameUniforms,
     instances: []const GPUInstance,
@@ -2057,6 +2694,7 @@ fn renderMeshFrame(
     assert(mesh_pipeline.handle != .null);
     assert(mesh_buffer.vertex_buffer.handle != .null);
     assert(mesh_buffer.index_buffer.handle != .null);
+    assert(material_sampler != .null);
     assert(frame.instance_buffer.handle != .null);
     assert(frame.uniform_buffer.handle != .null);
     assert(instances.len > 0);
@@ -2118,6 +2756,7 @@ fn renderMeshFrame(
         swapchain.extent,
         mesh_pipeline,
         mesh_buffer,
+        material_sampler,
         &frame.instance_buffer,
         &frame.uniform_buffer,
         instance_count,
@@ -2199,6 +2838,7 @@ fn recordMeshCommands(
     extent: vk.Extent2D,
     mesh_pipeline: *const MeshPipeline,
     mesh_buffer: *const MeshBuffer,
+    material_sampler: vk.Sampler,
     instance_buffer: *const HostBuffer,
     uniform_buffer: *const HostBuffer,
     instance_count: u32,
@@ -2214,6 +2854,7 @@ fn recordMeshCommands(
     assert(mesh_pipeline.layout != .null);
     assert(mesh_buffer.vertex_buffer.handle != .null);
     assert(mesh_buffer.index_buffer.handle != .null);
+    assert(material_sampler != .null);
     assert(instance_buffer.handle != .null);
     assert(uniform_buffer.handle != .null);
     assert(instance_count > 0);
@@ -2321,6 +2962,12 @@ fn recordMeshCommands(
         .offset = 0,
         .range = uniform_buffer.size_bytes,
     }};
+    const sampler_infos = [_]vk.DescriptorImageInfo{.{
+        .sampler = material_sampler,
+        .image_view = .null,
+        .image_layout = .undefined,
+    }};
+    // Push frame-wide descriptors (bindings 0, 1, 4) once; per-batch calls update only 2 and 3.
     vk_device.cmdPushDescriptorSet(command_buffer, .graphics, mesh_pipeline.layout, 0, &.{
         .{
             .dst_set = .null,
@@ -2337,6 +2984,14 @@ fn recordMeshCommands(
             .descriptor_count = 1,
             .descriptor_type = .uniform_buffer,
             .p_buffer_info = &uniform_buffer_infos,
+        },
+        .{
+            .dst_set = .null,
+            .dst_binding = 4,
+            .dst_array_element = 0,
+            .descriptor_count = 1,
+            .descriptor_type = .sampler,
+            .p_image_info = &sampler_infos,
         },
     });
 
@@ -2357,6 +3012,37 @@ fn recordMeshCommands(
         assert(batch.instance_count > 0);
         assert(batch.first_instance <= instance_count);
         assert(batch.instance_count <= instance_count - batch.first_instance);
+        assert(batch.base_color_view != .null);
+        assert(batch.orm_view != .null);
+
+        const base_color_infos = [_]vk.DescriptorImageInfo{.{
+            .sampler = .null,
+            .image_view = batch.base_color_view,
+            .image_layout = .shader_read_only_optimal,
+        }};
+        const orm_infos = [_]vk.DescriptorImageInfo{.{
+            .sampler = .null,
+            .image_view = batch.orm_view,
+            .image_layout = .shader_read_only_optimal,
+        }};
+        vk_device.cmdPushDescriptorSet(command_buffer, .graphics, mesh_pipeline.layout, 0, &.{
+            .{
+                .dst_set = .null,
+                .dst_binding = 2,
+                .dst_array_element = 0,
+                .descriptor_count = 1,
+                .descriptor_type = .sampled_image,
+                .p_image_info = &base_color_infos,
+            },
+            .{
+                .dst_set = .null,
+                .dst_binding = 3,
+                .dst_array_element = 0,
+                .descriptor_count = 1,
+                .descriptor_type = .sampled_image,
+                .p_image_info = &orm_infos,
+            },
+        });
 
         const push_constants: MeshPushConstants = .{
             .first_instance = batch.first_instance,
