@@ -24,6 +24,7 @@ const QuadSamplers = resources.QuadSamplers;
 const TextureTable = resources.TextureTable;
 const makeColorImageBarrier = resources.makeColorImageBarrier;
 const Scene3D = @import("vulkan/scene_3d.zig");
+const PostProcess = @import("vulkan/post_process.zig");
 
 const Self = @This();
 
@@ -36,7 +37,7 @@ quad_pipeline: QuadPipeline,
 samplers: QuadSamplers,
 textures: TextureTable,
 frames: [FrameSync.count_max]FrameSync,
-scene_3d: ?Scene3D,
+pipeline_3d: ?Pipeline3D,
 command_buffer: Renderer.CommandBuffer,
 platform: *Platform,
 draw_count_max: u32,
@@ -179,18 +180,31 @@ pub fn init(self: *Self, gpa: std.mem.Allocator, config: Config) !void {
     );
     errdefer textures.deinit(gpa, &device);
 
-    var scene_3d: ?Scene3D = if (config.scene_3d) |scene_config|
-        try Scene3D.init(
+    var pipeline_3d: ?Pipeline3D = if (config.scene_3d) |scene_config| blk: {
+        var scene = try Scene3D.init(
             gpa,
             &device,
             &transfer,
-            swapchain.surface_format.format,
+            PostProcess.hdr_format,
             swapchain.extent,
             scene_config,
-        )
-    else
-        null;
-    errdefer if (scene_3d) |*scene| scene.deinit(gpa, &device);
+        );
+        errdefer scene.deinit(gpa, &device);
+
+        const post_process = try PostProcess.init(
+            &device,
+            swapchain.surface_format.format,
+            swapchain.extent,
+        );
+        break :blk .{
+            .scene = scene,
+            .post_process = post_process,
+        };
+    } else null;
+    errdefer if (pipeline_3d) |*pipeline| {
+        pipeline.post_process.deinit(&device);
+        pipeline.scene.deinit(gpa, &device);
+    };
 
     var frontend_commands = try std.ArrayList(Renderer.Command).initCapacity(
         gpa,
@@ -208,7 +222,7 @@ pub fn init(self: *Self, gpa: std.mem.Allocator, config: Config) !void {
         .samplers = samplers,
         .textures = textures,
         .frames = frames,
-        .scene_3d = scene_3d,
+        .pipeline_3d = pipeline_3d,
         .command_buffer = .{ .commands = frontend_commands },
         .platform = config.platform,
         .draw_count_max = draw_count_max,
@@ -229,8 +243,9 @@ pub fn deinit(self: *Self, gpa: std.mem.Allocator) void {
 
     self.device.waitIdle();
     self.command_buffer.commands.deinit(gpa);
-    if (self.scene_3d) |*scene| {
-        scene.deinit(gpa, &self.device);
+    if (self.pipeline_3d) |*pipeline| {
+        pipeline.post_process.deinit(&self.device);
+        pipeline.scene.deinit(gpa, &self.device);
     }
     self.textures.deinit(gpa, &self.device);
     self.samplers.deinit(&self.device);
@@ -568,6 +583,7 @@ pub fn beginDrawing3D(
     clear_color: Color,
     view: Renderer.View3D,
     lighting: Renderer.Lighting3D,
+    post_process: Renderer.PostProcess3D,
 ) *Renderer.CommandBuffer3D {
     const extent = self.prepareSwapchainExtent();
     const scene = self.requireScene3D();
@@ -577,6 +593,7 @@ pub fn beginDrawing3D(
         clear_color,
         view,
         lighting,
+        post_process,
         &self.command_buffer,
     );
 }
@@ -593,12 +610,12 @@ pub fn endDrawing3D(
 }
 
 fn requireScene3D(self: *Self) *Scene3D {
-    if (self.scene_3d) |*scene| return scene;
+    if (self.pipeline_3d) |*pipeline| return &pipeline.scene;
     @panic("3D rendering requires VulkanRenderer.Config.scene_3d");
 }
 
 fn requireScene3DConst(self: *const Self) *const Scene3D {
-    if (self.scene_3d) |*scene| return scene;
+    if (self.pipeline_3d) |*pipeline| return &pipeline.scene;
     @panic("3D rendering requires VulkanRenderer.Config.scene_3d");
 }
 
@@ -654,7 +671,7 @@ fn submitFrame(self: *Self, payload: FramePayload) void {
         .textures = &self.textures,
         .samplers = &self.samplers,
     };
-    const scene_3d_ptr: ?*Scene3D = if (self.scene_3d) |*scene| scene else null;
+    const pipeline_3d_ptr: ?*Pipeline3D = if (self.pipeline_3d) |*pipeline| pipeline else null;
     const frame_outcome = renderFrame(
         &self.device,
         &self.swapchain,
@@ -662,7 +679,7 @@ fn submitFrame(self: *Self, payload: FramePayload) void {
         &self.frames[@as(usize, self.frame_index)],
         self.frame_index,
         quad_resources,
-        scene_3d_ptr,
+        pipeline_3d_ptr,
         payload,
         self.draw_count_max,
     ) catch |err| {
@@ -733,18 +750,27 @@ fn recreateSwapchainForSize(self: *Self, drawable_size: Platform.PixelSize) void
         self.quad_pipeline = replacement;
     }
 
-    if (self.scene_3d) |*scene| {
-        scene.onSwapchainRecreated(
+    if (self.pipeline_3d) |*pipeline| {
+        pipeline.scene.onSwapchainRecreated(&self.device, self.swapchain.extent) catch |err| {
+            std.log.err("Fatal Vulkan 3D swapchain rebuild error: {t}", .{err});
+            @panic("VulkanRenderer 3D swapchain rebuild failed");
+        };
+        pipeline.post_process.onSwapchainRecreated(
             &self.device,
             self.swapchain.surface_format.format,
             self.swapchain.extent,
         ) catch |err| {
-            std.log.err("Fatal Vulkan 3D swapchain rebuild error: {t}", .{err});
-            @panic("VulkanRenderer 3D swapchain rebuild failed");
+            std.log.err("Fatal Vulkan 3D post-process rebuild error: {t}", .{err});
+            @panic("VulkanRenderer 3D post-process rebuild failed");
         };
     }
     self.swapchain_needs_recreate = false;
 }
+
+const Pipeline3D = struct {
+    scene: Scene3D,
+    post_process: PostProcess,
+};
 
 const QuadResources = struct {
     textures: *const TextureTable,
@@ -1127,7 +1153,7 @@ fn renderFrame(
     frame: *const FrameSync,
     frame_index: u32,
     quad_resources: QuadResources,
-    scene_3d: ?*Scene3D,
+    pipeline_3d: ?*Pipeline3D,
     payload: FramePayload,
     draw_count_max: u32,
 ) !FrameOutcome {
@@ -1137,6 +1163,10 @@ fn renderFrame(
     assert(swapchain.handle != .null);
     assert(swapchain.image_count > 0);
     assert(swapchain.surface_format.format == quad_pipeline.color_format);
+    if (pipeline_3d) |pipeline| {
+        assert(swapchain.surface_format.format ==
+            pipeline.post_process.tonemap_pipeline.color_format);
+    }
     assert(quad_pipeline.handle != .null);
     assert(quad_pipeline.layout != .null);
     assert(frame.command_pool != .null);
@@ -1218,7 +1248,7 @@ fn renderFrame(
             );
         },
         .three_d => |commands_3d| {
-            const scene = scene_3d.?;
+            const pipeline = pipeline_3d.?;
             const recorded = try recordScene3DCommands(
                 device,
                 frame.command_buffer,
@@ -1226,7 +1256,7 @@ fn renderFrame(
                 swapchain_image_view,
                 swapchain.extent,
                 frame_index,
-                scene,
+                pipeline,
                 quad_pipeline,
                 &frame.quad_buffer,
                 quad_resources,
@@ -1770,7 +1800,7 @@ fn recordScene3DCommands(
     image_view: vk.ImageView,
     extent: vk.Extent2D,
     frame_index: u32,
-    scene_3d: *Scene3D,
+    pipeline_3d: *Pipeline3D,
     quad_pipeline: *const QuadPipeline,
     quad_buffer: *const HostBuffer,
     quad_resources: QuadResources,
@@ -1779,6 +1809,7 @@ fn recordScene3DCommands(
 ) !RecordedScene3DStats {
     assert(image != .null);
     assert(image_view != .null);
+    assert(pipeline_3d.scene.pipeline.color_format == PostProcess.hdr_format);
     const vk_device = device.vk_device;
 
     const clear_color = srgbColorToLinear(.{
@@ -1792,21 +1823,34 @@ fn recordScene3DCommands(
         .flags = .{ .one_time_submit = true },
     });
 
-    const stats_3d = scene_3d.recordMeshPass(
+    const hdr_image = &pipeline_3d.post_process.hdr_image;
+    const stats_3d = pipeline_3d.scene.recordMeshPass(
         device,
         quad_resources.textures,
         command_buffer,
-        image,
-        image_view,
+        hdr_image.image,
+        hdr_image.view,
+        PostProcess.hdr_last_read_stage,
         extent,
         frame_index,
         clear_color,
         commands_3d,
     );
 
+    const bypass_tonemap = commands_3d.debug_view != .lit;
+    pipeline_3d.post_process.recordToneMapPass(
+        device,
+        command_buffer,
+        image,
+        image_view,
+        extent,
+        commands_3d.post_process,
+        bypass_tonemap,
+    );
+
     var stats_2d: Renderer.DrawStats = .{};
     if (commands_3d.hasOverlay2DDraws()) {
-        // Make 3D color writes visible before the 2D HUD pass loads and alpha-blends on top.
+        // Make tone-mapped color writes visible before the 2D HUD pass loads and blends on top.
         const overlay_barriers = [_]vk.MemoryBarrier2{.{
             .src_stage_mask = .{ .color_attachment_output = true },
             .src_access_mask = .{ .color_attachment_write = true },

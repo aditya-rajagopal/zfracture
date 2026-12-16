@@ -484,6 +484,35 @@ pub const Lighting3D = struct {
     ground_ambient: Vec3,
 };
 
+/// ASC-CDL grading applied in AgX log/sigmoid space before the outset display transform.
+/// Field defaults form the neutral identity look (`AgXLook.default`); `PostProcess3D` defaults to
+/// `.punchy`.
+pub const AgXLook = struct {
+    slope: Vec3 = Vec3.one,
+    offset: Vec3 = Vec3.zero,
+    power: Vec3 = Vec3.one,
+    saturation: f32 = 1.0,
+
+    /// Neutral identity look ("AgX - Default").
+    pub const default: AgXLook = .{};
+    /// Canonical Blender "AgX - Punchy" look.
+    pub const punchy: AgXLook = .{
+        .slope = Vec3.one,
+        .offset = Vec3.zero,
+        .power = Vec3.splat(1.35),
+        .saturation = 1.4,
+    };
+};
+
+pub const PostProcess3D = struct {
+    pub const exposure_ev_min: f32 = -16.0;
+    pub const exposure_ev_max: f32 = 16.0;
+
+    /// Exposure adjustment in photographic EV stops (`0.0` = neutral, `+1.0` = 2x brighter).
+    exposure_ev: f32 = 0.0,
+    look: AgXLook = .punchy,
+};
+
 pub const GLBLoadOptions = struct {
     /// When true, centers vertices around the scene AABB midpoint and scales so the maximum
     /// extent equals 1.0. Default preserves authored metric scale.
@@ -532,6 +561,7 @@ pub const CommandBuffer3D = struct {
     clear_color: Color = .black,
     view: View3D = undefined,
     lighting: Lighting3D = undefined,
+    post_process: PostProcess3D = .{},
     debug_view: DebugView = .lit,
     width: u16 = 0,
     height: u16 = 0,
@@ -545,6 +575,7 @@ pub const CommandBuffer3D = struct {
         clear_color: Color,
         view: View3D,
         lighting: Lighting3D,
+        post_process: PostProcess3D,
         model_primitive_counts: []const u32,
         overlay_2d: *CommandBuffer,
     ) void {
@@ -559,6 +590,19 @@ pub const CommandBuffer3D = struct {
         assertVec3Finite(lighting.light_color);
         assertVec3Finite(lighting.sky_ambient);
         assertVec3Finite(lighting.ground_ambient);
+        assert(post_process.exposure_ev >= PostProcess3D.exposure_ev_min);
+        assert(post_process.exposure_ev <= PostProcess3D.exposure_ev_max);
+        assertVec3Finite(post_process.look.slope);
+        assert(post_process.look.slope.x >= 0.0);
+        assert(post_process.look.slope.y >= 0.0);
+        assert(post_process.look.slope.z >= 0.0);
+        assertVec3Finite(post_process.look.offset);
+        assertVec3Finite(post_process.look.power);
+        assert(post_process.look.power.x > 0.0);
+        assert(post_process.look.power.y > 0.0);
+        assert(post_process.look.power.z > 0.0);
+        assert(std.math.isFinite(post_process.look.saturation));
+        assert(post_process.look.saturation >= 0.0);
         self.draw_count = 0;
         self.instance_capacity = @intCast(self.draws.len);
         self.instance_count = 0;
@@ -566,6 +610,7 @@ pub const CommandBuffer3D = struct {
         self.clear_color = clear_color;
         self.view = view;
         self.lighting = lighting;
+        self.post_process = post_process;
         self.debug_view = .lit;
         self.width = width;
         self.height = height;
@@ -807,7 +852,7 @@ pub fn assertBackendApi(comptime Backend: type) void {
         Backend,
         "beginDrawing3D",
         .mut_self,
-        &.{ Color, View3D, Lighting3D },
+        &.{ Color, View3D, Lighting3D, PostProcess3D },
         *CommandBuffer3D,
         false,
     );

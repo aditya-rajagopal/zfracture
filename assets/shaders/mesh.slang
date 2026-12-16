@@ -232,9 +232,7 @@ float4 fragmentMain(VertexOutput input) : SV_Target {
     float3 env_specular = lerp(hemisphereColor(reflection_dir), hemi_normal, roughness);
     float3 indirect_specular = fresnel_ambient * env_specular;
 
-    // TODO(adi): Output linear HDR to an offscreen r16g16b16a16_sfloat target and apply
-    // ACES/AgX tone-mapping so bright metal specular peaks (> 1.0) roll off cleanly instead of
-    // hard-clipping and shifting hue on the sRGB swapchain.
+    // Output scene-referred linear HDR radiance into `r16g16b16a16_sfloat` for post-processing.
     return float4(
         direct + indirect_diffuse + indirect_specular,
         input.base_color.a * base_color_sample.a

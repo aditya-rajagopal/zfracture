@@ -14,6 +14,7 @@ const DebugView = Renderer.DebugView;
 const MeshHandle = Renderer.MeshHandle;
 const ModelHandle = Renderer.ModelHandle;
 const Lighting3D = Renderer.Lighting3D;
+const PostProcess3D = Renderer.PostProcess3D;
 const CommandBuffer3D = Renderer.CommandBuffer3D;
 const DrawStats3D = Renderer.DrawStats3D;
 
@@ -56,7 +57,8 @@ pub fn main(init: std.process.Init) !void {
 
     std.log.info(
         "Controls: LMB orbit, RMB pan, Scroll zoom, ESDF ground pan, R reset camera, " ++
-            "L sun orbit, V debug view, Space pause, Alt+Enter fullscreen, Esc quit",
+            "L sun orbit, V debug view, T AgX look, [/] exposure EV, Space pause, " ++
+            "Alt+Enter fullscreen, Esc quit",
         .{},
     );
     platform.setCursorHidden(false);
@@ -66,6 +68,8 @@ pub fn main(init: std.process.Init) !void {
     const minimized_poll_duration: std.Io.Duration = .fromNanoseconds(
         @divTrunc(std.time.ns_per_s, 60),
     );
+    const exposure_ev_step: f32 = 0.25;
+    const exposure_ev_limit: f32 = 4.0;
 
     var input_state: SceneInput = .{};
     var last_frame_timestamp = std.Io.Clock.awake.now(io);
@@ -74,6 +78,8 @@ pub fn main(init: std.process.Init) !void {
     var animation_paused = false;
     var light_orbit_enabled = false;
     var debug_view: DebugView = .lit;
+    var use_punchy_look = true;
+    var exposure_ev: f32 = 0.0;
 
     while (true) {
         const frame_start = std.Io.Clock.awake.now(io);
@@ -108,6 +114,24 @@ pub fn main(init: std.process.Init) !void {
             debug_view = debug_view.next();
             std.log.info("Debug view: {s}", .{debug_view.label()});
         }
+        if (action.toggle_look_preset) {
+            use_punchy_look = !use_punchy_look;
+            std.log.info("AgX look: {s}", .{if (use_punchy_look) "punchy" else "default"});
+        }
+        if (action.exposure_ev_steps != 0) {
+            const clamped_steps = std.math.clamp(action.exposure_ev_steps, -64, 64);
+            const next_exposure_ev = exposure_ev +
+                @as(f32, @floatFromInt(clamped_steps)) * exposure_ev_step;
+            assert(std.math.isFinite(next_exposure_ev));
+            const clamped_ev = std.math.clamp(
+                next_exposure_ev,
+                -exposure_ev_limit,
+                exposure_ev_limit,
+            );
+            exposure_ev = if (clamped_ev == 0.0) 0.0 else clamped_ev;
+            const exposure_sign = if (exposure_ev >= 0.0) "+" else "";
+            std.log.info("Exposure: {s}{d:.2} EV", .{ exposure_sign, exposure_ev });
+        }
         if (action.reset_camera) {
             orbit_camera.reset();
             std.log.info("Camera reset", .{});
@@ -134,10 +158,15 @@ pub fn main(init: std.process.Init) !void {
 
         const aspect_ratio: f32 = @as(f32, @floatFromInt(drawable_size.width)) /
             @as(f32, @floatFromInt(drawable_size.height));
+        const post_process: PostProcess3D = .{
+            .exposure_ev = exposure_ev,
+            .look = if (use_punchy_look) .punchy else .default,
+        };
         const command_buffer = renderer.beginDrawing3D(
             background_clear_srgb,
             orbit_camera.camera.view3D(aspect_ratio),
             buildSceneLighting(light_elapsed_seconds),
+            post_process,
         );
         command_buffer.debug_view = debug_view;
         recordShowcaseScene(command_buffer, elapsed_seconds, assets);
@@ -146,6 +175,8 @@ pub fn main(init: std.process.Init) !void {
             drawable_size,
             assets.font,
             debug_view,
+            use_punchy_look,
+            exposure_ev,
             animation_paused,
             light_orbit_enabled,
             renderer.lastFrameStats3D(),
@@ -340,6 +371,8 @@ fn recordHudOverlay(
     drawable_size: fr.Platform.PixelSize,
     font: fr.TexturePremultipliedSRGB,
     debug_view: DebugView,
+    use_punchy_look: bool,
+    exposure_ev: f32,
     animation_paused: bool,
     light_orbit_enabled: bool,
     stats_3d: DrawStats3D,
@@ -356,12 +389,17 @@ fn recordHudOverlay(
         .meters_per_pixel = 1.0,
     });
 
-    var text_buffer: [160]u8 = undefined;
+    var text_buffer: [224]u8 = undefined;
+    const exposure_sign = if (exposure_ev >= 0.0) "+" else "";
     const hud_text = std.fmt.bufPrint(
         &text_buffer,
-        "View[V]: {s} | Anim[Space]: {s} | Sun[L]: {s} | 3D: {d} inst / {d} draws",
+        "View[V]: {s} | Look[T]: {s} | EV[[/]]: {s}{d:.2}\n" ++
+            "Anim[Space]: {s} | Sun[L]: {s} | 3D: {d} inst / {d} draws",
         .{
             debug_view.label(),
+            if (use_punchy_look) "punchy" else "default",
+            exposure_sign,
+            exposure_ev,
             if (animation_paused) "paused" else "running",
             if (light_orbit_enabled) "orbit" else "fixed",
             stats_3d.instance_count,
@@ -410,9 +448,9 @@ fn buildSceneLighting(light_elapsed_seconds: f32) Lighting3D {
 
     return .{
         .to_light = to_light,
-        // Lambertian `albedo / pi` divides by pi, so ~2.1 linear radiance gives bright diffuse
-        // (~0.67 max) while keeping untonemapped output clean on the sRGB swapchain.
-        .light_color = Vec3.init(2.1, 2.02, 1.88),
+        // True HDR linear radiance: metallic GGX specular highlights exceed 1.0 and roll off
+        // cleanly through AgX Punchy instead of hard-clipping on the sRGB swapchain.
+        .light_color = Vec3.init(4.5, 4.3, 4.0),
         .sky_ambient = Vec3.init(0.12, 0.17, 0.26),
         .ground_ambient = Vec3.init(0.05, 0.04, 0.035),
     };
@@ -435,6 +473,8 @@ const SceneInput = struct {
         toggle_pause: bool = false,
         toggle_light_orbit: bool = false,
         cycle_debug_view: bool = false,
+        toggle_look_preset: bool = false,
+        exposure_ev_steps: i32 = 0,
         reset_camera: bool = false,
         scroll_steps: i32 = 0,
         orbit_delta_x: i32 = 0,
@@ -472,6 +512,19 @@ const SceneInput = struct {
                         },
                         .v => {
                             if (event == .key_pressed) action.cycle_debug_view = true;
+                        },
+                        .t => {
+                            if (event == .key_pressed) action.toggle_look_preset = true;
+                        },
+                        .lbracket => {
+                            if (event == .key_pressed or event == .key_repeat) {
+                                action.exposure_ev_steps -|= 1;
+                            }
+                        },
+                        .rbracket => {
+                            if (event == .key_pressed or event == .key_repeat) {
+                                action.exposure_ev_steps +|= 1;
+                            }
                         },
                         .r => {
                             if (event == .key_pressed) action.reset_camera = true;

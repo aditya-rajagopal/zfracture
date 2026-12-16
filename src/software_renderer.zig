@@ -426,11 +426,13 @@ pub fn beginDrawing3D(
     clear_color: Color,
     view: Renderer.View3D,
     lighting: Renderer.Lighting3D,
+    post_process: Renderer.PostProcess3D,
 ) *Renderer.CommandBuffer3D {
     _ = self;
     _ = clear_color;
     _ = view;
     _ = lighting;
+    _ = post_process;
     @compileError("beginDrawing3D is not implemented in SoftwareRenderer");
 }
 

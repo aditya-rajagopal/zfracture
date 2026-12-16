@@ -31,6 +31,7 @@ const ModelHandle = Renderer.ModelHandle;
 const Material = Renderer.Material;
 const View3D = Renderer.View3D;
 const Lighting3D = Renderer.Lighting3D;
+const PostProcess3D = Renderer.PostProcess3D;
 const GLBLoadOptions = Renderer.GLBLoadOptions;
 const DrawStats3D = Renderer.DrawStats3D;
 const DrawCommand3D = Renderer.DrawCommand3D;
@@ -712,10 +713,8 @@ pub fn deinit(self: *Self, gpa: std.mem.Allocator, device: *const Device) void {
 pub fn onSwapchainRecreated(
     self: *Self,
     device: *const Device,
-    color_format: vk.Format,
     extent: vk.Extent2D,
 ) !void {
-    assert(color_format != .undefined);
     assert(extent.width > 0);
     assert(extent.height > 0);
 
@@ -724,12 +723,6 @@ pub fn onSwapchainRecreated(
         self.depth_image.deinit(device);
         self.depth_image = replacement_depth;
         self.depth_image.logSummary("3D depth buffer");
-    }
-
-    if (color_format != self.pipeline.color_format) {
-        const replacement_pipeline = try MeshPipeline.init(device, color_format);
-        self.pipeline.deinit(device);
-        self.pipeline = replacement_pipeline;
     }
 }
 
@@ -740,6 +733,7 @@ pub fn beginFrame(
     clear_color: Color,
     view: View3D,
     lighting: Lighting3D,
+    post_process: PostProcess3D,
     overlay_2d: *Renderer.CommandBuffer,
 ) *CommandBuffer3D {
     assert(width > 0);
@@ -751,6 +745,7 @@ pub fn beginFrame(
         clear_color,
         view,
         lighting,
+        post_process,
         self.model_primitive_counts[0..@as(usize, self.model_count)],
         overlay_2d,
     );
@@ -1229,8 +1224,8 @@ pub fn modelPrimitiveCount(self: *const Self, model: ModelHandle) u32 {
 }
 
 /// Uploads per-frame uniforms & batched instances into `frame_index`'s host buffers and records
-/// the 3D Dynamic Rendering pass (`load_op = .clear` color + depth). Leaves the swapchain color
-/// image in `.color_attachment_optimal` so an optional 2D overlay pass can composite on top.
+/// the 3D Dynamic Rendering pass (`load_op = .clear` color + depth) into the provided HDR color
+/// target. Leaves `color_image` in `.color_attachment_optimal` for subsequent post-processing.
 pub fn recordMeshPass(
     self: *Self,
     device: *const Device,
@@ -1238,6 +1233,7 @@ pub fn recordMeshPass(
     command_buffer: vk.CommandBuffer,
     color_image: vk.Image,
     color_view: vk.ImageView,
+    color_prior_read_stage: vk.PipelineStageFlags2,
     extent: vk.Extent2D,
     frame_index: u32,
     clear_color_linear: [4]f32,
@@ -1245,6 +1241,7 @@ pub fn recordMeshPass(
 ) DrawStats3D {
     assert(color_image != .null);
     assert(color_view != .null);
+    assert(color_prior_read_stage.toInt() != 0);
     assert(extent.width > 0);
     assert(extent.height > 0);
     assert(frame_index < frames_in_flight_max);
@@ -1277,11 +1274,12 @@ pub fn recordMeshPass(
 
     const vk_device = device.vk_device;
 
-    // Serialize the shared depth image against the prior in-flight frame's depth tests before
-    // discarding and clearing it; `old_layout = .undefined` lets TBDR GPUs skip loading depth.
+    // Serialize the shared HDR color target against the prior frame's post-process reads and the
+    // shared depth image against the prior frame's depth tests; `old_layout = .undefined` lets
+    // TBDR GPUs discard previous contents cleanly before clearing.
     const pre_render_barriers = [_]vk.ImageMemoryBarrier2{
         makeColorImageBarrier(color_image, .{
-            .source_stage_mask = .{ .color_attachment_output = true },
+            .source_stage_mask = color_prior_read_stage,
             .source_access_mask = .{},
             .target_stage_mask = .{ .color_attachment_output = true },
             .target_access_mask = .{ .color_attachment_write = true },
