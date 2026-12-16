@@ -14,7 +14,10 @@ const DebugView = Renderer.DebugView;
 const MeshHandle = Renderer.MeshHandle;
 const ModelHandle = Renderer.ModelHandle;
 const Lighting3D = Renderer.Lighting3D;
+const Shadow3D = Renderer.Shadow3D;
+const ShadowQuality = Renderer.ShadowQuality;
 const PostProcess3D = Renderer.PostProcess3D;
+const Environment3D = Renderer.Environment3D;
 const CommandBuffer3D = Renderer.CommandBuffer3D;
 const DrawStats3D = Renderer.DrawStats3D;
 
@@ -57,8 +60,8 @@ pub fn main(init: std.process.Init) !void {
 
     std.log.info(
         "Controls: LMB orbit, RMB pan, Scroll zoom, ESDF ground pan, R reset camera, " ++
-            "L sun orbit, V debug view, T AgX look, B bloom, [/] exposure EV, Space pause, " ++
-            "Alt+Enter fullscreen, Esc quit",
+            "L sun orbit, V debug view, H shadows, T AgX look, B bloom, [/] exposure EV, " ++
+            "Space pause, Alt+Enter fullscreen, Esc quit",
         .{},
     );
     platform.setCursorHidden(false);
@@ -78,6 +81,7 @@ pub fn main(init: std.process.Init) !void {
     var animation_paused = false;
     var light_orbit_enabled = false;
     var debug_view: DebugView = .lit;
+    var shadow_quality: ShadowQuality = .high;
     var use_punchy_look = true;
     var bloom_enabled = true;
     var exposure_ev: f32 = 0.0;
@@ -114,6 +118,10 @@ pub fn main(init: std.process.Init) !void {
         if (action.cycle_debug_view) {
             debug_view = debug_view.next();
             std.log.info("Debug view: {s}", .{debug_view.label()});
+        }
+        if (action.cycle_shadow_quality) {
+            shadow_quality = shadow_quality.next();
+            std.log.info("Shadow quality: {s}", .{shadow_quality.label()});
         }
         if (action.toggle_look_preset) {
             use_punchy_look = !use_punchy_look;
@@ -174,11 +182,20 @@ pub fn main(init: std.process.Init) !void {
                 .filter_radius = default_bloom.filter_radius,
             },
         };
+        var shadow = Shadow3D.fromQuality(shadow_quality);
+        shadow.center = orbit_camera.target;
+        shadow.half_extent_meters = 8.0;
+        shadow.half_depth_meters = 25.0;
+
+        const environment: Environment3D = .{
+            .lighting = buildSceneLighting(light_elapsed_seconds),
+            .shadow = shadow,
+            .post_process = post_process,
+        };
         const command_buffer = renderer.beginDrawing3D(
             background_clear_srgb,
             orbit_camera.camera.view3D(aspect_ratio),
-            buildSceneLighting(light_elapsed_seconds),
-            post_process,
+            environment,
         );
         command_buffer.debug_view = debug_view;
         recordShowcaseScene(command_buffer, elapsed_seconds, assets);
@@ -187,6 +204,7 @@ pub fn main(init: std.process.Init) !void {
             drawable_size,
             assets.font,
             debug_view,
+            shadow_quality,
             use_punchy_look,
             bloom_enabled,
             exposure_ev,
@@ -194,7 +212,31 @@ pub fn main(init: std.process.Init) !void {
             light_orbit_enabled,
             renderer.lastFrameStats3D(),
         );
-        renderer.endDrawing3D(command_buffer);
+        const report = renderer.endDrawing3D(command_buffer);
+        if (report.shadow_rejected) |rejection| {
+            std.log.warn(
+                "Shadow resize rejected ({t}); reverting shadow quality",
+                .{rejection.reason},
+            );
+            shadow_quality = if (rejection.active) |active_res| switch (active_res) {
+                .low_1024 => .low,
+                .medium_2048 => .high,
+                .high_4096 => .ultra,
+            } else .off;
+        }
+        if (report.dropped_quad_count > 0 or
+            report.dropped_text_byte_count > 0 or
+            report.dropped_instance_count > 0)
+        {
+            std.log.warn(
+                "Frame capacity exceeded (quads={d}, text_bytes={d}, instances={d})",
+                .{
+                    report.dropped_quad_count,
+                    report.dropped_text_byte_count,
+                    report.dropped_instance_count,
+                },
+            );
+        }
     }
 }
 
@@ -310,6 +352,7 @@ fn recordShowcaseScene(
         .emissive_factor = .{ 8.0, 2.2, 0.35 },
         .roughness = 0.45,
         .metallic = 0.0,
+        .cast_shadows = false,
     });
 
     const orbit_base_angle = elapsed_seconds * 1.15;
@@ -401,6 +444,7 @@ fn recordHudOverlay(
     drawable_size: fr.Platform.PixelSize,
     font: fr.TexturePremultipliedSRGB,
     debug_view: DebugView,
+    shadow_quality: ShadowQuality,
     use_punchy_look: bool,
     bloom_enabled: bool,
     exposure_ev: f32,
@@ -420,14 +464,15 @@ fn recordHudOverlay(
         .meters_per_pixel = 1.0,
     });
 
-    var text_buffer: [256]u8 = undefined;
+    var text_buffer: [320]u8 = undefined;
     const exposure_sign = if (exposure_ev >= 0.0) "+" else "";
     const hud_text = std.fmt.bufPrint(
         &text_buffer,
-        "View[V]: {s} | Look[T]: {s} | Bloom[B]: {s} | EV[[/]]: {s}{d:.2}\n" ++
-            "Anim[Space]: {s} | Sun[L]: {s} | 3D: {d} inst / {d} draws",
+        "View[V]: {s} | Shadow[H]: {s} | Look[T]: {s} | Bloom[B]: {s} | EV[[/]]: {s}{d:.2}\n" ++
+            "Anim[Space]: {s} | Sun[L]: {s} | 3D: {d} inst / {d} draws (shadow: {d})",
         .{
             debug_view.label(),
+            shadow_quality.label(),
             if (use_punchy_look) "punchy" else "default",
             if (bloom_enabled) "on" else "off",
             exposure_sign,
@@ -436,6 +481,7 @@ fn recordHudOverlay(
             if (light_orbit_enabled) "orbit" else "fixed",
             stats_3d.instance_count,
             stats_3d.draw_call_count,
+            stats_3d.shadow_draw_call_count,
         },
     ) catch return;
 
@@ -505,6 +551,7 @@ const SceneInput = struct {
         toggle_pause: bool = false,
         toggle_light_orbit: bool = false,
         cycle_debug_view: bool = false,
+        cycle_shadow_quality: bool = false,
         toggle_look_preset: bool = false,
         toggle_bloom: bool = false,
         exposure_ev_steps: i32 = 0,
@@ -545,6 +592,9 @@ const SceneInput = struct {
                         },
                         .v => {
                             if (event == .key_pressed) action.cycle_debug_view = true;
+                        },
+                        .h => {
+                            if (event == .key_pressed) action.cycle_shadow_quality = true;
                         },
                         .t => {
                             if (event == .key_pressed) action.toggle_look_preset = true;

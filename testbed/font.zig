@@ -107,6 +107,6 @@ pub fn main(init: std.process.Init) !void {
         cmd.pushText(half_width - size.width / 2, half_height - size.height / 2, text, font, layout);
         cmd.pushText(10, 10, writer.buffered(), font, .{ .scale = 1 });
 
-        renderer.endDrawing2D(arena.allocator(), cmd);
+        _ = renderer.endDrawing2D(arena.allocator(), cmd);
     }
 }

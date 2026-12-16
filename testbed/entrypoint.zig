@@ -142,6 +142,6 @@ pub fn main(init: std.process.Init) !void {
                 .texture = bitmap,
             },
         );
-        renderer.endDrawing2D(arena.allocator(), commands);
+        _ = renderer.endDrawing2D(arena.allocator(), commands);
     }
 }

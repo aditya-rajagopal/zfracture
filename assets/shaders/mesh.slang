@@ -19,7 +19,7 @@ struct GPUInstance {
 struct FrameUniforms {
     column_major float4x4 view_projection;
     float3 camera_position;
-    uint debug_view; // 0 = lit, 1 = world normals, 2 = UV checker.
+    uint debug_view; // 0 = lit, 1 = world normals, 2 = UV checker, 3 = shadow visibility.
     float3 to_light; // Unit vector pointing from surface toward directional sun.
     float _pad0;
     float3 light_color; // Linear RGB radiance.
@@ -28,6 +28,15 @@ struct FrameUniforms {
     float _pad2;
     float3 ground_ambient; // Linear RGB (-Y hemisphere).
     float _pad3;
+    column_major float4x4 light_view_projection;
+    float shadow_texel_world_size;
+    float shadow_normal_bias_texels;
+    float shadow_resolution;
+    float shadow_inv_resolution;
+    float shadow_edge_fade_fraction;
+    uint shadow_filter_mode; // 0 = 2x2 PCF, 1 = 3x3 PCF, 2 = 5x5 tent, 3 = 7x7 tent.
+    uint shadow_enabled;
+    float _pad4;
 };
 
 struct MeshPushConstants {
@@ -57,6 +66,12 @@ Texture2D<float4> emissive_texture;
 
 [[vk::binding(6, 0)]]
 SamplerState material_sampler;
+
+[[vk::binding(7, 0)]]
+Texture2D<float> shadow_map;
+
+[[vk::binding(8, 0)]]
+SamplerComparisonState shadow_sampler;
 
 struct VertexInput {
     [[vk::location(0)]] float3 position;
@@ -101,6 +116,169 @@ float3 fresnelSchlickRoughness(float cos_theta, float3 f0, float roughness) {
 float3 hemisphereColor(float3 direction) {
     float sky_weight = direction.y * 0.5 + 0.5;
     return lerp(frame.ground_ambient, frame.sky_ambient, sky_weight);
+}
+
+struct ShadowSample {
+    float visibility;
+    float edge_fade;
+    bool in_frustum;
+};
+
+float sampleShadow3x3PCF(float2 shadow_uv, float shadow_depth) {
+    float step_uv = frame.shadow_inv_resolution;
+    float sum = 0.0;
+    [unroll]
+    for (int y = -1; y <= 1; y++) {
+        [unroll]
+        for (int x = -1; x <= 1; x++) {
+            float2 offset = float2(float(x), float(y)) * step_uv;
+            sum += shadow_map.SampleCmpLevelZero(shadow_sampler, shadow_uv + offset, shadow_depth);
+        }
+    }
+    return sum * (1.0 / 9.0);
+}
+
+// 9-tap 5x5 bilinear tent PCF (weights sum to 144).
+float sampleShadowTent5x5(float2 shadow_uv, float shadow_depth) {
+    float2 texel_coord = shadow_uv * frame.shadow_resolution - 0.5;
+    float2 base_texel = floor(texel_coord);
+    float2 frac_texel = texel_coord - base_texel;
+    float inv_res = frame.shadow_inv_resolution;
+
+    float uw0 = 4.0 - 3.0 * frac_texel.x;
+    float uw1 = 7.0;
+    float uw2 = 1.0 + 3.0 * frac_texel.x;
+    float u0 = -2.0 + (3.0 - 2.0 * frac_texel.x) / uw0;
+    float u1 = (3.0 + frac_texel.x) / uw1;
+    float u2 = 2.0 + frac_texel.x / uw2;
+
+    float vw0 = 4.0 - 3.0 * frac_texel.y;
+    float vw1 = 7.0;
+    float vw2 = 1.0 + 3.0 * frac_texel.y;
+    float v0 = -2.0 + (3.0 - 2.0 * frac_texel.y) / vw0;
+    float v1 = (3.0 + frac_texel.y) / vw1;
+    float v2 = 2.0 + frac_texel.y / vw2;
+
+    float u_offsets[3] = { u0, u1, u2 };
+    float v_offsets[3] = { v0, v1, v2 };
+    float u_weights[3] = { uw0, uw1, uw2 };
+    float v_weights[3] = { vw0, vw1, vw2 };
+
+    float sum = 0.0;
+    [unroll]
+    for (int y = 0; y < 3; y++) {
+        [unroll]
+        for (int x = 0; x < 3; x++) {
+            float2 sample_uv = (base_texel + float2(u_offsets[x], v_offsets[y]) + 0.5) * inv_res;
+            float tap = shadow_map.SampleCmpLevelZero(shadow_sampler, sample_uv, shadow_depth);
+            sum += tap * (u_weights[x] * v_weights[y]);
+        }
+    }
+    return sum * (1.0 / 144.0);
+}
+
+// 16-tap 7x7 bilinear tent PCF (weights sum to 1024).
+float sampleShadowTent7x7(float2 shadow_uv, float shadow_depth) {
+    float2 texel_coord = shadow_uv * frame.shadow_resolution - 0.5;
+    float2 base_texel = floor(texel_coord);
+    float2 frac_texel = texel_coord - base_texel;
+    float inv_res = frame.shadow_inv_resolution;
+
+    float uw0 = 5.0 - 4.0 * frac_texel.x;
+    float uw1 = 15.0 - 4.0 * frac_texel.x;
+    float uw2 = 11.0 + 4.0 * frac_texel.x;
+    float uw3 = 1.0 + 4.0 * frac_texel.x;
+    float u0 = -3.0 + (4.0 - 3.0 * frac_texel.x) / uw0;
+    float u1 = -1.0 + (8.0 - frac_texel.x) / uw1;
+    float u2 = 1.0 + (4.0 + 3.0 * frac_texel.x) / uw2;
+    float u3 = 3.0 + frac_texel.x / uw3;
+
+    float vw0 = 5.0 - 4.0 * frac_texel.y;
+    float vw1 = 15.0 - 4.0 * frac_texel.y;
+    float vw2 = 11.0 + 4.0 * frac_texel.y;
+    float vw3 = 1.0 + 4.0 * frac_texel.y;
+    float v0 = -3.0 + (4.0 - 3.0 * frac_texel.y) / vw0;
+    float v1 = -1.0 + (8.0 - frac_texel.y) / vw1;
+    float v2 = 1.0 + (4.0 + 3.0 * frac_texel.y) / vw2;
+    float v3 = 3.0 + frac_texel.y / vw3;
+
+    float u_offsets[4] = { u0, u1, u2, u3 };
+    float v_offsets[4] = { v0, v1, v2, v3 };
+    float u_weights[4] = { uw0, uw1, uw2, uw3 };
+    float v_weights[4] = { vw0, vw1, vw2, vw3 };
+
+    float sum = 0.0;
+    [unroll]
+    for (int y = 0; y < 4; y++) {
+        [unroll]
+        for (int x = 0; x < 4; x++) {
+            float2 sample_uv = (base_texel + float2(u_offsets[x], v_offsets[y]) + 0.5) * inv_res;
+            float tap = shadow_map.SampleCmpLevelZero(shadow_sampler, sample_uv, shadow_depth);
+            sum += tap * (u_weights[x] * v_weights[y]);
+        }
+    }
+    return sum * (1.0 / 1024.0);
+}
+
+float sampleShadowFiltered(float2 shadow_uv, float shadow_depth) {
+    if (frame.shadow_filter_mode == 0) {
+        return shadow_map.SampleCmpLevelZero(shadow_sampler, shadow_uv, shadow_depth);
+    }
+    if (frame.shadow_filter_mode == 1) {
+        return sampleShadow3x3PCF(shadow_uv, shadow_depth);
+    }
+    if (frame.shadow_filter_mode == 2) {
+        return sampleShadowTent5x5(shadow_uv, shadow_depth);
+    }
+    return sampleShadowTent7x7(shadow_uv, shadow_depth);
+}
+
+ShadowSample evaluateShadow(
+    float3 world_position,
+    float3 geometric_normal,
+    float geometric_n_dot_l
+) {
+    ShadowSample result;
+    result.visibility = 1.0;
+    result.edge_fade = 0.0;
+    result.in_frustum = false;
+
+    if (frame.shadow_enabled == 0) {
+        return result;
+    }
+
+    // Offset along the geometric normal so grazing surfaces avoid self-shadowing.
+    float slope_scale = saturate(1.0 - geometric_n_dot_l);
+    float normal_offset = frame.shadow_texel_world_size * frame.shadow_normal_bias_texels *
+        (0.25 + 0.75 * slope_scale);
+    float3 biased_position = world_position + geometric_normal * normal_offset;
+
+    float4 light_clip = mul(frame.light_view_projection, float4(biased_position, 1.0));
+    float3 light_ndc = light_clip.xyz / light_clip.w;
+    // Vulkan NDC +Y and texture +V both point down, and depth is already in [0, 1].
+    float2 shadow_uv = light_ndc.xy * 0.5 + 0.5;
+    float shadow_depth = light_ndc.z;
+
+    if (any(shadow_uv < 0.0) || any(shadow_uv > 1.0) ||
+        shadow_depth <= 0.0 || shadow_depth >= 1.0)
+    {
+        return result;
+    }
+
+    result.in_frustum = true;
+    float raw_visibility = sampleShadowFiltered(shadow_uv, shadow_depth);
+
+    if (frame.shadow_edge_fade_fraction > 0.0) {
+        float edge_distance = max(abs(light_ndc.x), abs(light_ndc.y));
+        float fade_start = 1.0 - frame.shadow_edge_fade_fraction;
+        float fade = smoothstep(fade_start, 1.0, edge_distance);
+        result.edge_fade = fade;
+        result.visibility = lerp(raw_visibility, 1.0, fade);
+        return result;
+    }
+
+    result.visibility = raw_visibility;
+    return result;
 }
 
 [shader("vertex")]
@@ -192,6 +370,26 @@ float4 fragmentMain(VertexOutput input) : SV_Target {
         return float4(input.base_color.rgb * uv_shade, input.base_color.a);
     }
 
+    if (frame.debug_view == 3) {
+        if (frame.shadow_enabled == 0) {
+            return float4(0.25, 0.25, 0.25, 1.0);
+        }
+        float geo_n_dot_l = max(dot(geometric_normal, frame.to_light), 0.0);
+        ShadowSample debug_shadow = evaluateShadow(
+            input.world_position,
+            geometric_normal,
+            geo_n_dot_l
+        );
+        if (!debug_shadow.in_frustum) {
+            return float4(0.14, 0.11, 0.08, 1.0);
+        }
+        // Show shadow visibility with a cyan tint over the frustum edge-fade band.
+        float vis = debug_shadow.visibility;
+        float3 shade = float3(vis * vis, vis * vis, vis * vis);
+        shade = lerp(shade, float3(0.08, 0.45, 0.75), 0.35 * debug_shadow.edge_fade);
+        return float4(shade, 1.0);
+    }
+
     // glTF 2.0 metallic-roughness + packed ORM: base_color and emissive are hardware sRGB-decoded;
     // ORM is linear UNORM with R = ambient occlusion, G = roughness, B = metallic.
     float4 base_color_sample = base_color_texture.Sample(material_sampler, input.uv);
@@ -228,7 +426,14 @@ float4 fragmentMain(VertexOutput input) : SV_Target {
         float3 fresnel = fresnelSchlick(h_dot_v, f0);
         float3 specular = (distribution * geometry * fresnel) / (4.0 * n_dot_v * n_dot_l + 1e-4);
         float3 diffuse = (1.0 - fresnel) * (1.0 - metallic) * albedo / pi;
-        direct = (diffuse + specular) * frame.light_color * n_dot_l;
+        float geo_n_dot_l = max(dot(geometric_normal, light_dir), 0.0);
+        ShadowSample shadow_sample = evaluateShadow(
+            input.world_position,
+            geometric_normal,
+            geo_n_dot_l
+        );
+        // Shadows attenuate direct sunlight only, not ambient or emissive.
+        direct = (diffuse + specular) * frame.light_color * n_dot_l * shadow_sample.visibility;
     }
 
     // Split hemispheric ambient into diffuse + reflection-vector specular so metals read on

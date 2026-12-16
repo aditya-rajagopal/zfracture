@@ -38,6 +38,7 @@ pub const SelectedDevice = struct {
     supports_compute_on_graphics_queue: bool,
     supports_device_local_host_visible: bool,
     supports_sampler_anisotropy: bool,
+    supports_depth_clamp: bool,
     swapchain_maintenance_1: SwapchainMaintenanceVariant,
     properties: vk.PhysicalDeviceProperties,
     driver_properties: vk.PhysicalDeviceDriverProperties,
@@ -47,6 +48,7 @@ pub const SelectedDevice = struct {
 const Vulkan14FeatureSupport = struct {
     swapchain_maintenance_1: SwapchainMaintenanceVariant,
     sampler_anisotropy: bool,
+    depth_clamp: bool,
 };
 
 const SurfaceMaintenanceSupport = struct {
@@ -224,6 +226,10 @@ pub fn init(config: InitConfig) !Device {
         .p_next = &features_11,
         .features = .{
             .sampler_anisotropy = if (selected_device.supports_sampler_anisotropy)
+                .true
+            else
+                .false,
+            .depth_clamp = if (selected_device.supports_depth_clamp)
                 .true
             else
                 .false,
@@ -469,6 +475,7 @@ fn evaluatePhysicalDevice(
         .supports_compute_on_graphics_queue = queues.supports_compute,
         .supports_device_local_host_visible = supports_device_local_host_visible,
         .supports_sampler_anisotropy = feature_support.sampler_anisotropy,
+        .supports_depth_clamp = feature_support.depth_clamp,
         .swapchain_maintenance_1 = feature_support.swapchain_maintenance_1,
         .properties = properties,
         .driver_properties = driver_properties,
@@ -500,6 +507,7 @@ fn queryVulkan14Features(
     const has_synchronization_2 = features_13.synchronization_2 == .true;
     const has_push_descriptor = features_14.push_descriptor == .true;
     const has_sampler_anisotropy = features2.features.sampler_anisotropy == .true;
+    const has_depth_clamp = features2.features.depth_clamp == .true;
     const active_maintenance: SwapchainMaintenanceVariant = if (extension_maintenance != .none and
         features_swapchain_maintenance_1.swapchain_maintenance_1 == .true)
         extension_maintenance
@@ -508,7 +516,7 @@ fn queryVulkan14Features(
     std.log.debug(
         "    Vulkan 1.4 features: shader_draw_parameters={}, scalar_block_layout={}, " ++
             "dynamic_rendering={}, synchronization_2={}, push_descriptor={}, " ++
-            "sampler_anisotropy={}, swapchain_maintenance1={t}",
+            "sampler_anisotropy={}, depth_clamp={}, swapchain_maintenance1={t}",
         .{
             has_shader_draw_parameters,
             has_scalar_block_layout,
@@ -516,6 +524,7 @@ fn queryVulkan14Features(
             has_synchronization_2,
             has_push_descriptor,
             has_sampler_anisotropy,
+            has_depth_clamp,
             active_maintenance,
         },
     );
@@ -531,6 +540,7 @@ fn queryVulkan14Features(
     return .{
         .swapchain_maintenance_1 = active_maintenance,
         .sampler_anisotropy = has_sampler_anisotropy,
+        .depth_clamp = has_depth_clamp,
     };
 }
 
@@ -770,12 +780,13 @@ fn logSelectedDevice(selected: SelectedDevice) void {
     );
     std.log.info(
         "    Memory: device_local_host_visible={}, swapchain_maintenance1={t}, " ++
-            "sampler_anisotropy={} (max={d:.1}x)",
+            "sampler_anisotropy={} (max={d:.1}x), depth_clamp={}",
         .{
             selected.supports_device_local_host_visible,
             selected.swapchain_maintenance_1,
             selected.supports_sampler_anisotropy,
             selected.properties.limits.max_sampler_anisotropy,
+            selected.supports_depth_clamp,
         },
     );
 }

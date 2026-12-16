@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const types = @import("types.zig");
 const collision = @import("collision.zig");
@@ -18,7 +19,8 @@ pub const CommonConfig = struct {
 
     missing_texture_color: Color = .magenta,
     /// Maximum quads (rectangles plus non-space expanded text glyphs) emitted per frame.
-    /// Must be in `1..=draw_count_limit`; exceeding it at render time panics.
+    /// Must be in `1..=draw_count_limit`; exceeding it panics in debug builds and drops excess
+    /// quads in release builds.
     /// Mid-frame `pushClear` commands do not count toward this limit.
     /// `VulkanRenderer` counts every submitted quad in a non-empty viewport with a valid
     /// `source_rect` (clipping and subpixel culling happen on the GPU); `SoftwareRenderer`
@@ -181,6 +183,8 @@ pub const CommandBuffer = struct {
     commands: std.ArrayList(Command),
     string_bytes: [4096]u8 = undefined,
     string_bytes_used: usize = 0,
+    dropped_quad_count: u32 = 0,
+    dropped_text_byte_count: u32 = 0,
     width: u16 = 0,
     height: u16 = 0,
     clear_color: Color = .black,
@@ -195,10 +199,13 @@ pub const CommandBuffer = struct {
         view: View,
     ) void {
         if (width == 0 or height == 0) @panic("Command buffer viewport must be nonempty");
+        assert(self.commands.capacity > 0);
         self.width = width;
         self.height = height;
         self.clear_color = clear_color;
         self.string_bytes_used = 0;
+        self.dropped_quad_count = 0;
+        self.dropped_text_byte_count = 0;
         self.commands.clearRetainingCapacity();
         self.pushView(view);
     }
@@ -213,13 +220,16 @@ pub const CommandBuffer = struct {
         std.debug.assert(self.height > 0);
         std.debug.assert(view.meters_per_pixel > 0);
         const viewport = view.viewport orelse Rect{ .width = self.width, .height = self.height };
-        self.view = view;
-        self.view.viewport = viewport;
+        var resolved_view = view;
+        resolved_view.viewport = viewport;
+        self.commands.appendBounded(.{ .set_view = resolved_view }) catch {
+            if (builtin.mode == .debug) @panic("Frontend command buffer capacity exceeded");
+            return;
+        };
+        self.view = resolved_view;
         const clip = viewport.clippedTo(self.width, self.height);
         const min = self.worldFromScreen(@floatFromInt(clip.x), @floatFromInt(clip.y));
         const max = self.worldFromScreen(@floatFromInt(clip.right()), @floatFromInt(clip.bottom()));
-        self.commands.appendBounded(.{ .set_view = self.view }) catch
-            @panic("Frontend command buffer capacity exceeded");
         self.visible_bounds = .{ .min_x = min.x, .min_y = min.y, .max_x = max.x, .max_y = max.y };
     }
 
@@ -230,7 +240,11 @@ pub const CommandBuffer = struct {
         std.debug.assert(self.commands.items.len > 0);
         self.commands.appendBounded(.{
             .clear_screen = .{ .r = color.r, .g = color.g, .b = color.b },
-        }) catch @panic("Frontend command buffer capacity exceeded");
+        }) catch {
+            if (builtin.mode == .debug) @panic("Frontend command buffer capacity exceeded");
+            self.dropped_quad_count +|= 1;
+            return;
+        };
     }
 
     pub fn pushRect(
@@ -263,11 +277,16 @@ pub const CommandBuffer = struct {
             .tint_srgb = config.tint_srgb,
             .flip_x = config.flip_x,
             .flip_y = config.flip_y,
-        } }) catch @panic("Frontend command buffer capacity exceeded");
+        } }) catch {
+            if (builtin.mode == .debug) @panic("Frontend command buffer capacity exceeded");
+            self.dropped_quad_count +|= 1;
+            return;
+        };
     }
 
     /// Draw from the top-left using a Monogram atlas. Text is copied before returning.
-    /// Exceeding the frame's 4096-byte string buffer panics, like exceeding the command buffer.
+    /// Exceeding the 4096-byte string buffer or command buffer panics in debug builds and drops
+    /// text in release builds.
     pub fn pushText(
         self: *CommandBuffer,
         x: f32,
@@ -278,8 +297,13 @@ pub const CommandBuffer = struct {
     ) void {
         std.debug.assert(self.width > 0 and self.height > 0);
         if (text.len == 0 or config.scale == 0) return;
+        const text_len_u32: u32 = @intCast(@min(text.len, std.math.maxInt(u32)));
         const start = self.string_bytes_used;
-        if (text.len > self.string_bytes.len - start) @panic("Frame string buffer capacity exceeded");
+        if (text.len > self.string_bytes.len - start) {
+            if (builtin.mode == .debug) @panic("Frame string buffer capacity exceeded");
+            self.dropped_text_byte_count +|= text_len_u32;
+            return;
+        }
         self.commands.appendBounded(.{ .draw_text = .{
             .x = x,
             .y = y,
@@ -287,7 +311,11 @@ pub const CommandBuffer = struct {
             .string_len = @intCast(text.len),
             .font = font,
             .config = config,
-        } }) catch @panic("Frontend command buffer capacity exceeded");
+        } }) catch {
+            if (builtin.mode == .debug) @panic("Frontend command buffer capacity exceeded");
+            self.dropped_text_byte_count +|= text_len_u32;
+            return;
+        };
         @memcpy(self.string_bytes[start..][0..text.len], text);
         self.string_bytes_used += text.len;
     }
@@ -439,12 +467,14 @@ pub const DebugView = enum(u32) {
     lit = 0,
     world_normals = 1,
     uv_checker = 2,
+    shadow_visibility = 3,
 
     pub fn next(self: DebugView) DebugView {
         return switch (self) {
             .lit => .world_normals,
             .world_normals => .uv_checker,
-            .uv_checker => .lit,
+            .uv_checker => .shadow_visibility,
+            .shadow_visibility => .lit,
         };
     }
 
@@ -453,6 +483,7 @@ pub const DebugView = enum(u32) {
             .lit => "lit",
             .world_normals => "world normals",
             .uv_checker => "UV checker",
+            .shadow_visibility => "shadow visibility",
         };
     }
 };
@@ -475,6 +506,8 @@ pub const Material = struct {
     orm_texture: ?TextureLinear = null,
     normal_texture: ?TextureLinear = null,
     emissive_texture: ?TextureSRGB = null,
+    /// When false, geometry using this material is omitted from the shadow pass.
+    cast_shadows: bool = true,
 };
 
 pub const View3D = struct {
@@ -487,6 +520,121 @@ pub const Lighting3D = struct {
     light_color: Vec3,
     sky_ambient: Vec3,
     ground_ambient: Vec3,
+};
+
+/// Square shadow-map resolution in texels. Changing this at runtime recreates the depth target.
+pub const ShadowResolution = enum(u32) {
+    low_1024 = 1024,
+    medium_2048 = 2048,
+    high_4096 = 4096,
+
+    pub fn pixels(self: ShadowResolution) u32 {
+        return @backingInt(self);
+    }
+
+    pub fn fromPixels(size_pixels: u32) ?ShadowResolution {
+        return switch (size_pixels) {
+            @backingInt(ShadowResolution.low_1024) => .low_1024,
+            @backingInt(ShadowResolution.medium_2048) => .medium_2048,
+            @backingInt(ShadowResolution.high_4096) => .high_4096,
+            else => null,
+        };
+    }
+};
+
+/// Hardware-PCF shadow filtering mode.
+pub const ShadowFilter = enum(u32) {
+    /// Single 2x2 bilinear comparison tap.
+    pcf_2x2 = 0,
+    /// 3x3 grid of 2x2 comparison taps (9 taps).
+    pcf_3x3 = 1,
+    /// 5x5 tent filter packed into 9 bilinear comparison taps.
+    tent_5x5 = 2,
+    /// 7x7 tent filter packed into 16 bilinear comparison taps.
+    tent_7x7 = 3,
+};
+
+/// Shadow preset combining a resolution and filter mode.
+pub const ShadowQuality = enum {
+    off,
+    low,
+    medium,
+    high,
+    ultra,
+
+    pub fn next(self: ShadowQuality) ShadowQuality {
+        return switch (self) {
+            .off => .low,
+            .low => .medium,
+            .medium => .high,
+            .high => .ultra,
+            .ultra => .off,
+        };
+    }
+
+    pub fn label(self: ShadowQuality) []const u8 {
+        return switch (self) {
+            .off => "off",
+            .low => "low (1024 2x2)",
+            .medium => "med (2048 3x3)",
+            .high => "high (2048 5x5)",
+            .ultra => "ultra (4096 7x7)",
+        };
+    }
+};
+
+/// Shadow acne bias parameters for the shadow pass (depth) and lighting pass (normal offset).
+pub const ShadowBias = struct {
+    /// Receiver offset along the geometric normal in shadow texels, scaled by `1 - NdotL`.
+    normal_texels: f32 = 1.5,
+    /// Constant rasterizer depth bias applied during the shadow pass.
+    depth_constant: f32 = 1.25,
+    /// Slope-scaled rasterizer depth bias applied during the shadow pass.
+    depth_slope: f32 = 1.75,
+
+    pub const default: ShadowBias = .{};
+};
+
+/// Directional orthographic shadow map settings. `center` is snapped to shadow texels in light
+/// space to avoid edge swimming when moving.
+pub const Shadow3D = struct {
+    enabled: bool = true,
+    resolution: ShadowResolution = .medium_2048,
+    filter: ShadowFilter = .tent_5x5,
+    center: Vec3 = Vec3.zero,
+    /// Half-width and half-height of the orthographic shadow box in meters.
+    half_extent_meters: f32 = 12.0,
+    /// Half-depth along the light axis (`clip_near = -half_depth`, `clip_far = +half_depth`).
+    half_depth_meters: f32 = 30.0,
+    /// Outer fraction `[0.0, 0.5]` of the shadow box over which shadows fade to lit.
+    edge_fade_fraction: f32 = 0.10,
+    bias: ShadowBias = .default,
+
+    pub fn fromQuality(quality: ShadowQuality) Shadow3D {
+        return switch (quality) {
+            .off => .{ .enabled = false },
+            .low => .{
+                .enabled = true,
+                .resolution = .low_1024,
+                .filter = .pcf_2x2,
+            },
+            .medium => .{
+                .enabled = true,
+                .resolution = .medium_2048,
+                .filter = .pcf_3x3,
+            },
+            .high => .{
+                .enabled = true,
+                .resolution = .medium_2048,
+                .filter = .tent_5x5,
+            },
+            .ultra => .{
+                .enabled = true,
+                .resolution = .high_4096,
+                .filter = .tent_7x7,
+            },
+        };
+    }
 };
 
 /// ASC-CDL grading applied in AgX log/sigmoid space after the contrast curve and before the
@@ -562,15 +710,87 @@ pub const PostProcess3D = struct {
     bloom: Bloom3D = .{},
 };
 
+pub const Environment3D = struct {
+    lighting: Lighting3D,
+    shadow: Shadow3D = .{},
+    post_process: PostProcess3D = .{},
+
+    pub fn assertValid(self: Environment3D) void {
+        const lighting = self.lighting;
+        const shadow = self.shadow;
+        const post_process = self.post_process;
+        assertVec3Finite(lighting.to_light);
+        assertVec3Finite(lighting.light_color);
+        assertVec3Finite(lighting.sky_ambient);
+        assertVec3Finite(lighting.ground_ambient);
+        assertVec3Finite(shadow.center);
+        assert(std.math.isFinite(shadow.half_extent_meters));
+        assert(shadow.half_extent_meters > 0.0);
+        assert(std.math.isFinite(shadow.half_depth_meters));
+        assert(shadow.half_depth_meters > 0.0);
+        assert(shadow.edge_fade_fraction >= 0.0);
+        assert(shadow.edge_fade_fraction <= 0.5);
+        assert(std.math.isFinite(shadow.bias.normal_texels));
+        assert(shadow.bias.normal_texels >= 0.0);
+        assert(std.math.isFinite(shadow.bias.depth_constant));
+        assert(shadow.bias.depth_constant >= 0.0);
+        assert(std.math.isFinite(shadow.bias.depth_slope));
+        assert(shadow.bias.depth_slope >= 0.0);
+        assert(post_process.exposure_ev >= PostProcess3D.exposure_ev_min);
+        assert(post_process.exposure_ev <= PostProcess3D.exposure_ev_max);
+        assertVec3Finite(post_process.look.slope);
+        assert(post_process.look.slope.x >= 0.0);
+        assert(post_process.look.slope.y >= 0.0);
+        assert(post_process.look.slope.z >= 0.0);
+        assertVec3Finite(post_process.look.offset);
+        assertVec3Finite(post_process.look.power);
+        assert(post_process.look.power.x > 0.0);
+        assert(post_process.look.power.y > 0.0);
+        assert(post_process.look.power.z > 0.0);
+        assert(std.math.isFinite(post_process.look.saturation));
+        assert(post_process.look.saturation >= 0.0);
+        assert(std.math.isFinite(post_process.bloom.intensity));
+        assert(post_process.bloom.intensity >= 0.0);
+        assert(std.math.isFinite(post_process.bloom.threshold));
+        assert(post_process.bloom.threshold >= 0.0);
+        assert(post_process.bloom.soft_knee_fraction >= 0.0);
+        assert(post_process.bloom.soft_knee_fraction <= 1.0);
+        assert(std.math.isFinite(post_process.bloom.filter_radius));
+        assert(post_process.bloom.filter_radius >= 0.0);
+    }
+};
+
 pub const GLBLoadOptions = struct {
     /// When true, centers vertices around the scene AABB midpoint and scales so the maximum
     /// extent equals 1.0. Default preserves authored metric scale.
     normalize_to_unit_extent: bool = false,
 };
 
+pub const ShadowRejectionReason = enum {
+    out_of_memory,
+    device_error,
+};
+
+pub const ShadowRejection = struct {
+    /// Requested resolution (`null` when disabling shadows).
+    requested: ?ShadowResolution,
+    /// Existing shadow target resolution kept in place (`null` when shadows are off).
+    active: ?ShadowResolution,
+    reason: ShadowRejectionReason,
+};
+
+pub const FrameReport = struct {
+    presented: bool = false,
+    dropped_quad_count: u32 = 0,
+    dropped_text_byte_count: u32 = 0,
+    dropped_instance_count: u32 = 0,
+    shadow_rejected: ?ShadowRejection = null,
+};
+
 pub const DrawStats3D = struct {
     instance_count: u32 = 0,
     draw_call_count: u32 = 0,
+    shadow_draw_call_count: u32 = 0,
 };
 
 pub const Scene3DConfig = struct {
@@ -582,8 +802,8 @@ pub const Scene3DConfig = struct {
     model_capacity: u32 = 64,
     model_primitive_capacity: u32 = 512,
     /// Maximum expanded 3D mesh instances emitted per frame (each `pushModel` expands into
-    /// `modelPrimitiveCount(model)` instances). Exceeding this limit panics at push time in all
-    /// build modes.
+    /// `modelPrimitiveCount(model)` instances). Exceeding this limit panics in debug builds and
+    /// drops excess instances in release builds.
     instance_capacity: u32 = 1024,
 };
 
@@ -606,11 +826,10 @@ pub const CommandBuffer3D = struct {
     draw_count: u32 = 0,
     instance_capacity: u32 = 0,
     instance_count: u32 = 0,
+    dropped_instance_count: u32 = 0,
     model_primitive_counts: []const u32 = &.{},
     clear_color: Color = .black,
     view: View3D = undefined,
-    lighting: Lighting3D = undefined,
-    post_process: PostProcess3D = .{},
     debug_view: DebugView = .lit,
     width: u16 = 0,
     height: u16 = 0,
@@ -623,8 +842,6 @@ pub const CommandBuffer3D = struct {
         height: u16,
         clear_color: Color,
         view: View3D,
-        lighting: Lighting3D,
-        post_process: PostProcess3D,
         model_primitive_counts: []const u32,
         overlay_2d: *CommandBuffer,
     ) void {
@@ -635,39 +852,13 @@ pub const CommandBuffer3D = struct {
         assertColorFinite(clear_color);
         assertMat4Finite(view.view_projection);
         assertVec3Finite(view.camera_position);
-        assertVec3Finite(lighting.to_light);
-        assertVec3Finite(lighting.light_color);
-        assertVec3Finite(lighting.sky_ambient);
-        assertVec3Finite(lighting.ground_ambient);
-        assert(post_process.exposure_ev >= PostProcess3D.exposure_ev_min);
-        assert(post_process.exposure_ev <= PostProcess3D.exposure_ev_max);
-        assertVec3Finite(post_process.look.slope);
-        assert(post_process.look.slope.x >= 0.0);
-        assert(post_process.look.slope.y >= 0.0);
-        assert(post_process.look.slope.z >= 0.0);
-        assertVec3Finite(post_process.look.offset);
-        assertVec3Finite(post_process.look.power);
-        assert(post_process.look.power.x > 0.0);
-        assert(post_process.look.power.y > 0.0);
-        assert(post_process.look.power.z > 0.0);
-        assert(std.math.isFinite(post_process.look.saturation));
-        assert(post_process.look.saturation >= 0.0);
-        assert(std.math.isFinite(post_process.bloom.intensity));
-        assert(post_process.bloom.intensity >= 0.0);
-        assert(std.math.isFinite(post_process.bloom.threshold));
-        assert(post_process.bloom.threshold >= 0.0);
-        assert(post_process.bloom.soft_knee_fraction >= 0.0);
-        assert(post_process.bloom.soft_knee_fraction <= 1.0);
-        assert(std.math.isFinite(post_process.bloom.filter_radius));
-        assert(post_process.bloom.filter_radius >= 0.0);
         self.draw_count = 0;
         self.instance_capacity = @intCast(self.draws.len);
         self.instance_count = 0;
+        self.dropped_instance_count = 0;
         self.model_primitive_counts = model_primitive_counts;
         self.clear_color = clear_color;
         self.view = view;
-        self.lighting = lighting;
-        self.post_process = post_process;
         self.debug_view = .lit;
         self.width = width;
         self.height = height;
@@ -700,7 +891,9 @@ pub const CommandBuffer3D = struct {
         assert(material.occlusion_strength >= 0.0);
         assert(material.occlusion_strength <= 1.0);
         if (self.instance_count >= self.instance_capacity) {
-            @panic("3D instance capacity exceeded");
+            if (builtin.mode == .debug) @panic("3D instance capacity exceeded");
+            self.dropped_instance_count +|= 1;
+            return;
         }
         assert(self.draw_count < self.draws.len);
 
@@ -728,7 +921,9 @@ pub const CommandBuffer3D = struct {
         const primitive_count = self.model_primitive_counts[@as(usize, model_index)];
         assert(primitive_count > 0);
         if (primitive_count > self.instance_capacity - self.instance_count) {
-            @panic("3D instance capacity exceeded");
+            if (builtin.mode == .debug) @panic("3D instance capacity exceeded");
+            self.dropped_instance_count +|= primitive_count;
+            return;
         }
         assert(self.draw_count < self.draws.len);
 
@@ -908,18 +1103,18 @@ pub fn assertBackendApi(comptime Backend: type) void {
         "endDrawing2D",
         .mut_self,
         &.{ std.mem.Allocator, *CommandBuffer },
-        void,
+        FrameReport,
         false,
     );
     assertMethod(
         Backend,
         "beginDrawing3D",
         .mut_self,
-        &.{ Color, View3D, Lighting3D, PostProcess3D },
+        &.{ Color, View3D, Environment3D },
         *CommandBuffer3D,
         false,
     );
-    assertMethod(Backend, "endDrawing3D", .mut_self, &.{*CommandBuffer3D}, void, false);
+    assertMethod(Backend, "endDrawing3D", .mut_self, &.{*CommandBuffer3D}, FrameReport, false);
 }
 
 const SelfAccess = enum { const_self, mut_self };

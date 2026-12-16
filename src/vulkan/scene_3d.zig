@@ -22,6 +22,7 @@ const TransferContext = resources.TransferContext;
 const TextureTable = resources.TextureTable;
 const makeImageBarrier = resources.makeImageBarrier;
 const makeColorImageBarrier = resources.makeColorImageBarrier;
+const ShadowMap = @import("shadow_map.zig");
 
 const Vertex3D = Renderer.Vertex3D;
 const MeshHandle = Renderer.MeshHandle;
@@ -31,7 +32,7 @@ const ModelHandle = Renderer.ModelHandle;
 const Material = Renderer.Material;
 const View3D = Renderer.View3D;
 const Lighting3D = Renderer.Lighting3D;
-const PostProcess3D = Renderer.PostProcess3D;
+const Shadow3D = Renderer.Shadow3D;
 const GLBLoadOptions = Renderer.GLBLoadOptions;
 const DrawStats3D = Renderer.DrawStats3D;
 const DrawCommand3D = Renderer.DrawCommand3D;
@@ -58,7 +59,7 @@ const GPUInstance = extern struct {
     occlusion_strength: f32 = 0.0,
 };
 
-// 16-byte-aligned scalar-layout match for `struct FrameUniforms` in `assets/shaders/mesh.slang`.
+// 16-byte-aligned scalar-layout match for `struct FrameUniforms` in `mesh.slang` & `shadow.slang`.
 const FrameUniforms = extern struct {
     view_projection: Mat4,
     camera_position: [3]f32,
@@ -71,6 +72,15 @@ const FrameUniforms = extern struct {
     _pad2: f32 = 0.0,
     ground_ambient: [3]f32,
     _pad3: f32 = 0.0,
+    light_view_projection: Mat4,
+    shadow_texel_world_size: f32,
+    shadow_normal_bias_texels: f32,
+    shadow_resolution: f32,
+    shadow_inv_resolution: f32,
+    shadow_edge_fade_fraction: f32,
+    shadow_filter_mode: u32,
+    shadow_enabled: u32,
+    _pad4: f32 = 0.0,
 };
 
 // Scalar-layout match for `struct MeshPushConstants` in `assets/shaders/mesh.slang`.
@@ -267,6 +277,18 @@ const MeshPipeline = struct {
             },
             .{
                 .binding = 6,
+                .descriptor_type = .sampler,
+                .descriptor_count = 1,
+                .stage_flags = .{ .fragment = true },
+            },
+            .{
+                .binding = 7,
+                .descriptor_type = .sampled_image,
+                .descriptor_count = 1,
+                .stage_flags = .{ .fragment = true },
+            },
+            .{
+                .binding = 8,
                 .descriptor_type = .sampler,
                 .descriptor_count = 1,
                 .stage_flags = .{ .fragment = true },
@@ -490,7 +512,7 @@ comptime {
     assert(@offsetOf(GPUInstance, "metallic") == 72);
     assert(@offsetOf(GPUInstance, "normal_scale") == 76);
     assert(@offsetOf(GPUInstance, "occlusion_strength") == 80);
-    assert(@sizeOf(FrameUniforms) == 144);
+    assert(@sizeOf(FrameUniforms) == 240);
     assert(@offsetOf(FrameUniforms, "view_projection") == 0);
     assert(@offsetOf(FrameUniforms, "camera_position") == 64);
     assert(@offsetOf(FrameUniforms, "debug_view") == 76);
@@ -498,6 +520,14 @@ comptime {
     assert(@offsetOf(FrameUniforms, "light_color") == 96);
     assert(@offsetOf(FrameUniforms, "sky_ambient") == 112);
     assert(@offsetOf(FrameUniforms, "ground_ambient") == 128);
+    assert(@offsetOf(FrameUniforms, "light_view_projection") == 144);
+    assert(@offsetOf(FrameUniforms, "shadow_texel_world_size") == 208);
+    assert(@offsetOf(FrameUniforms, "shadow_normal_bias_texels") == 212);
+    assert(@offsetOf(FrameUniforms, "shadow_resolution") == 216);
+    assert(@offsetOf(FrameUniforms, "shadow_inv_resolution") == 220);
+    assert(@offsetOf(FrameUniforms, "shadow_edge_fade_fraction") == 224);
+    assert(@offsetOf(FrameUniforms, "shadow_filter_mode") == 228);
+    assert(@offsetOf(FrameUniforms, "shadow_enabled") == 232);
     assert(@sizeOf(MeshPushConstants) == 4);
     assert(@sizeOf(MeshPushConstants) <= push_constant_size_max);
     assert(@sizeOf(MeshPushConstants) % 4 == 0);
@@ -532,6 +562,7 @@ model_primitive_count: u32,
 instance_capacity: u32,
 command_buffer: CommandBuffer3D,
 scratch_batches: []DrawBatch,
+scratch_shadow_batches: []ShadowMap.ShadowBatch,
 
 pub fn init(
     gpa: std.mem.Allocator,
@@ -662,6 +693,12 @@ pub fn init(
     const scratch_batches = try gpa.alloc(DrawBatch, @as(usize, config.instance_capacity));
     errdefer gpa.free(scratch_batches);
 
+    const scratch_shadow_batches = try gpa.alloc(
+        ShadowMap.ShadowBatch,
+        @as(usize, config.instance_capacity),
+    );
+    errdefer gpa.free(scratch_shadow_batches);
+
     depth_image.logSummary("3D depth buffer");
     vertex_buffer.logSummary("3D vertex mega-buffer");
     index_buffer.logSummary("3D index mega-buffer");
@@ -692,6 +729,7 @@ pub fn init(
         .instance_capacity = config.instance_capacity,
         .command_buffer = .{ .draws = draw_commands },
         .scratch_batches = scratch_batches,
+        .scratch_shadow_batches = scratch_shadow_batches,
     };
 }
 
@@ -699,6 +737,7 @@ pub fn deinit(self: *Self, gpa: std.mem.Allocator, device: *const Device) void {
     assert(self.pipeline.handle != .null);
     assert(self.depth_image.image != .null);
 
+    gpa.free(self.scratch_shadow_batches);
     gpa.free(self.scratch_batches);
     gpa.free(self.command_buffer.draws);
     gpa.free(self.model_primitives);
@@ -745,8 +784,6 @@ pub fn beginFrame(
     height: u16,
     clear_color: Color,
     view: View3D,
-    lighting: Lighting3D,
-    post_process: PostProcess3D,
     overlay_2d: *Renderer.CommandBuffer,
 ) *CommandBuffer3D {
     assert(width > 0);
@@ -757,8 +794,6 @@ pub fn beginFrame(
         height,
         clear_color,
         view,
-        lighting,
-        post_process,
         self.model_primitive_counts[0..@as(usize, self.model_count)],
         overlay_2d,
     );
@@ -1318,13 +1353,14 @@ pub fn modelPrimitiveCount(self: *const Self, model: ModelHandle) u32 {
     return primitive_count;
 }
 
-/// Uploads per-frame uniforms & batched instances into `frame_index`'s host buffers and records
-/// the 3D Dynamic Rendering pass (`load_op = .clear` color + depth) into the provided HDR color
-/// target. Leaves `color_image` in `.color_attachment_optimal` for subsequent post-processing.
+/// Uploads per-frame uniforms & batched instances into `frame_index`'s host buffers, runs the
+/// directional depth-only shadow pass via `shadow_map`, and records the 3D HDR Dynamic Rendering
+/// pass (`load_op = .clear` color + depth). Leaves `color_image` in `.color_attachment_optimal`.
 pub fn recordMeshPass(
     self: *Self,
     device: *const Device,
     textures: *const TextureTable,
+    shadow_map: *const ShadowMap,
     command_buffer: vk.CommandBuffer,
     color_image: vk.Image,
     color_view: vk.ImageView,
@@ -1332,6 +1368,8 @@ pub fn recordMeshPass(
     extent: vk.Extent2D,
     frame_index: u32,
     clear_color_linear: [4]f32,
+    lighting: Lighting3D,
+    shadow: Shadow3D,
     commands: *const CommandBuffer3D,
 ) DrawStats3D {
     assert(color_image != .null);
@@ -1346,7 +1384,23 @@ pub fn recordMeshPass(
     const frame = &self.frame_buffers[@as(usize, frame_index)];
     const uniform_slice = frame.uniform_buffer.mappedSlice(FrameUniforms, 1);
     const view = commands.view;
-    const lighting = commands.lighting;
+    var effective_shadow = shadow;
+    if (effective_shadow.enabled and !shadow_map.matchesResolution(effective_shadow.resolution)) {
+        if (builtin.mode == .debug) {
+            @panic("Scene3D.recordMeshPass called with mismatched shadow resolution");
+        }
+        effective_shadow.enabled = false;
+    }
+
+    const light_frustum: ShadowMap.LightFrustum = if (effective_shadow.enabled)
+        ShadowMap.computeLightFrustum(lighting.to_light, effective_shadow)
+    else
+        .{ .view_projection = Mat4.identity, .texel_world_size = 0.0 };
+    const shadow_resolution_float: f32 = if (effective_shadow.enabled)
+        @floatFromInt(effective_shadow.resolution.pixels())
+    else
+        1.0;
+
     uniform_slice[0] = .{
         .view_projection = view.view_projection,
         .camera_position = view.camera_position.toArray(),
@@ -1355,6 +1409,14 @@ pub fn recordMeshPass(
         .light_color = lighting.light_color.toArray(),
         .sky_ambient = lighting.sky_ambient.toArray(),
         .ground_ambient = lighting.ground_ambient.toArray(),
+        .light_view_projection = light_frustum.view_projection,
+        .shadow_texel_world_size = light_frustum.texel_world_size,
+        .shadow_normal_bias_texels = effective_shadow.bias.normal_texels,
+        .shadow_resolution = shadow_resolution_float,
+        .shadow_inv_resolution = 1.0 / shadow_resolution_float,
+        .shadow_edge_fade_fraction = effective_shadow.edge_fade_fraction,
+        .shadow_filter_mode = @backingInt(effective_shadow.filter),
+        .shadow_enabled = @intFromBool(effective_shadow.enabled),
     };
 
     const frame_instances = frame.instance_buffer.mappedSlice(GPUInstance, self.instance_capacity);
@@ -1365,7 +1427,21 @@ pub fn recordMeshPass(
     );
     assert(batch_result.instance_count == commands.instance_count);
     assert(batch_result.batch_count <= batch_result.instance_count);
+    assert(batch_result.shadow_batch_count <= batch_result.instance_count);
     const batches = self.scratch_batches[0..@as(usize, batch_result.batch_count)];
+    const shadow_batches =
+        self.scratch_shadow_batches[0..@as(usize, batch_result.shadow_batch_count)];
+
+    const shadow_draw_call_count = shadow_map.recordShadowPass(
+        device,
+        command_buffer,
+        &self.vertex_buffer,
+        &self.index_buffer,
+        &frame.instance_buffer,
+        &frame.uniform_buffer,
+        shadow_batches,
+        effective_shadow,
+    );
 
     const vk_device = device.vk_device;
 
@@ -1466,7 +1542,17 @@ pub fn recordMeshPass(
             .image_view = .null,
             .image_layout = .undefined,
         }};
-        // Push frame-wide descriptors (bindings 0, 1, 6) once; per-batch calls update 2..5.
+        const shadow_image_infos = [_]vk.DescriptorImageInfo{.{
+            .sampler = .null,
+            .image_view = shadow_map.depth_image.view,
+            .image_layout = .shader_read_only_optimal,
+        }};
+        const shadow_sampler_infos = [_]vk.DescriptorImageInfo{.{
+            .sampler = shadow_map.sampler.handle,
+            .image_view = .null,
+            .image_layout = .undefined,
+        }};
+        // Push frame-wide descriptors (bindings 0, 1, 6, 7, 8) once; per-batch calls update 2..5.
         vk_device.cmdPushDescriptorSet(command_buffer, .graphics, self.pipeline.layout, 0, &.{
             .{
                 .dst_set = .null,
@@ -1491,6 +1577,22 @@ pub fn recordMeshPass(
                 .descriptor_count = 1,
                 .descriptor_type = .sampler,
                 .p_image_info = &sampler_infos,
+            },
+            .{
+                .dst_set = .null,
+                .dst_binding = 7,
+                .dst_array_element = 0,
+                .descriptor_count = 1,
+                .descriptor_type = .sampled_image,
+                .p_image_info = &shadow_image_infos,
+            },
+            .{
+                .dst_set = .null,
+                .dst_binding = 8,
+                .dst_array_element = 0,
+                .descriptor_count = 1,
+                .descriptor_type = .sampler,
+                .p_image_info = &shadow_sampler_infos,
             },
         });
 
@@ -1594,12 +1696,14 @@ pub fn recordMeshPass(
     return .{
         .instance_count = batch_result.instance_count,
         .draw_call_count = batch_result.batch_count,
+        .shadow_draw_call_count = shadow_draw_call_count,
     };
 }
 
 const BatchBuildResult = struct {
     instance_count: u32,
     batch_count: u32,
+    shadow_batch_count: u32,
 };
 
 fn buildDrawBatches(
@@ -1610,8 +1714,13 @@ fn buildDrawBatches(
 ) BatchBuildResult {
     assert(frame_instances.len == self.instance_capacity);
     assert(self.scratch_batches.len == self.instance_capacity);
+    assert(self.scratch_shadow_batches.len == self.instance_capacity);
 
-    var result: BatchBuildResult = .{ .instance_count = 0, .batch_count = 0 };
+    var result: BatchBuildResult = .{
+        .instance_count = 0,
+        .batch_count = 0,
+        .shadow_batch_count = 0,
+    };
     for (draws) |draw| {
         switch (draw) {
             .mesh => |entry| {
@@ -1675,6 +1784,36 @@ fn appendMeshInstance(
         .occlusion_strength = material.occlusion_strength,
     };
     result.instance_count += 1;
+
+    // Coalesce consecutive shadow-casting instances that share the same mesh range, ignoring
+    // material texture splits while preserving contiguity in `frame_instances`.
+    if (material.cast_shadows) {
+        var coalesced_shadow = false;
+        if (result.shadow_batch_count > 0) {
+            const previous_shadow =
+                &self.scratch_shadow_batches[@as(usize, result.shadow_batch_count - 1)];
+            const same_mesh = previous_shadow.first_index == mesh_range.first_index and
+                previous_shadow.index_count == mesh_range.index_count and
+                previous_shadow.vertex_offset == mesh_range.vertex_offset;
+            const contiguous =
+                previous_shadow.first_instance + previous_shadow.instance_count == instance_index;
+            if (same_mesh and contiguous) {
+                previous_shadow.instance_count += 1;
+                coalesced_shadow = true;
+            }
+        }
+        if (!coalesced_shadow) {
+            assert(result.shadow_batch_count < self.scratch_shadow_batches.len);
+            self.scratch_shadow_batches[@as(usize, result.shadow_batch_count)] = .{
+                .first_index = mesh_range.first_index,
+                .index_count = mesh_range.index_count,
+                .vertex_offset = mesh_range.vertex_offset,
+                .first_instance = instance_index,
+                .instance_count = 1,
+            };
+            result.shadow_batch_count += 1;
+        }
+    }
 
     const base_color_view = resolveSRGBTextureView(
         textures,

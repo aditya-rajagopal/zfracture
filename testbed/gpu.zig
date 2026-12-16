@@ -107,7 +107,13 @@ pub fn main(init: std.process.Init) !void {
             renderer.lastFrameStats(),
             elapsed_ns,
         );
-        renderer.endDrawing2D(arena.allocator(), commands);
+        const report = renderer.endDrawing2D(arena.allocator(), commands);
+        if (report.dropped_quad_count > 0 or report.dropped_text_byte_count > 0) {
+            std.log.warn(
+                "Frame capacity exceeded (quads={d}, text_bytes={d})",
+                .{ report.dropped_quad_count, report.dropped_text_byte_count },
+            );
+        }
 
         const draw_stats = renderer.lastFrameStats();
         const stats_due = last_stats_log_timestamp.durationTo(now).nanoseconds >=

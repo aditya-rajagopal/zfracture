@@ -24,6 +24,7 @@ const QuadSamplers = resources.QuadSamplers;
 const TextureTable = resources.TextureTable;
 const makeColorImageBarrier = resources.makeColorImageBarrier;
 const Scene3D = @import("vulkan/scene_3d.zig");
+const ShadowMap = @import("vulkan/shadow_map.zig");
 const PostProcess = @import("vulkan/post_process.zig");
 
 const Self = @This();
@@ -191,6 +192,9 @@ pub fn init(self: *Self, gpa: std.mem.Allocator, config: Config) !void {
         );
         errdefer scene.deinit(gpa, &device);
 
+        var shadow_map = try ShadowMap.init(&device);
+        errdefer shadow_map.deinit(&device);
+
         const post_process = try PostProcess.init(
             &device,
             swapchain.surface_format.format,
@@ -198,11 +202,13 @@ pub fn init(self: *Self, gpa: std.mem.Allocator, config: Config) !void {
         );
         break :blk .{
             .scene = scene,
+            .shadow_map = shadow_map,
             .post_process = post_process,
         };
     } else null;
     errdefer if (pipeline_3d) |*pipeline| {
         pipeline.post_process.deinit(&device);
+        pipeline.shadow_map.deinit(&device);
         pipeline.scene.deinit(gpa, &device);
     };
 
@@ -245,6 +251,7 @@ pub fn deinit(self: *Self, gpa: std.mem.Allocator) void {
     self.command_buffer.commands.deinit(gpa);
     if (self.pipeline_3d) |*pipeline| {
         pipeline.post_process.deinit(&self.device);
+        pipeline.shadow_map.deinit(&self.device);
         pipeline.scene.deinit(gpa, &self.device);
     }
     self.textures.deinit(gpa, &self.device);
@@ -569,11 +576,11 @@ pub fn endDrawing2D(
     self: *Self,
     arena: std.mem.Allocator,
     command_buffer: *Renderer.CommandBuffer,
-) void {
+) Renderer.FrameReport {
     _ = arena;
     defer command_buffer.string_bytes_used = 0;
 
-    self.submitFrame(.{ .two_d = command_buffer });
+    return self.submitFrame(.{ .two_d = command_buffer });
 }
 
 /// The returned recorder borrows renderer-owned storage until `endDrawing3D`.
@@ -582,18 +589,17 @@ pub fn beginDrawing3D(
     self: *Self,
     clear_color: Color,
     view: Renderer.View3D,
-    lighting: Renderer.Lighting3D,
-    post_process: Renderer.PostProcess3D,
+    environment: Renderer.Environment3D,
 ) *Renderer.CommandBuffer3D {
+    environment.assertValid();
     const extent = self.prepareSwapchainExtent();
-    const scene = self.requireScene3D();
-    return scene.beginFrame(
+    const pipeline = self.requirePipeline3D();
+    pipeline.frame_environment = environment;
+    return pipeline.scene.beginFrame(
         extent.width,
         extent.height,
         clear_color,
         view,
-        lighting,
-        post_process,
         &self.command_buffer,
     );
 }
@@ -601,17 +607,27 @@ pub fn beginDrawing3D(
 pub fn endDrawing3D(
     self: *Self,
     command_buffer: *Renderer.CommandBuffer3D,
-) void {
-    defer if (command_buffer.overlay_2d) |overlay| {
-        overlay.string_bytes_used = 0;
-    };
+) Renderer.FrameReport {
+    const pipeline = self.requirePipeline3D();
+    assert(command_buffer == &pipeline.scene.command_buffer);
+    assert(pipeline.frame_environment != null);
+    defer {
+        pipeline.frame_environment = null;
+        if (command_buffer.overlay_2d) |overlay| {
+            overlay.string_bytes_used = 0;
+        }
+    }
 
-    self.submitFrame(.{ .three_d = command_buffer });
+    return self.submitFrame(.{ .three_d = command_buffer });
+}
+
+fn requirePipeline3D(self: *Self) *Pipeline3D {
+    if (self.pipeline_3d) |*pipeline| return pipeline;
+    @panic("3D rendering requires VulkanRenderer.Config.scene_3d");
 }
 
 fn requireScene3D(self: *Self) *Scene3D {
-    if (self.pipeline_3d) |*pipeline| return &pipeline.scene;
-    @panic("3D rendering requires VulkanRenderer.Config.scene_3d");
+    return &self.requirePipeline3D().scene;
 }
 
 fn requireScene3DConst(self: *const Self) *const Scene3D {
@@ -641,9 +657,30 @@ fn prepareSwapchainExtent(self: *Self) Platform.PixelSize {
     };
 }
 
-fn submitFrame(self: *Self, payload: FramePayload) void {
+fn submitFrame(self: *Self, payload: FramePayload) Renderer.FrameReport {
     const frame_trace = profile.begin(.renderer_end);
     defer profile.end(frame_trace);
+
+    var report: Renderer.FrameReport = switch (payload) {
+        .two_d => |commands_2d| .{
+            .dropped_quad_count = commands_2d.dropped_quad_count,
+            .dropped_text_byte_count = commands_2d.dropped_text_byte_count,
+        },
+        .three_d => |commands_3d| blk: {
+            var dropped_quads: u32 = 0;
+            var dropped_text_bytes: u32 = 0;
+            if (commands_3d.overlay_2d_active) {
+                const overlay = commands_3d.overlay_2d.?;
+                dropped_quads = overlay.dropped_quad_count;
+                dropped_text_bytes = overlay.dropped_text_byte_count;
+            }
+            break :blk .{
+                .dropped_quad_count = dropped_quads,
+                .dropped_text_byte_count = dropped_text_bytes,
+                .dropped_instance_count = commands_3d.dropped_instance_count,
+            };
+        },
+    };
 
     // TODO(macos): On macOS, `drawableSize()` stays non-zero when the window is minimized or
     // occluded behind another app. Calling `vkAcquireNextImageKHR` / `present_fence` waits on the
@@ -656,14 +693,14 @@ fn submitFrame(self: *Self, payload: FramePayload) void {
         self.swapchain_needs_recreate = true;
         self.last_frame_stats = .{};
         self.last_frame_stats_3d = .{};
-        return;
+        return report;
     }
     if (self.swapchain_needs_recreate) {
         self.recreateSwapchainForSize(live_size);
         if (self.swapchain_needs_recreate) {
             self.last_frame_stats = .{};
             self.last_frame_stats_3d = .{};
-            return;
+            return report;
         }
     }
 
@@ -672,6 +709,23 @@ fn submitFrame(self: *Self, payload: FramePayload) void {
         .samplers = &self.samplers,
     };
     const pipeline_3d_ptr: ?*Pipeline3D = if (self.pipeline_3d) |*pipeline| pipeline else null;
+    if (payload == .three_d) {
+        const pipeline = pipeline_3d_ptr.?;
+        const environment = &pipeline.frame_environment.?;
+        pipeline.shadow_map.ensureResolution(&self.device, environment.shadow) catch |err| {
+            std.log.err("Vulkan shadow map resize failed: {t}", .{err});
+            if (builtin.mode == .debug) @panic("VulkanRenderer shadow map resize failed");
+            report.shadow_rejected = .{
+                .requested = if (environment.shadow.enabled)
+                    environment.shadow.resolution
+                else
+                    null,
+                .active = pipeline.shadow_map.activeResolution(),
+                .reason = ShadowMap.rejectionReasonFromError(err),
+            };
+            environment.shadow.enabled = false;
+        };
+    }
     const frame_outcome = renderFrame(
         &self.device,
         &self.swapchain,
@@ -686,6 +740,9 @@ fn submitFrame(self: *Self, payload: FramePayload) void {
         std.log.err("Fatal Vulkan frame submission error: {t}", .{err});
         @panic("VulkanRenderer frame submission failed");
     };
+
+    report.presented = frame_outcome.presented;
+    report.dropped_quad_count +|= frame_outcome.dropped_quad_count;
 
     switch (frame_outcome.result) {
         .ok => {
@@ -714,6 +771,7 @@ fn submitFrame(self: *Self, payload: FramePayload) void {
             }
         },
     }
+    return report;
 }
 
 fn recreateSwapchainForSize(self: *Self, drawable_size: Platform.PixelSize) void {
@@ -769,7 +827,9 @@ fn recreateSwapchainForSize(self: *Self, drawable_size: Platform.PixelSize) void
 
 const Pipeline3D = struct {
     scene: Scene3D,
+    shadow_map: ShadowMap,
     post_process: PostProcess,
+    frame_environment: ?Renderer.Environment3D = null,
 };
 
 const QuadResources = struct {
@@ -994,8 +1054,10 @@ const FrameResult = enum {
 const FrameOutcome = struct {
     result: FrameResult,
     submitted: bool = false,
+    presented: bool = false,
     stats: Renderer.DrawStats = .{},
     stats_3d: Renderer.DrawStats3D = .{},
+    dropped_quad_count: u32 = 0,
 };
 
 fn srgbChannelToLinear(channel: f32) f32 {
@@ -1232,9 +1294,10 @@ fn renderFrame(
     const prepare_trace = profile.begin(.renderer_prepare);
     var stats: Renderer.DrawStats = .{};
     var stats_3d: Renderer.DrawStats3D = .{};
+    var dropped_quad_count: u32 = 0;
     switch (payload) {
         .two_d => |frontend_commands| {
-            stats = try recordQuadCommands(
+            const recorded = try recordQuadCommands(
                 vk_device,
                 frame.command_buffer,
                 swapchain_image,
@@ -1246,6 +1309,8 @@ fn renderFrame(
                 frontend_commands,
                 draw_count_max,
             );
+            stats = recorded.stats;
+            dropped_quad_count = recorded.dropped_quad_count;
         },
         .three_d => |commands_3d| {
             const pipeline = pipeline_3d.?;
@@ -1265,6 +1330,7 @@ fn renderFrame(
             );
             stats = recorded.stats;
             stats_3d = recorded.stats_3d;
+            dropped_quad_count = recorded.dropped_quad_count;
         },
     }
     profile.end(prepare_trace);
@@ -1336,15 +1402,25 @@ fn renderFrame(
         swapchain.present_fence_pending[image_index] = true;
     }
 
+    const presented = present_result != .error_out_of_date_khr;
     if (acquire.result == .suboptimal_khr or present_result != .success) {
         return .{
             .result = .recreate_swapchain,
             .submitted = true,
+            .presented = presented,
             .stats = stats,
             .stats_3d = stats_3d,
+            .dropped_quad_count = dropped_quad_count,
         };
     }
-    return .{ .result = .ok, .submitted = true, .stats = stats, .stats_3d = stats_3d };
+    return .{
+        .result = .ok,
+        .submitted = true,
+        .presented = presented,
+        .stats = stats,
+        .stats_3d = stats_3d,
+        .dropped_quad_count = dropped_quad_count,
+    };
 }
 
 fn flushQuadBatch(
@@ -1414,6 +1490,7 @@ const QuadBatchRecorder = struct {
     bound_sampler: vk.Sampler = .null,
     batch_start: u32 = 0,
     stats: Renderer.DrawStats = .{},
+    dropped_quad_count: u32 = 0,
 
     fn flush(self: *QuadBatchRecorder) void {
         if (self.active_view) |view| {
@@ -1527,7 +1604,9 @@ const QuadBatchRecorder = struct {
         }
 
         if (self.stats.quad_count >= self.draw_count_max) {
-            @panic("Draw command capacity exceeded");
+            if (builtin.mode == .debug) @panic("Draw command capacity exceeded");
+            self.dropped_quad_count +|= 1;
+            return;
         }
 
         if (target_texture.view != self.bound_texture_view or
@@ -1612,6 +1691,11 @@ const QuadBatchRecorder = struct {
     }
 };
 
+const RecordedQuadPass = struct {
+    stats: Renderer.DrawStats = .{},
+    dropped_quad_count: u32 = 0,
+};
+
 fn recordQuadPass(
     vk_device: vk.DeviceWrapper,
     command_buffer: vk.CommandBuffer,
@@ -1624,7 +1708,7 @@ fn recordQuadPass(
     quad_resources: QuadResources,
     frontend_commands: *const Renderer.CommandBuffer,
     draw_count_max: u32,
-) Renderer.DrawStats {
+) RecordedQuadPass {
     assert(image_view != .null);
     assert(extent.width > 0);
     assert(extent.height > 0);
@@ -1707,7 +1791,10 @@ fn recordQuadPass(
 
     batch.flush();
     vk_device.cmdEndRendering(command_buffer);
-    return batch.stats;
+    return .{
+        .stats = batch.stats,
+        .dropped_quad_count = batch.dropped_quad_count,
+    };
 }
 
 fn recordQuadCommands(
@@ -1721,7 +1808,7 @@ fn recordQuadCommands(
     quad_resources: QuadResources,
     frontend_commands: *const Renderer.CommandBuffer,
     draw_count_max: u32,
-) !Renderer.DrawStats {
+) !RecordedQuadPass {
     assert(image != .null);
     assert(image_view != .null);
     assert(quad_resources.textures.count >= 1);
@@ -1755,7 +1842,7 @@ fn recordQuadCommands(
         .p_image_memory_barriers = &to_color_barriers,
     });
 
-    const stats = recordQuadPass(
+    const quad_result = recordQuadPass(
         vk_device,
         command_buffer,
         image_view,
@@ -1785,12 +1872,13 @@ fn recordQuadCommands(
     });
 
     try vk_device.endCommandBuffer(command_buffer);
-    return stats;
+    return quad_result;
 }
 
 const RecordedScene3DStats = struct {
     stats: Renderer.DrawStats,
     stats_3d: Renderer.DrawStats3D,
+    dropped_quad_count: u32 = 0,
 };
 
 fn recordScene3DCommands(
@@ -1823,10 +1911,12 @@ fn recordScene3DCommands(
         .flags = .{ .one_time_submit = true },
     });
 
+    const environment = pipeline_3d.frame_environment.?;
     const hdr_image = &pipeline_3d.post_process.hdr_image;
     const stats_3d = pipeline_3d.scene.recordMeshPass(
         device,
         quad_resources.textures,
+        &pipeline_3d.shadow_map,
         command_buffer,
         hdr_image.image,
         hdr_image.view,
@@ -1834,6 +1924,8 @@ fn recordScene3DCommands(
         extent,
         frame_index,
         clear_color,
+        environment.lighting,
+        environment.shadow,
         commands_3d,
     );
 
@@ -1844,11 +1936,11 @@ fn recordScene3DCommands(
         image,
         image_view,
         extent,
-        commands_3d.post_process,
+        environment.post_process,
         bypass_tonemap,
     );
 
-    var stats_2d: Renderer.DrawStats = .{};
+    var overlay_result: RecordedQuadPass = .{};
     if (commands_3d.hasOverlay2DDraws()) {
         // Make tone-mapped color writes visible before the 2D HUD pass loads and blends on top.
         const overlay_barriers = [_]vk.MemoryBarrier2{.{
@@ -1865,7 +1957,7 @@ fn recordScene3DCommands(
             .p_memory_barriers = &overlay_barriers,
         });
 
-        stats_2d = recordQuadPass(
+        overlay_result = recordQuadPass(
             vk_device,
             command_buffer,
             image_view,
@@ -1894,7 +1986,11 @@ fn recordScene3DCommands(
     });
 
     try vk_device.endCommandBuffer(command_buffer);
-    return .{ .stats = stats_2d, .stats_3d = stats_3d };
+    return .{
+        .stats = overlay_result.stats,
+        .stats_3d = stats_3d,
+        .dropped_quad_count = overlay_result.dropped_quad_count,
+    };
 }
 
 const FrameSync = struct {
