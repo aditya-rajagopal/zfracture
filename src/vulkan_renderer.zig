@@ -1838,7 +1838,7 @@ fn recordScene3DCommands(
     );
 
     const bypass_tonemap = commands_3d.debug_view != .lit;
-    pipeline_3d.post_process.recordToneMapPass(
+    pipeline_3d.post_process.recordPostProcessPass(
         device,
         command_buffer,
         image,

@@ -489,13 +489,26 @@ pub const Lighting3D = struct {
     ground_ambient: Vec3,
 };
 
-/// ASC-CDL grading applied in AgX log/sigmoid space before the outset display transform.
-/// Field defaults form the neutral identity look (`AgXLook.default`); `PostProcess3D` defaults to
-/// `.punchy`.
+/// ASC-CDL grading applied in AgX log/sigmoid space after the contrast curve and before the
+/// outset display transform: `graded = pow(max(value * slope + offset, 0), power)`, followed by
+/// Rec.709 luma saturation. Field defaults form the neutral identity look (`AgXLook.default`);
+/// `PostProcess3D` defaults to `.punchy`.
 pub const AgXLook = struct {
+    /// Per-channel multiplier (gain / highlights tint). Must be finite and `>= 0.0`.
+    /// `Vec3.one` is neutral; values `> 1` brighten highlights and push color tint in upper tones,
+    /// while values `< 1` dim them.
     slope: Vec3 = Vec3.one,
+    /// Per-channel additive bias (lift / black-level tint). Must be finite; `Vec3.zero` is
+    /// neutral. Small positive values (e.g. `0.01..0.05`) lift and tint shadows; small negative
+    /// values crush darks before clamping at `0.0`.
     offset: Vec3 = Vec3.zero,
+    /// Per-channel gamma exponent (midtone contrast / tint). Must be finite and `> 0.0`.
+    /// `Vec3.one` is neutral; values `> 1` (e.g. `1.35` in `.punchy`) darken midtones for higher
+    /// contrast, while values `< 1` lift midtones and soften contrast.
     power: Vec3 = Vec3.one,
+    /// Color saturation around Rec.709 luma (`0.0` = monochrome, `1.0` = neutral, `> 1.0` = more
+    /// vivid; `.punchy` uses `1.4` to restore vibrancy after AgX's desaturating inset). Must be
+    /// finite and `>= 0.0`.
     saturation: f32 = 1.0,
 
     /// Neutral identity look ("AgX - Default").
@@ -509,13 +522,44 @@ pub const AgXLook = struct {
     };
 };
 
+/// 5-mip Jimenez progressive dual-filter HDR bloom composited into linear HDR before exposure
+/// and AgX tone-mapping.
+pub const Bloom3D = struct {
+    /// Multiplier for adding the upsampled bloom pyramid back into linear HDR (`hdr += bloom *
+    /// intensity`). Because all 5 mips accumulate additively, typical values are `0.03..0.12`.
+    /// Setting `0.0` skips all bloom GPU passes completely. Must be finite and `>= 0.0`.
+    intensity: f32 = 0.06,
+    /// Minimum linear HDR brightness (`max(r, g, b)`) needed to enter the bloom pyramid on Pass 0.
+    /// `1.0` leaves matte diffuse surfaces crisp while blooming HDR specular highlights and
+    /// emitters; `0.0` produces physically based lens-veil bloom across the whole frame
+    /// (`soft_knee_fraction` has no effect at `0.0`). Must be finite and `>= 0.0`.
+    threshold: f32 = 1.0,
+    /// Normalized `[0.0, 1.0]` fraction of `threshold` controlling the smooth quadratic fade-in
+    /// half-width (`knee = threshold * soft_knee_fraction`), spanning
+    /// `[threshold - knee, threshold + knee]`. Prevents moving highlights from visibly popping as
+    /// they cross `threshold`; `0.0` produces a hard cutoff, `1.0` ramps from `0.0` to
+    /// `2 * threshold`, and the fraction has no effect when `threshold == 0.0`.
+    soft_knee_fraction: f32 = 0.5,
+    /// 9-tap 3x3 tent filter spread during each upsample pass, in source-mip texels. `1.0` is a
+    /// clean standard halo; `1.5..2.0` widens and softens the glow (above `~2.5` taps can separate
+    /// into faint grid artifacts); `< 1.0` tightens the halo around silhouettes. Must be finite
+    /// and `>= 0.0`.
+    filter_radius: f32 = 1.0,
+};
+
 pub const PostProcess3D = struct {
     pub const exposure_ev_min: f32 = -16.0;
     pub const exposure_ev_max: f32 = 16.0;
 
-    /// Exposure adjustment in photographic EV stops (`0.0` = neutral, `+1.0` = 2x brighter).
+    /// Photographic exposure adjustment in EV stops (`linear_scale = exp2(exposure_ev)`), applied
+    /// to `hdr + bloom` right before AgX. `0.0` is neutral, `+1.0` doubles scene brightness, and
+    /// `-1.0` halves it. Must lie in `[exposure_ev_min, exposure_ev_max]`.
     exposure_ev: f32 = 0.0,
+    /// ASC-CDL grading look applied inside AgX space (`.punchy` or `.default`, or custom per-zone
+    /// tint/contrast/saturation).
     look: AgXLook = .punchy,
+    /// Multi-mip linear HDR bloom parameters (`bloom.intensity = 0.0` disables bloom).
+    bloom: Bloom3D = .{},
 };
 
 pub const GLBLoadOptions = struct {
@@ -608,6 +652,14 @@ pub const CommandBuffer3D = struct {
         assert(post_process.look.power.z > 0.0);
         assert(std.math.isFinite(post_process.look.saturation));
         assert(post_process.look.saturation >= 0.0);
+        assert(std.math.isFinite(post_process.bloom.intensity));
+        assert(post_process.bloom.intensity >= 0.0);
+        assert(std.math.isFinite(post_process.bloom.threshold));
+        assert(post_process.bloom.threshold >= 0.0);
+        assert(post_process.bloom.soft_knee_fraction >= 0.0);
+        assert(post_process.bloom.soft_knee_fraction <= 1.0);
+        assert(std.math.isFinite(post_process.bloom.filter_radius));
+        assert(post_process.bloom.filter_radius >= 0.0);
         self.draw_count = 0;
         self.instance_capacity = @intCast(self.draws.len);
         self.instance_count = 0;

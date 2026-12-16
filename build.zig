@@ -47,6 +47,16 @@ pub fn build(b: *std.Build) !void {
         .root_source_file = tonemap_shader_file,
     });
 
+    const bloom_shader_file = compileSlangShader(
+        b,
+        optimize,
+        b.path("assets/shaders/bloom.slang"),
+        "bloom.spv",
+    );
+    const bloom_shader_module = b.createModule(.{
+        .root_source_file = bloom_shader_file,
+    });
+
     // ================================== MODULES ==================================/
     // Bake in the build runner so edits to an example can reuse the prepared atlas.
     const atlas = comptime @import("src/bake_monogram.zig").bake(@embedFile("assets/fonts/monogram-bitmap.png"));
@@ -73,6 +83,10 @@ pub fn build(b: *std.Build) !void {
         .{
             .name = "tonemap_shader",
             .module = tonemap_shader_module,
+        },
+        .{
+            .name = "bloom_shader",
+            .module = bloom_shader_module,
         },
     };
 

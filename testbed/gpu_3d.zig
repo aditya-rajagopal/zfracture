@@ -57,7 +57,7 @@ pub fn main(init: std.process.Init) !void {
 
     std.log.info(
         "Controls: LMB orbit, RMB pan, Scroll zoom, ESDF ground pan, R reset camera, " ++
-            "L sun orbit, V debug view, T AgX look, [/] exposure EV, Space pause, " ++
+            "L sun orbit, V debug view, T AgX look, B bloom, [/] exposure EV, Space pause, " ++
             "Alt+Enter fullscreen, Esc quit",
         .{},
     );
@@ -79,6 +79,7 @@ pub fn main(init: std.process.Init) !void {
     var light_orbit_enabled = false;
     var debug_view: DebugView = .lit;
     var use_punchy_look = true;
+    var bloom_enabled = true;
     var exposure_ev: f32 = 0.0;
 
     while (true) {
@@ -117,6 +118,10 @@ pub fn main(init: std.process.Init) !void {
         if (action.toggle_look_preset) {
             use_punchy_look = !use_punchy_look;
             std.log.info("AgX look: {s}", .{if (use_punchy_look) "punchy" else "default"});
+        }
+        if (action.toggle_bloom) {
+            bloom_enabled = !bloom_enabled;
+            std.log.info("Bloom: {s}", .{if (bloom_enabled) "on" else "off"});
         }
         if (action.exposure_ev_steps != 0) {
             const clamped_steps = std.math.clamp(action.exposure_ev_steps, -64, 64);
@@ -158,9 +163,16 @@ pub fn main(init: std.process.Init) !void {
 
         const aspect_ratio: f32 = @as(f32, @floatFromInt(drawable_size.width)) /
             @as(f32, @floatFromInt(drawable_size.height));
+        const default_bloom: Renderer.Bloom3D = .{};
         const post_process: PostProcess3D = .{
             .exposure_ev = exposure_ev,
             .look = if (use_punchy_look) .punchy else .default,
+            .bloom = .{
+                .intensity = if (bloom_enabled) default_bloom.intensity else 0.0,
+                .threshold = default_bloom.threshold,
+                .soft_knee_fraction = default_bloom.soft_knee_fraction,
+                .filter_radius = default_bloom.filter_radius,
+            },
         };
         const command_buffer = renderer.beginDrawing3D(
             background_clear_srgb,
@@ -176,6 +188,7 @@ pub fn main(init: std.process.Init) !void {
             assets.font,
             debug_view,
             use_punchy_look,
+            bloom_enabled,
             exposure_ev,
             animation_paused,
             light_orbit_enabled,
@@ -389,6 +402,7 @@ fn recordHudOverlay(
     font: fr.TexturePremultipliedSRGB,
     debug_view: DebugView,
     use_punchy_look: bool,
+    bloom_enabled: bool,
     exposure_ev: f32,
     animation_paused: bool,
     light_orbit_enabled: bool,
@@ -406,15 +420,16 @@ fn recordHudOverlay(
         .meters_per_pixel = 1.0,
     });
 
-    var text_buffer: [224]u8 = undefined;
+    var text_buffer: [256]u8 = undefined;
     const exposure_sign = if (exposure_ev >= 0.0) "+" else "";
     const hud_text = std.fmt.bufPrint(
         &text_buffer,
-        "View[V]: {s} | Look[T]: {s} | EV[[/]]: {s}{d:.2}\n" ++
+        "View[V]: {s} | Look[T]: {s} | Bloom[B]: {s} | EV[[/]]: {s}{d:.2}\n" ++
             "Anim[Space]: {s} | Sun[L]: {s} | 3D: {d} inst / {d} draws",
         .{
             debug_view.label(),
             if (use_punchy_look) "punchy" else "default",
+            if (bloom_enabled) "on" else "off",
             exposure_sign,
             exposure_ev,
             if (animation_paused) "paused" else "running",
@@ -491,6 +506,7 @@ const SceneInput = struct {
         toggle_light_orbit: bool = false,
         cycle_debug_view: bool = false,
         toggle_look_preset: bool = false,
+        toggle_bloom: bool = false,
         exposure_ev_steps: i32 = 0,
         reset_camera: bool = false,
         scroll_steps: i32 = 0,
@@ -532,6 +548,9 @@ const SceneInput = struct {
                         },
                         .t => {
                             if (event == .key_pressed) action.toggle_look_preset = true;
+                        },
+                        .b => {
+                            if (event == .key_pressed) action.toggle_bloom = true;
                         },
                         .lbracket => {
                             if (event == .key_pressed or event == .key_repeat) {

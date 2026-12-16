@@ -1,6 +1,6 @@
 // Minimal AgX display transform with ASC-CDL look grading (Troy Sobotka / Benjamin Wrensch).
-// Reads 1:1 linear HDR radiance via texel Load and outputs linear Rec.709/sRGB for the hardware
-// sRGB swapchain.
+// Reads 1:1 linear HDR radiance via texel Load, optionally composites half-res bloom before
+// exposure/AgX, and outputs linear Rec.709/sRGB for the hardware sRGB swapchain.
 
 struct ToneMapPushConstants {
     float exposure_scale;
@@ -8,7 +8,8 @@ struct ToneMapPushConstants {
     float3 slope;
     float3 offset;
     float3 power;
-    uint bypass; // Non-zero skips exposure + AgX for diagnostic debug views.
+    float bloom_intensity; // 0.0 skips sampling bloom_texture.
+    uint bypass;           // Non-zero skips bloom + exposure + AgX for diagnostic debug views.
 };
 
 [[vk::push_constant]]
@@ -16,6 +17,17 @@ ToneMapPushConstants push;
 
 [[vk::binding(0, 0)]]
 Texture2D<float4> hdr_texture;
+
+[[vk::binding(1, 0)]]
+Texture2D<float4> bloom_texture;
+
+[[vk::binding(2, 0)]]
+SamplerState linear_sampler;
+
+struct VertexOutput {
+    float4 position : SV_Position;
+    float2 uv : TEXCOORD0;
+};
 
 static const float3x3 agx_inset_matrix = float3x3(
     0.842479062253094, 0.0784335999999992, 0.0792237451477643,
@@ -69,17 +81,23 @@ float3 agxEotf(float3 value) {
 }
 
 [shader("vertex")]
-float4 vertexMain(uint vertex_id : SV_VertexID) : SV_Position {
+VertexOutput vertexMain(uint vertex_id : SV_VertexID) {
     // Oversized clip-space triangle covering [-1, 1]^2 without a vertex buffer or diagonal seam.
     float2 uv = float2((vertex_id << 1) & 2, vertex_id & 2);
-    return float4(uv * 2.0 - 1.0, 0.0, 1.0);
+    VertexOutput output;
+    output.uv = uv;
+    output.position = float4(uv * 2.0 - 1.0, 0.0, 1.0);
+    return output;
 }
 
 [shader("fragment")]
-float4 fragmentMain(float4 position : SV_Position) : SV_Target {
-    float3 hdr = hdr_texture.Load(int3(int2(position.xy), 0)).rgb;
+float4 fragmentMain(VertexOutput input) : SV_Target {
+    float3 hdr = hdr_texture.Load(int3(int2(input.position.xy), 0)).rgb;
     if (push.bypass != 0) {
         return float4(hdr, 1.0);
+    }
+    if (push.bloom_intensity > 0.0) {
+        hdr += bloom_texture.Sample(linear_sampler, input.uv).rgb * push.bloom_intensity;
     }
     float3 agx_encoded = agxLogAndContrast(hdr * push.exposure_scale);
     float3 graded = agxLook(agx_encoded, push.slope, push.offset, push.power, push.saturation);
