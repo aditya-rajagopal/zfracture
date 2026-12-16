@@ -448,9 +448,10 @@ fn evaluatePhysicalDevice(
     };
 
     const queues = try selectQueueFamilies(vk_instance, physical_device, surface) orelse {
-        std.log.info("    Skipped: missing graphics or present queue family", .{});
+        std.log.info("    Skipped: missing graphics+compute or present queue family", .{});
         return null;
     };
+    assert(queues.supports_compute);
 
     if (!try hasSwapchainSupport(vk_instance, physical_device, surface)) {
         std.log.info("    Skipped: swapchain has no surface formats or present modes", .{});
@@ -626,10 +627,12 @@ fn selectQueueFamilies(
     );
     assert(written == family_count);
 
-    // Prefer a single family that handles graphics, present, and compute so swapchain images
-    // stay in exclusive sharing mode with no queue-family ownership transfers.
+    // Require compute on the graphics queue so compute dispatches (BRDF LUT, Hi-Z, GI) share
+    // barriers without queue-family ownership transfers. Prefer a single family that also
+    // presents so swapchain images stay in exclusive sharing mode.
+    // TODO(compute-queue): Revisit whether a dedicated async compute queue is worthwhile once
+    // heavy per-frame compute passes (such as Radiance Cascades GI) are profiled.
     var combined_family: ?u32 = null;
-    var combined_has_compute = false;
     var fallback_graphics: ?u32 = null;
     var fallback_present: ?u32 = null;
 
@@ -658,13 +661,10 @@ fn selectQueueFamilies(
             },
         );
 
-        if (has_graphics and has_present) {
-            if (combined_family == null or (has_compute and !combined_has_compute)) {
-                combined_family = family_index;
-                combined_has_compute = has_compute;
-            }
+        if (has_graphics and has_compute and has_present and combined_family == null) {
+            combined_family = family_index;
         }
-        if (has_graphics and fallback_graphics == null) {
+        if (has_graphics and has_compute and fallback_graphics == null) {
             fallback_graphics = family_index;
         }
         if (has_present and fallback_present == null) {
@@ -673,19 +673,23 @@ fn selectQueueFamilies(
     }
 
     if (combined_family) |family_index| {
+        assert(family_buffer[@as(usize, family_index)].queue_flags.graphics);
+        assert(family_buffer[@as(usize, family_index)].queue_flags.compute);
         return .{
             .graphics_family = family_index,
             .present_family = family_index,
-            .supports_compute = combined_has_compute,
+            .supports_compute = true,
         };
     }
 
     if (fallback_graphics) |graphics_family| {
         if (fallback_present) |present_family| {
+            assert(family_buffer[@as(usize, graphics_family)].queue_flags.graphics);
+            assert(family_buffer[@as(usize, graphics_family)].queue_flags.compute);
             return .{
                 .graphics_family = graphics_family,
                 .present_family = present_family,
-                .supports_compute = family_buffer[graphics_family].queue_flags.compute,
+                .supports_compute = true,
             };
         }
     }

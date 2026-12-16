@@ -9,6 +9,7 @@ const PostProcess3D = Renderer.PostProcess3D;
 const Device = @import("device.zig");
 const resources = @import("resources.zig");
 const GPUImage = resources.GPUImage;
+const LinearClampSampler = resources.LinearClampSampler;
 const makeImageBarrier = resources.makeImageBarrier;
 const makeColorImageBarrier = resources.makeColorImageBarrier;
 
@@ -54,42 +55,6 @@ const ToneMapPushConstants = extern struct {
     power: [3]f32,
     bloom_intensity: f32,
     bypass: u32,
-};
-
-const LinearClampSampler = struct {
-    handle: vk.Sampler = .null,
-
-    const InitError = vk.DeviceWrapper.CreateSamplerError;
-
-    fn init(device: *const Device) LinearClampSampler.InitError!LinearClampSampler {
-        assert(device.surface != .null);
-        const handle = try device.vk_device.createSampler(device.logical_device, &.{
-            .mag_filter = .linear,
-            .min_filter = .linear,
-            .mipmap_mode = .nearest,
-            .address_mode_u = .clamp_to_edge,
-            .address_mode_v = .clamp_to_edge,
-            .address_mode_w = .clamp_to_edge,
-            .mip_lod_bias = 0.0,
-            .anisotropy_enable = .false,
-            .max_anisotropy = 1.0,
-            .compare_enable = .false,
-            .compare_op = .always,
-            .min_lod = 0.0,
-            .max_lod = 0.0,
-            .border_color = .int_opaque_black,
-            .unnormalized_coordinates = .false,
-        }, null);
-        assert(handle != .null);
-        return .{ .handle = handle };
-    }
-
-    fn deinit(self: *LinearClampSampler, device: *const Device) void {
-        assert(self.handle != .null);
-        device.vk_device.destroySampler(device.logical_device, self.handle, null);
-        self.* = .{};
-        assert(self.handle == .null);
-    }
 };
 
 /// Single mipmapped `r16g16b16a16_sfloat` pyramid starting at half resolution, with per-mip

@@ -73,6 +73,12 @@ Texture2D<float> shadow_map;
 [[vk::binding(8, 0)]]
 SamplerComparisonState shadow_sampler;
 
+[[vk::binding(9, 0)]]
+Texture2D<float4> brdf_lut;
+
+[[vk::binding(10, 0)]]
+SamplerState brdf_lut_sampler;
+
 struct VertexInput {
     [[vk::location(0)]] float3 position;
     [[vk::location(1)]] float3 normal;
@@ -105,12 +111,6 @@ float pow5(float value) {
 
 float3 fresnelSchlick(float cos_theta, float3 f0) {
     return f0 + (1.0 - f0) * pow5(saturate(1.0 - cos_theta));
-}
-
-// Roughness-attenuated ambient Fresnel prevents rough surfaces from glowing at grazing angles.
-float3 fresnelSchlickRoughness(float cos_theta, float3 f0, float roughness) {
-    float3 max_reflectance = max(float3(1.0 - roughness, 1.0 - roughness, 1.0 - roughness), f0);
-    return f0 + (max_reflectance - f0) * pow5(saturate(1.0 - cos_theta));
 }
 
 float3 hemisphereColor(float3 direction) {
@@ -436,18 +436,25 @@ float4 fragmentMain(VertexOutput input) : SV_Target {
         direct = (diffuse + specular) * frame.light_color * n_dot_l * shadow_sample.visibility;
     }
 
-    // Split hemispheric ambient into diffuse + reflection-vector specular so metals read on
-    // shadow sides without an environment cubemap; fade rough reflections toward the normal's
-    // hemisphere rather than the whole-sphere average.
-    // TODO(adi): Multiply indirect specular by a Split-Sum BRDF integration LUT (when adding
-    // IBL / Radiance Cascades GI) so rough dielectrics get indirect Smith G grazing attenuation.
-    float3 fresnel_ambient = fresnelSchlickRoughness(n_dot_v, f0, roughness);
+    // Split hemispheric ambient into diffuse + reflection-vector specular using the precomputed
+    // Split-Sum GGX BRDF LUT with Fdez-Aguera (2019) multi-scattering energy conservation.
+    float2 brdf = brdf_lut.SampleLevel(brdf_lut_sampler, float2(n_dot_v, roughness), 0.0).rg;
+    float3 single_scatter_fresnel = f0 * brdf.x + brdf.y;
+    float single_scatter_energy = brdf.x + brdf.y;
+    float multi_scatter_energy = max(1.0 - single_scatter_energy, 0.0);
+    float3 average_fresnel = f0 + (1.0 - f0) * (1.0 / 21.0);
+    float3 multi_scatter_fresnel =
+        multi_scatter_energy * single_scatter_fresnel * average_fresnel /
+        max(1.0 - multi_scatter_energy * average_fresnel, 1e-4);
+    float3 indirect_specular_weight = single_scatter_fresnel + multi_scatter_fresnel;
+    float3 indirect_diffuse_albedo =
+        albedo * (1.0 - metallic) * saturate(1.0 - indirect_specular_weight);
+
     float3 hemi_normal = hemisphereColor(normal);
-    float3 indirect_diffuse =
-        (1.0 - fresnel_ambient) * (1.0 - metallic) * albedo * hemi_normal;
+    float3 indirect_diffuse = indirect_diffuse_albedo * hemi_normal;
     float3 reflection_dir = reflect(-view_dir, normal);
     float3 env_specular = lerp(hemisphereColor(reflection_dir), hemi_normal, roughness);
-    float3 indirect_specular = fresnel_ambient * env_specular;
+    float3 indirect_specular = indirect_specular_weight * env_specular;
     // Ambient occlusion attenuates indirect ambient only, never direct light or self-emission.
     float3 indirect = (indirect_diffuse + indirect_specular) * occlusion;
     float3 emissive = input.emissive_factor * emissive_sample;

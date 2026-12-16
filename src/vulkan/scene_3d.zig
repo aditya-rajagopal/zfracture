@@ -22,6 +22,7 @@ const TransferContext = resources.TransferContext;
 const TextureTable = resources.TextureTable;
 const makeImageBarrier = resources.makeImageBarrier;
 const makeColorImageBarrier = resources.makeColorImageBarrier;
+const BrdfLut = @import("brdf_lut.zig");
 const ShadowMap = @import("shadow_map.zig");
 
 const Vertex3D = Renderer.Vertex3D;
@@ -293,6 +294,18 @@ const MeshPipeline = struct {
                 .descriptor_count = 1,
                 .stage_flags = .{ .fragment = true },
             },
+            .{
+                .binding = 9,
+                .descriptor_type = .sampled_image,
+                .descriptor_count = 1,
+                .stage_flags = .{ .fragment = true },
+            },
+            .{
+                .binding = 10,
+                .descriptor_type = .sampler,
+                .descriptor_count = 1,
+                .stage_flags = .{ .fragment = true },
+            },
         };
         const descriptor_set_layout = try vk_device.createDescriptorSetLayout(logical_device, &.{
             .flags = .{ .push_descriptor = true },
@@ -539,6 +552,7 @@ material_sampler: MaterialSampler,
 white_srgb: GPUImage,
 white_unorm: GPUImage,
 flat_normal_unorm: GPUImage,
+brdf_lut: BrdfLut,
 // TODO(memory-lifetimes): Once real level loading/unloading arrives, split static vertex/index
 // mega-buffers and textures by lifetime (permanent resident vs. level-scoped arenas, or
 // fixed-size GPU slabs) so small levels do not pay the peak VRAM budget of the largest level.
@@ -640,6 +654,9 @@ pub fn init(
     );
     errdefer flat_normal_unorm.deinit(device);
 
+    var brdf_lut = try BrdfLut.init(device, transfer);
+    errdefer brdf_lut.deinit(device);
+
     const vertex_bytes_max: vk.DeviceSize =
         @as(vk.DeviceSize, config.vertex_capacity) * @sizeOf(Vertex3D);
     var vertex_buffer = try DeviceBuffer.init(
@@ -712,6 +729,7 @@ pub fn init(
         .white_srgb = white_srgb,
         .white_unorm = white_unorm,
         .flat_normal_unorm = flat_normal_unorm,
+        .brdf_lut = brdf_lut,
         .vertex_buffer = vertex_buffer,
         .index_buffer = index_buffer,
         .frame_buffers = frame_buffers,
@@ -753,6 +771,7 @@ pub fn deinit(self: *Self, gpa: std.mem.Allocator, device: *const Device) void {
 
     self.index_buffer.deinit(device);
     self.vertex_buffer.deinit(device);
+    self.brdf_lut.deinit(device);
     self.flat_normal_unorm.deinit(device);
     self.white_unorm.deinit(device);
     self.white_srgb.deinit(device);
@@ -1552,7 +1571,17 @@ pub fn recordMeshPass(
             .image_view = .null,
             .image_layout = .undefined,
         }};
-        // Push frame-wide descriptors (bindings 0, 1, 6, 7, 8) once; per-batch calls update 2..5.
+        const brdf_lut_image_infos = [_]vk.DescriptorImageInfo{.{
+            .sampler = .null,
+            .image_view = self.brdf_lut.image.view,
+            .image_layout = .shader_read_only_optimal,
+        }};
+        const brdf_lut_sampler_infos = [_]vk.DescriptorImageInfo{.{
+            .sampler = self.brdf_lut.sampler.handle,
+            .image_view = .null,
+            .image_layout = .undefined,
+        }};
+        // Push frame-wide descriptors (bindings 0, 1, 6..10) once; per-batch calls update 2..5.
         vk_device.cmdPushDescriptorSet(command_buffer, .graphics, self.pipeline.layout, 0, &.{
             .{
                 .dst_set = .null,
@@ -1593,6 +1622,22 @@ pub fn recordMeshPass(
                 .descriptor_count = 1,
                 .descriptor_type = .sampler,
                 .p_image_info = &shadow_sampler_infos,
+            },
+            .{
+                .dst_set = .null,
+                .dst_binding = 9,
+                .dst_array_element = 0,
+                .descriptor_count = 1,
+                .descriptor_type = .sampled_image,
+                .p_image_info = &brdf_lut_image_infos,
+            },
+            .{
+                .dst_set = .null,
+                .dst_binding = 10,
+                .dst_array_element = 0,
+                .descriptor_count = 1,
+                .descriptor_type = .sampler,
+                .p_image_info = &brdf_lut_sampler_infos,
             },
         });
 

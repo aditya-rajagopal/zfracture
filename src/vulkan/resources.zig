@@ -965,6 +965,7 @@ pub const GPUImage = struct {
             .b8g8r8a8_unorm,
             .r8g8b8a8_srgb,
             .r8g8b8a8_unorm,
+            .r16g16_sfloat,
             .d32_sfloat,
             => 4,
             .r16g16b16a16_sfloat => 8,
@@ -993,6 +994,43 @@ pub fn findDeviceLocalMemoryType(
     }
     return error.NoSuitableMemoryType;
 }
+
+/// Bilinear clamp-to-edge sampler locked to mip 0, shared by post-processing and LUT lookups.
+pub const LinearClampSampler = struct {
+    handle: vk.Sampler = .null,
+
+    pub const InitError = vk.DeviceWrapper.CreateSamplerError;
+
+    pub fn init(device: *const Device) InitError!LinearClampSampler {
+        assert(device.surface != .null);
+        const handle = try device.vk_device.createSampler(device.logical_device, &.{
+            .mag_filter = .linear,
+            .min_filter = .linear,
+            .mipmap_mode = .nearest,
+            .address_mode_u = .clamp_to_edge,
+            .address_mode_v = .clamp_to_edge,
+            .address_mode_w = .clamp_to_edge,
+            .mip_lod_bias = 0.0,
+            .anisotropy_enable = .false,
+            .max_anisotropy = 1.0,
+            .compare_enable = .false,
+            .compare_op = .always,
+            .min_lod = 0.0,
+            .max_lod = 0.0,
+            .border_color = .int_opaque_black,
+            .unnormalized_coordinates = .false,
+        }, null);
+        assert(handle != .null);
+        return .{ .handle = handle };
+    }
+
+    pub fn deinit(self: *LinearClampSampler, device: *const Device) void {
+        assert(self.handle != .null);
+        device.vk_device.destroySampler(device.logical_device, self.handle, null);
+        self.* = .{};
+        assert(self.handle == .null);
+    }
+};
 
 pub const QuadSamplers = struct {
     nearest: vk.Sampler = .null,
