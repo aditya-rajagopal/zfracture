@@ -12,6 +12,8 @@ pub const Color = Types.Color;
 pub const Bitmap = @import("bitmap.zig");
 pub const shapes = @import("shapes.zig");
 pub const collision = @import("collision.zig");
+pub const math = @import("math.zig");
+pub const camera = @import("camera.zig");
 
 pub const png = @import("stdx/png.zig");
 pub const glb = @import("stdx/glb.zig");
@@ -22,17 +24,12 @@ pub const wav = @import("wav.zig");
 pub const event = @import("event.zig");
 pub const vk = @import("vulkan");
 
-// Temporary export for standalone 3D testbeds until 3D rendering compresses into the renderer.
-pub const vulkan = struct {
-    pub const Device = @import("vulkan/device.zig");
-    pub const swapchain = @import("vulkan/swapchain.zig");
-    pub const resources = @import("vulkan/resources.zig");
-};
-
 pub const Renderer = @import("renderer.zig");
 pub const SoftwareRenderer = @import("software_renderer.zig");
 pub const VulkanRenderer = @import("vulkan_renderer.zig");
-pub const Texture = @import("renderer.zig").Texture;
+pub const TexturePremultipliedSRGB = Renderer.TexturePremultipliedSRGB;
+pub const TextureSRGB = Renderer.TextureSRGB;
+pub const TextureLinear = Renderer.TextureLinear;
 
 pub const SoundSystem = @import("sound.zig");
 pub const PlaybackHandle = SoundSystem.PlaybackHandle;

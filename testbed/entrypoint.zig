@@ -72,7 +72,7 @@ pub fn main(init: std.process.Init) !void {
         .{ .name = "2x, fully offscreen bottom", .pivot_world_x = centre_x, .pivot_world_y = height + 64, .width = 128, .height = 128 },
     };
 
-    const bitmap = renderer.loadAndCreateTexture(
+    const bitmap = renderer.loadTexturePremultipliedSRGB(
         init.io,
         allocator,
         arena.allocator(),
@@ -131,7 +131,7 @@ pub fn main(init: std.process.Init) !void {
         const angle_radians: f32 = @as(f32, @floatFromInt(rotation_ns)) /
             @as(f32, @floatFromInt(rotation_period_ns)) * std.math.tau;
 
-        const commands = renderer.beginDrawing(.{ .r = 0.08, .g = 0.08, .b = 0.08 }, .{ .meters_per_pixel = 1, .camera_x = centre_x, .camera_y = centre_y });
+        const commands = renderer.beginDrawing2D(.{ .r = 0.08, .g = 0.08, .b = 0.08 }, .{ .meters_per_pixel = 1, .camera_x = centre_x, .camera_y = centre_y });
         commands.pushRect(
             draw_case.pivot_world_x,
             draw_case.pivot_world_y,
@@ -142,6 +142,6 @@ pub fn main(init: std.process.Init) !void {
                 .texture = bitmap,
             },
         );
-        renderer.endDrawing(arena.allocator(), commands);
+        renderer.endDrawing2D(arena.allocator(), commands);
     }
 }

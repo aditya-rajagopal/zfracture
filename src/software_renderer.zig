@@ -9,6 +9,7 @@ const Bitmap = @import("bitmap.zig");
 const AABB = @import("shapes.zig").AABB;
 const FrameBuffer = @import("FrameBuffer.zig");
 const Platform = @import("platform.zig");
+const math = @import("math.zig");
 
 const Renderer = @import("renderer.zig");
 const monogram = Renderer.monogram;
@@ -278,7 +279,10 @@ pub fn drawableSize(self: *const Self) Platform.PixelSize {
     return .{ .width = self.back_buffer.width, .height = self.back_buffer.height };
 }
 
-pub fn textureSize(self: *const Self, texture: Renderer.Texture) ?Renderer.TextureSize {
+pub fn textureSizePremultipliedSRGB(
+    self: *const Self,
+    texture: Renderer.TexturePremultipliedSRGB,
+) ?Renderer.TextureSize {
     const index: u32 = @backingInt(texture);
     if (texture == .missing_texture or index >= self.head) return null;
     const bitmap = self.textures[index];
@@ -287,8 +291,160 @@ pub fn textureSize(self: *const Self, texture: Renderer.Texture) ?Renderer.Textu
     return .{ .width = bitmap.width, .height = bitmap.height };
 }
 
+pub fn textureSizeSRGB(self: *const Self, texture: Renderer.TextureSRGB) ?Renderer.TextureSize {
+    _ = self;
+    _ = texture;
+    @compileError("textureSizeSRGB is not implemented in SoftwareRenderer");
+}
+
+pub fn textureSizeLinear(
+    self: *const Self,
+    texture: Renderer.TextureLinear,
+) ?Renderer.TextureSize {
+    _ = self;
+    _ = texture;
+    @compileError("textureSizeLinear is not implemented in SoftwareRenderer");
+}
+
 pub fn lastFrameStats(self: *const Self) Renderer.DrawStats {
     return self.last_frame_stats;
+}
+
+pub fn lastFrameStats3D(self: *const Self) Renderer.DrawStats3D {
+    _ = self;
+    @compileError("lastFrameStats3D is not implemented in SoftwareRenderer");
+}
+
+pub fn createTextureSRGB(
+    self: *Self,
+    width: u32,
+    height: u32,
+    rgba_bytes: []const u8,
+    label: []const u8,
+    options: Renderer.TextureUploadOptions,
+) error{}!Renderer.TextureSRGB {
+    _ = self;
+    _ = width;
+    _ = height;
+    _ = rgba_bytes;
+    _ = label;
+    _ = options;
+    @compileError("createTextureSRGB is not implemented in SoftwareRenderer");
+}
+
+pub fn createTextureLinear(
+    self: *Self,
+    width: u32,
+    height: u32,
+    rgba_bytes: []const u8,
+    label: []const u8,
+    options: Renderer.TextureUploadOptions,
+) error{}!Renderer.TextureLinear {
+    _ = self;
+    _ = width;
+    _ = height;
+    _ = rgba_bytes;
+    _ = label;
+    _ = options;
+    @compileError("createTextureLinear is not implemented in SoftwareRenderer");
+}
+
+pub fn loadTextureSRGB(
+    self: *Self,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    scratch_arena: std.mem.Allocator,
+    file_path: []const u8,
+    options: Renderer.TextureUploadOptions,
+) Renderer.TextureSRGB {
+    _ = self;
+    _ = io;
+    _ = gpa;
+    _ = scratch_arena;
+    _ = file_path;
+    _ = options;
+    @compileError("loadTextureSRGB is not implemented in SoftwareRenderer");
+}
+
+pub fn loadTextureLinear(
+    self: *Self,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    scratch_arena: std.mem.Allocator,
+    file_path: []const u8,
+    options: Renderer.TextureUploadOptions,
+) Renderer.TextureLinear {
+    _ = self;
+    _ = io;
+    _ = gpa;
+    _ = scratch_arena;
+    _ = file_path;
+    _ = options;
+    @compileError("loadTextureLinear is not implemented in SoftwareRenderer");
+}
+
+pub fn createMesh(
+    self: *Self,
+    vertices: []const Renderer.Vertex3D,
+    indices: []const u32,
+) error{}!Renderer.MeshHandle {
+    _ = self;
+    _ = vertices;
+    _ = indices;
+    @compileError("createMesh is not implemented in SoftwareRenderer");
+}
+
+pub fn loadGLB(
+    self: *Self,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    file_path: []const u8,
+    options: Renderer.GLBLoadOptions,
+) error{}!Renderer.ModelHandle {
+    _ = self;
+    _ = io;
+    _ = gpa;
+    _ = file_path;
+    _ = options;
+    @compileError("loadGLB is not implemented in SoftwareRenderer");
+}
+
+pub fn modelBounds(self: *const Self, model: Renderer.ModelHandle) math.AABB3 {
+    _ = self;
+    _ = model;
+    @compileError("modelBounds is not implemented in SoftwareRenderer");
+}
+
+pub fn modelPrimitiveCount(self: *const Self, model: Renderer.ModelHandle) u32 {
+    _ = self;
+    _ = model;
+    @compileError("modelPrimitiveCount is not implemented in SoftwareRenderer");
+}
+
+pub fn beginDrawing3D(
+    self: *Self,
+    clear_color: Color,
+    view: Renderer.View3D,
+    lighting: Renderer.Lighting3D,
+) *Renderer.CommandBuffer3D {
+    _ = self;
+    _ = clear_color;
+    _ = view;
+    _ = lighting;
+    @compileError("beginDrawing3D is not implemented in SoftwareRenderer");
+}
+
+pub fn endDrawing3D(
+    self: *Self,
+    command_buffer: *Renderer.CommandBuffer3D,
+) void {
+    _ = self;
+    _ = command_buffer;
+    @compileError("endDrawing3D is not implemented in SoftwareRenderer");
+}
+
+comptime {
+    Renderer.assertBackendApi(Self);
 }
 
 // A borrowed region of a bitmap. Its first pixel is (0, 0) for sampling,
@@ -379,8 +535,8 @@ const PreparedSolidColor = struct {
     }
 };
 
-/// The returned recorder borrows renderer-owned storage until endDrawing.
-pub fn beginDrawing(self: *Self, clear_color: Color, view: Renderer.View) *Renderer.CommandBuffer {
+/// The returned recorder borrows renderer-owned storage until `endDrawing2D`.
+pub fn beginDrawing2D(self: *Self, clear_color: Color, view: Renderer.View) *Renderer.CommandBuffer {
     self.command_buffer.reset(self.back_buffer.width, self.back_buffer.height, clear_color, view);
     return &self.command_buffer;
 }
@@ -757,7 +913,7 @@ pub fn renderTile(
     }
 }
 
-pub fn endDrawing(self: *Self, arena: std.mem.Allocator, command_buffer: *Renderer.CommandBuffer) void {
+pub fn endDrawing2D(self: *Self, arena: std.mem.Allocator, command_buffer: *Renderer.CommandBuffer) void {
     self.renderCommands(arena, command_buffer);
     if (self.platform) |platform| {
         const trace = profile.begin(.present);
@@ -815,7 +971,7 @@ fn renderCommands(self: *Self, arena: std.mem.Allocator, command_buffer: *Render
     }
 }
 
-fn textureAt(self: *const Self, texture: Renderer.Texture) Bitmap {
+fn textureAt(self: *const Self, texture: Renderer.TexturePremultipliedSRGB) Bitmap {
     const index: u32 = @backingInt(texture);
     if (index >= self.head) return self.textures[0];
     return self.textures[index];
@@ -823,7 +979,7 @@ fn textureAt(self: *const Self, texture: Renderer.Texture) Bitmap {
 
 fn textureView(
     self: *const Self,
-    texture: Renderer.Texture,
+    texture: Renderer.TexturePremultipliedSRGB,
     source_rect: ?Renderer.Rect,
 ) ?TextureView {
     const bitmap = self.textureAt(texture);
@@ -844,11 +1000,11 @@ fn textureView(
     };
 }
 
-pub fn createTexture(
+pub fn createTexturePremultipliedSRGB(
     self: *Self,
     gpa: std.mem.Allocator,
     bitmap: Bitmap,
-) error{ InvalidTexture, TextureTableFull, OutOfMemory }!Renderer.Texture {
+) error{ InvalidTexture, TextureTableFull, OutOfMemory }!Renderer.TexturePremultipliedSRGB {
     assert(self.head >= 1);
     assert(self.head <= self.textures.len);
     if (bitmap.width == 0 or bitmap.height == 0) return error.InvalidTexture;
@@ -868,18 +1024,18 @@ pub fn createTexture(
     };
     self.head += 1;
 
-    const handle: Renderer.Texture = @fromBackingInt(slot_index);
+    const handle: Renderer.TexturePremultipliedSRGB = @fromBackingInt(slot_index);
     assert(handle != .missing_texture);
     return handle;
 }
 
-pub fn loadAndCreateTexture(
+pub fn loadTexturePremultipliedSRGB(
     self: *Self,
     io: std.Io,
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     file_path: []const u8,
-) Renderer.Texture {
+) Renderer.TexturePremultipliedSRGB {
     assert(self.head >= 1);
     assert(self.head <= self.textures.len);
     if (self.head >= self.textures.len) {
@@ -2491,13 +2647,13 @@ test "submitted sprites accept extra trailing texture storage" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var texels = [_]u32{ 0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffffff, 0x12345678 };
-    const texture = try renderer.createTexture(
+    const texture = try renderer.createTexturePremultipliedSRGB(
         std.testing.allocator,
         .{ .width = 2, .height = 2, .pixels = &texels },
     );
-    const commands = renderer.beginDrawing(.black, .{ .meters_per_pixel = 1, .camera_x = 1.5, .camera_y = 1 });
+    const commands = renderer.beginDrawing2D(.black, .{ .meters_per_pixel = 1, .camera_x = 1.5, .camera_y = 1 });
     commands.pushRect(0, 0, 2, 2, .{ .pivot_fraction_x = 0, .pivot_fraction_y = 0, .texture = texture });
-    renderer.endDrawing(arena.allocator(), commands);
+    renderer.endDrawing2D(arena.allocator(), commands);
     try std.testing.expectEqualSlices(u32, &.{ 0xffff0000, 0xff00ff00, 0, 0xff0000ff, 0xffffffff, 0 }, renderer.back_buffer.pixels());
 }
 
@@ -2607,18 +2763,18 @@ test "preparation skips overflowing texture scales and preserves subsequent draw
     defer renderer.deinit(std.testing.allocator);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const texture = try renderer.createTexture(std.testing.allocator, .{
+    const texture = try renderer.createTexturePremultipliedSRGB(std.testing.allocator, .{
         .width = 2,
         .height = 2,
         .pixels = &[_]u32{ 0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffffff },
     });
     for ([_]?Color{ null, .white }) |tint| {
-        const commands = renderer.beginDrawing(.black, .{ .meters_per_pixel = 1, .camera_x = 1.5, .camera_y = 1 });
+        const commands = renderer.beginDrawing2D(.black, .{ .meters_per_pixel = 1, .camera_x = 1.5, .camera_y = 1 });
         for ([_][2]f32{ .{ 1e-39, 1 }, .{ 1, 1e-39 }, .{ 1e-39, 1e-39 } }) |size| {
             commands.pushRect(0.5, 0.5, size[0], size[1], .{ .pivot_fraction_x = 0, .pivot_fraction_y = 0, .texture = texture, .tint_srgb = tint });
         }
         commands.pushRect(2, 0, 1, 1, .{ .pivot_fraction_x = 0, .pivot_fraction_y = 0, .tint_srgb = .white });
-        renderer.endDrawing(arena.allocator(), commands);
+        renderer.endDrawing2D(arena.allocator(), commands);
         try std.testing.expectEqual(@as(usize, 2), renderer.prepared_commands.headers.len);
         try std.testing.expectEqual(Internal.CommandType.clear_screen, renderer.prepared_commands.headers[0].tag);
         try std.testing.expectEqual(Internal.CommandType.draw_rectangle, renderer.prepared_commands.headers[1].tag);
@@ -2749,8 +2905,8 @@ test "clear-only frames require no frame allocation" {
     defer renderer.deinit(std.testing.allocator);
     var storage: [0]u8 = .{};
     var frame_allocator = std.heap.FixedBufferAllocator.init(&storage);
-    _ = renderer.beginDrawing(.{ .r = 0.1, .g = 0.4, .b = 0.8, .a = 1 }, .{ .meters_per_pixel = 1, .camera_x = 0, .camera_y = 0 });
-    renderer.endDrawing(frame_allocator.allocator(), &renderer.command_buffer);
+    _ = renderer.beginDrawing2D(.{ .r = 0.1, .g = 0.4, .b = 0.8, .a = 1 }, .{ .meters_per_pixel = 1, .camera_x = 0, .camera_y = 0 });
+    renderer.endDrawing2D(frame_allocator.allocator(), &renderer.command_buffer);
     for (renderer.back_buffer.pixels()) |pixel| try std.testing.expectEqual(@as(u32, 0x001a66cc), pixel);
 }
 
@@ -2765,7 +2921,7 @@ test "recorded views project and clip draws independently inside shared tiles" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
-    const cmd = renderer.beginDrawing(.black, .{
+    const cmd = renderer.beginDrawing2D(.black, .{
         .camera_x = 13,
         .camera_y = 29,
         .meters_per_pixel = 2,
@@ -2793,7 +2949,7 @@ test "recorded views project and clip draws independently inside shared tiles" {
     try std.testing.expect(offscreen.contains(std.math.maxInt(i32), 0));
     cmd.pushView(.{ .camera_x = 0, .camera_y = 0, .meters_per_pixel = 1, .viewport = offscreen });
     cmd.pushRect(0, 0, 1e10, 100, .{ .tint_srgb = .white });
-    renderer.endDrawing(arena.allocator(), cmd);
+    renderer.endDrawing2D(arena.allocator(), cmd);
 
     for (renderer.back_buffer.pixels(), 0..) |pixel, i| {
         const x = i % 130;
@@ -2815,7 +2971,7 @@ test "clear-only tile jobs preserve other tiles and clip the bottom right edge" 
         .height = 67,
     });
     defer renderer.deinit(std.testing.allocator);
-    _ = renderer.beginDrawing(.black, .{ .meters_per_pixel = 1, .camera_x = 0, .camera_y = 0 });
+    _ = renderer.beginDrawing2D(.black, .{ .meters_per_pixel = 1, .camera_x = 0, .camera_y = 0 });
     renderer.command_buffer.pushClear(.{ .r = 0.1, .g = 0.4, .b = 0.8 });
     // Use a nonzero payload offset, then force the normal playback path too.
     renderer.prepareCommands(&renderer.command_buffer);
@@ -3025,13 +3181,13 @@ test "recorded tile ranges produce compact bins in submission order" {
     defer renderer.deinit(std.testing.allocator);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    _ = renderer.beginDrawing(.black, .{ .meters_per_pixel = 1, .camera_x = 65, .camera_y = 33.5 });
+    _ = renderer.beginDrawing2D(.black, .{ .meters_per_pixel = 1, .camera_x = 65, .camera_y = 33.5 });
     const draws = [_]struct {
         pivot_world_x: f32,
         pivot_world_y: f32,
         width: f32,
         height: f32,
-        texture: ?Renderer.Texture = null,
+        texture: ?Renderer.TexturePremultipliedSRGB = null,
         tint_srgb: ?Color = null,
     }{
         .{ .pivot_world_x = 0, .pivot_world_y = 0, .width = 64, .height = 64 },
@@ -3069,7 +3225,7 @@ test "recorded tile ranges produce compact bins in submission order" {
         try std.testing.expectEqualDeep(renderer.prepared_commands.headers[command_index], header);
     }
 
-    _ = renderer.beginDrawing(.white, .{ .meters_per_pixel = 1, .camera_x = 65, .camera_y = 33.5 });
+    _ = renderer.beginDrawing2D(.white, .{ .meters_per_pixel = 1, .camera_x = 65, .camera_y = 33.5 });
     renderer.prepareCommands(&renderer.command_buffer);
     const next = try renderer.prepared_commands.bin(3, 2, arena.allocator());
     try std.testing.expectEqual(@as(usize, 1), renderer.prepared_commands.tile_bounds.len);
@@ -3091,7 +3247,7 @@ test "dense bins retain every command at capacity and empty bins need no referen
     try std.testing.expectEqualSlices(usize, &.{ 0, 0, 0, 0, 0 }, empty.offsets);
     try std.testing.expectEqual(@as(usize, 0), empty.headers.len);
     const command_capacity = renderer.prepared_commands.command_capacity;
-    _ = renderer.beginDrawing(.black, .{ .meters_per_pixel = 1, .camera_x = 0, .camera_y = 0 });
+    _ = renderer.beginDrawing2D(.black, .{ .meters_per_pixel = 1, .camera_x = 0, .camera_y = 0 });
     for (1..command_capacity) |_| renderer.command_buffer.pushClear(.{ .r = 0, .g = 0, .b = 0 });
     renderer.prepareCommands(&renderer.command_buffer);
     const bins = try renderer.prepared_commands.bin(2, 2, arena.allocator());
@@ -3118,9 +3274,9 @@ test "tile scratch does not consume the frame allocator" {
     // Enough for four compact bins; deliberately too small for a 16 KiB tile.
     var storage: [512]u8 align(@alignOf(usize)) = undefined;
     var frame_allocator = std.heap.FixedBufferAllocator.init(&storage);
-    _ = renderer.beginDrawing(.black, .{ .meters_per_pixel = 1, .camera_x = 0, .camera_y = 0 });
+    _ = renderer.beginDrawing2D(.black, .{ .meters_per_pixel = 1, .camera_x = 0, .camera_y = 0 });
     renderer.command_buffer.pushRect(0, 0, 65, 65, .{ .tint_srgb = .white });
-    renderer.endDrawing(frame_allocator.allocator(), &renderer.command_buffer);
+    renderer.endDrawing2D(frame_allocator.allocator(), &renderer.command_buffer);
     for (renderer.back_buffer.pixels()) |pixel| try std.testing.expectEqual(@as(u32, 0xffffffff), pixel);
 }
 
@@ -3134,7 +3290,7 @@ test "tile playback uses copied headers independently of the recording array" {
     defer renderer.deinit(std.testing.allocator);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    _ = renderer.beginDrawing(.black, .{ .meters_per_pixel = 1, .camera_x = 0, .camera_y = 0 });
+    _ = renderer.beginDrawing2D(.black, .{ .meters_per_pixel = 1, .camera_x = 0, .camera_y = 0 });
     renderer.command_buffer.pushRect(0, 0, 64, 64, .{ .tint_srgb = .white });
     renderer.prepareCommands(&renderer.command_buffer);
     const bins = try renderer.prepared_commands.bin(1, 1, arena.allocator());
@@ -3154,12 +3310,12 @@ test "tiled playback preserves alpha order clear barriers and partial edge tiles
     defer renderer.deinit(std.testing.allocator);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    _ = renderer.beginDrawing(.white, .{ .meters_per_pixel = 1, .camera_x = 65, .camera_y = 33.5 });
+    _ = renderer.beginDrawing2D(.white, .{ .meters_per_pixel = 1, .camera_x = 65, .camera_y = 33.5 });
     renderer.command_buffer.pushRect(0, 0, 260, 134, .{ .tint_srgb = .magenta });
     renderer.command_buffer.pushClear(.{ .r = 0, .g = 0, .b = 0 });
     renderer.command_buffer.pushRect(63, 63, 65, 4, .{ .pivot_fraction_x = 0, .pivot_fraction_y = 0, .tint_srgb = .{ .r = 1, .g = 0, .b = 0, .a = 1 } });
     renderer.command_buffer.pushRect(64, 64, 66, 3, .{ .pivot_fraction_x = 0, .pivot_fraction_y = 0, .tint_srgb = .{ .r = 0, .g = 0, .b = 1, .a = 0.5 } });
-    renderer.endDrawing(arena.allocator(), &renderer.command_buffer);
+    renderer.endDrawing2D(arena.allocator(), &renderer.command_buffer);
     for (renderer.back_buffer.pixels(), 0..) |pixel, index| {
         const x = index % 130;
         const y = index / 130;
@@ -3187,8 +3343,8 @@ test "tiled playback preserves alpha order clear barriers and partial edge tiles
         }
     }
 
-    _ = renderer.beginDrawing(.black, .{ .meters_per_pixel = 1, .camera_x = 65, .camera_y = 33.5 });
-    renderer.endDrawing(arena.allocator(), &renderer.command_buffer);
+    _ = renderer.beginDrawing2D(.black, .{ .meters_per_pixel = 1, .camera_x = 65, .camera_y = 33.5 });
+    renderer.endDrawing2D(arena.allocator(), &renderer.command_buffer);
     for (renderer.back_buffer.pixels()) |pixel| try std.testing.expectEqual(@as(u32, 0), pixel);
 }
 
@@ -3203,14 +3359,14 @@ test "submitted sprites preserve texel positions across partial tile boundaries"
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const texels = [_]u32{ 0xffff0000, 0xff00ff00, 0xff0000ff, 0xff204080, 0xff000000, 0xffffffff };
-    const texture = try renderer.createTexture(
+    const texture = try renderer.createTexturePremultipliedSRGB(
         std.testing.allocator,
         .{ .width = 3, .height = 2, .pixels = &texels },
     );
     for ([_]?Color{ null, .white }) |tint| {
-        _ = renderer.beginDrawing(.black, .{ .meters_per_pixel = 1, .camera_x = 32.5, .camera_y = 32.5 });
+        _ = renderer.beginDrawing2D(.black, .{ .meters_per_pixel = 1, .camera_x = 32.5, .camera_y = 32.5 });
         renderer.command_buffer.pushRect(63, 63, 3, 2, .{ .pivot_fraction_x = 0, .pivot_fraction_y = 0, .texture = texture, .tint_srgb = tint });
-        renderer.endDrawing(arena.allocator(), &renderer.command_buffer);
+        renderer.endDrawing2D(arena.allocator(), &renderer.command_buffer);
         for (renderer.back_buffer.pixels(), 0..) |pixel, index| {
             const x = index % 65;
             const y = index / 65;
@@ -3474,18 +3630,18 @@ test "the same texture can use bilinear and nearest filters in one frame" {
     defer renderer.deinit(std.testing.allocator);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const texture = try renderer.createTexture(std.testing.allocator, .{
+    const texture = try renderer.createTexturePremultipliedSRGB(std.testing.allocator, .{
         .width = 2,
         .height = 1,
         .pixels = &[_]u32{ 0xff000000, 0xffffffff },
     });
 
-    const commands = renderer.beginDrawing(.black, .{ .meters_per_pixel = 1, .camera_x = 34, .camera_y = 1.5 });
+    const commands = renderer.beginDrawing2D(.black, .{ .meters_per_pixel = 1, .camera_x = 34, .camera_y = 1.5 });
     // Each row crosses the tile boundary at x=64.
     commands.pushRect(63, 0.5, 4, 1, .{ .texture = texture });
     commands.pushRect(63, 1.5, 4, 1, .{ .texture = texture, .filter = .nearest });
     commands.pushRect(63, 2.5, 4, 1, .{ .texture = texture, .filter = .bilinear });
-    renderer.endDrawing(arena.allocator(), commands);
+    renderer.endDrawing2D(arena.allocator(), commands);
 
     const pixels = renderer.back_buffer.pixels();
     const bilinear = [_]u32{ 0xff000000, 0xff808080, 0xffdddddd, 0xffffffff };
@@ -3505,13 +3661,13 @@ test "nearest sprites and rotated tinted rectangles sample and blend individual 
     defer renderer.deinit(std.testing.allocator);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const texture = try renderer.createTexture(std.testing.allocator, .{
+    const texture = try renderer.createTexturePremultipliedSRGB(std.testing.allocator, .{
         .width = 2,
         .height = 2,
         .pixels = &[_]u32{ 0xffffffff, 0, 0x80000000, 0xff000000 },
     });
 
-    const commands = renderer.beginDrawing(.pure_blue, .{ .meters_per_pixel = 1, .camera_x = 4, .camera_y = 2 });
+    const commands = renderer.beginDrawing2D(.pure_blue, .{ .meters_per_pixel = 1, .camera_x = 4, .camera_y = 2 });
     commands.pushRect(2, 2, 4, 4, .{ .texture = texture, .filter = .nearest });
     commands.pushRect(6, 2, 4, 4, .{
         .texture = texture,
@@ -3519,7 +3675,7 @@ test "nearest sprites and rotated tinted rectangles sample and blend individual 
         .angle_radians = std.math.pi / 2.0,
         .tint_srgb = .{ .r = 1, .g = 0, .b = 0, .a = 0.5 },
     });
-    renderer.endDrawing(arena.allocator(), commands);
+    renderer.endDrawing2D(arena.allocator(), commands);
 
     // Expected colors of the four 2×2 blocks after blending over the blue clear.
     const sprite = [_]u32{ 0xffffffff, 0x000000ff, 0xff0000b4, 0xff000000 };
@@ -3567,27 +3723,27 @@ test "source_rect renders like a standalone texture across filters and tile boun
     defer arena.deinit();
 
     const texels = [_]u32{ 0xffff0000, 0xff00ff00, 0x80304050, 0, 0xff0000ff, 0xffffffff };
-    const cropped = try renderer.createTexture(
+    const cropped = try renderer.createTexturePremultipliedSRGB(
         std.testing.allocator,
         .{ .width = 2, .height = 3, .pixels = &texels },
     );
     var atlas_pixels: [5 * 5]u32 = @splat(0xffff00ff);
     for (0..3) |y| @memcpy(atlas_pixels[(y + 1) * 5 + 2 ..][0..2], texels[y * 2 ..][0..2]);
-    const atlas = try renderer.createTexture(
+    const atlas = try renderer.createTexturePremultipliedSRGB(
         std.testing.allocator,
         .{ .width = 5, .height = 5, .pixels = &atlas_pixels },
     );
 
     var expected: [width * height]u32 = undefined;
-    for ([_]Renderer.Texture{ cropped, atlas }) |texture| {
+    for ([_]Renderer.TexturePremultipliedSRGB{ cropped, atlas }) |texture| {
         const source_rect: ?Renderer.Rect = if (texture == atlas) .{ .x = 2, .y = 1, .width = 2, .height = 3 } else null;
-        const commands = renderer.beginDrawing(.black, .{ .meters_per_pixel = 1, .camera_x = width / 2, .camera_y = height / 2 });
+        const commands = renderer.beginDrawing2D(.black, .{ .meters_per_pixel = 1, .camera_x = width / 2, .camera_y = height / 2 });
         commands.pushRect(64.25, 5, 14, 9, .{ .texture = texture, .source_rect = source_rect });
         commands.pushRect(64.25, 15, 14, 9, .{ .texture = texture, .source_rect = source_rect, .filter = .nearest });
         const tint: Color = .{ .r = 1, .g = 0.5, .b = 0.7, .a = 0.8 };
         commands.pushRect(64.25, 26, 14, 8, .{ .texture = texture, .source_rect = source_rect, .angle_radians = 0.25, .tint_srgb = tint });
         commands.pushRect(64.25, 37, 14, 8, .{ .texture = texture, .source_rect = source_rect, .angle_radians = 0.25, .tint_srgb = tint, .filter = .nearest });
-        renderer.endDrawing(arena.allocator(), commands);
+        renderer.endDrawing2D(arena.allocator(), commands);
         if (texture == cropped) {
             @memcpy(&expected, renderer.back_buffer.pixels());
         } else {
@@ -3606,12 +3762,12 @@ test "source_rect accepts the last texel and skips empty or out-of-bounds region
     defer renderer.deinit(std.testing.allocator);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const atlas = try renderer.createTexture(std.testing.allocator, .{
+    const atlas = try renderer.createTexturePremultipliedSRGB(std.testing.allocator, .{
         .width = 2,
         .height = 2,
         .pixels = &[_]u32{ 0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffffff },
     });
-    const commands = renderer.beginDrawing(.black, .{ .meters_per_pixel = 1, .camera_x = 2.5, .camera_y = 0.5 });
+    const commands = renderer.beginDrawing2D(.black, .{ .meters_per_pixel = 1, .camera_x = 2.5, .camera_y = 0.5 });
     commands.pushRect(0.5, 0.5, 1, 1, .{ .texture = atlas, .source_rect = .{ .x = 1, .y = 1, .width = 1, .height = 1 } });
     for ([_]Renderer.Rect{
         .{ .x = -1, .width = 2, .height = 1 },
@@ -3632,7 +3788,7 @@ test "source_rect accepts the last texel and skips empty or out-of-bounds region
     commands.pushRect(2.5, 0.5, 1, 1, .{ .source_rect = outside, .tint_srgb = .pure_red });
     commands.pushRect(3.5, 0.5, 1, 1, .{ .source_rect = outside, .texture = .missing_texture });
     commands.pushRect(4.5, 0.5, 1, 1, .{ .source_rect = outside, .texture = @fromBackingInt(999) });
-    renderer.endDrawing(arena.allocator(), commands);
+    renderer.endDrawing2D(arena.allocator(), commands);
     const missing = Color.magenta.toARGB();
     try std.testing.expectEqualSlices(u32, &.{ 0xffffffff, 0, 0xffff0000, missing, missing }, renderer.back_buffer.pixels());
 }
@@ -3649,13 +3805,13 @@ test "pushText owns caller bytes and draws wrapped and clipped glyphs in order" 
     defer renderer.deinit(std.testing.allocator);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const font = try renderer.createTexture(std.testing.allocator, .{
+    const font = try renderer.createTexturePremultipliedSRGB(std.testing.allocator, .{
         .width = monogram.width,
         .height = monogram.height,
         .pixels = &monogram.pixels,
     });
 
-    const cmd = renderer.beginDrawing(.black, .{ .meters_per_pixel = 1, .camera_x = width / 2, .camera_y = height / 2 });
+    const cmd = renderer.beginDrawing2D(.black, .{ .meters_per_pixel = 1, .camera_x = width / 2, .camera_y = height / 2 });
     var scratch = "A BC\nDE\nF".*;
     cmd.pushText(0, 0, &scratch, font, .{ .width = 12, .height = 36, .mode = .wrap });
     @memcpy(scratch[0..8], " CAB\nA\nB");
@@ -3663,7 +3819,7 @@ test "pushText owns caller bytes and draws wrapped and clipped glyphs in order" 
     @memset(&scratch, 'X');
     // Overwrite the B cell after the text. This also checks rectangle/text ordering.
     cmd.pushRect(0, 12, 6, 12, .{ .pivot_fraction_x = 0, .pivot_fraction_y = 0, .tint_srgb = .black });
-    renderer.endDrawing(arena.allocator(), cmd);
+    renderer.endDrawing2D(arena.allocator(), cmd);
 
     // Clear, five white glyphs, two red glyphs, and the final solid rectangle.
     try std.testing.expectEqual(9, renderer.prepared_commands.headers.len);
@@ -3698,10 +3854,10 @@ test "a full frame string store is reusable after text and clear-only playback" 
     var text: [4096]u8 = @splat('A');
     for (0..2) |frame| {
         _ = arena.reset(.retain_capacity);
-        const cmd = renderer.beginDrawing(.black, .{ .meters_per_pixel = 1, .camera_x = 192, .camera_y = 384 });
+        const cmd = renderer.beginDrawing2D(.black, .{ .meters_per_pixel = 1, .camera_x = 192, .camera_y = 384 });
         cmd.pushText(0, 0, &text, .missing_texture, .{ .width = 384, .mode = .wrap });
         try std.testing.expectEqual(text.len, cmd.string_bytes_used);
-        renderer.endDrawing(arena.allocator(), cmd);
+        renderer.endDrawing2D(arena.allocator(), cmd);
         try std.testing.expectEqual(if (frame == 0) @as(usize, 4097) else 1, renderer.prepared_commands.headers.len);
         try std.testing.expectEqual(0, cmd.string_bytes_used);
         @memset(&text, ' ');
@@ -3720,14 +3876,14 @@ test "flip_x and flip_y mirror sampled texels including within source_rect" {
         0xff111111, 0xff222222, 0xffff0000, 0xff00ff00,
         0xff333333, 0xff444444, 0xff0000ff, 0xffffffff,
     };
-    const atlas = try renderer.createTexture(
+    const atlas = try renderer.createTexturePremultipliedSRGB(
         std.testing.allocator,
         .{ .width = 4, .height = 2, .pixels = &texels },
     );
     const sub: Renderer.Rect = .{ .x = 2, .y = 0, .width = 2, .height = 2 };
 
     for ([_]Renderer.TextureFilter{ .nearest, .bilinear }) |filter| {
-        const commands = renderer.beginDrawing(
+        const commands = renderer.beginDrawing2D(
             .black,
             .{ .meters_per_pixel = 1, .camera_x = 4, .camera_y = 1 },
         );
@@ -3763,7 +3919,7 @@ test "flip_x and flip_y mirror sampled texels including within source_rect" {
             .flip_x = true,
             .flip_y = true,
         });
-        renderer.endDrawing(arena.allocator(), commands);
+        renderer.endDrawing2D(arena.allocator(), commands);
 
         const expected = [_]u32{
             0xffff0000, 0xff00ff00, 0xff00ff00, 0xffff0000, 0xff0000ff, 0xffffffff, 0xffffffff, 0xff0000ff,
@@ -3781,7 +3937,7 @@ test "mid-frame pushClear clips to the active viewport" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
-    const commands = renderer.beginDrawing(
+    const commands = renderer.beginDrawing2D(
         .pure_red,
         .{ .meters_per_pixel = 1, .camera_x = 3, .camera_y = 2 },
     );
@@ -3792,7 +3948,7 @@ test "mid-frame pushClear clips to the active viewport" {
         .viewport = .{ .x = 2, .y = 1, .width = 3, .height = 2 },
     });
     commands.pushClear(.pure_green);
-    renderer.endDrawing(arena.allocator(), commands);
+    renderer.endDrawing2D(arena.allocator(), commands);
 
     for (renderer.back_buffer.pixels(), 0..) |pixel, index| {
         const x = index % 6;
@@ -3842,7 +3998,7 @@ test "renderer metadata queries and draw_count_max validation" {
     // Mid-frame clears must not consume the draw_count_max quad budget.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const commands = renderer.beginDrawing(
+    const commands = renderer.beginDrawing2D(
         .black,
         .{ .meters_per_pixel = 1, .camera_x = 5, .camera_y = 6 },
     );
@@ -3855,23 +4011,23 @@ test "renderer metadata queries and draw_count_max validation" {
             .tint_srgb = .white,
         });
     }
-    renderer.endDrawing(arena.allocator(), commands);
+    renderer.endDrawing2D(arena.allocator(), commands);
     try std.testing.expectEqual(@as(u32, 8), renderer.lastFrameStats().quad_count);
 
     try std.testing.expectEqual(
         Platform.PixelSize{ .width = 10, .height = 12 },
         renderer.drawableSize(),
     );
-    try std.testing.expectEqual(@as(?Renderer.TextureSize, null), renderer.textureSize(.missing_texture));
-    try std.testing.expectEqual(@as(?Renderer.TextureSize, null), renderer.textureSize(@fromBackingInt(99)));
+    try std.testing.expectEqual(@as(?Renderer.TextureSize, null), renderer.textureSizePremultipliedSRGB(.missing_texture));
+    try std.testing.expectEqual(@as(?Renderer.TextureSize, null), renderer.textureSizePremultipliedSRGB(@fromBackingInt(99)));
 
     const texels = [_]u32{ 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff };
-    const handle = try renderer.createTexture(
+    const handle = try renderer.createTexturePremultipliedSRGB(
         std.testing.allocator,
         .{ .width = 3, .height = 2, .pixels = &texels },
     );
     try std.testing.expectEqual(
         Renderer.TextureSize{ .width = 3, .height = 2 },
-        renderer.textureSize(handle).?,
+        renderer.textureSizePremultipliedSRGB(handle).?,
     );
 }

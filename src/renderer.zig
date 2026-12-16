@@ -1,9 +1,16 @@
 const std = @import("std");
+const assert = std.debug.assert;
 const types = @import("types.zig");
 const collision = @import("collision.zig");
+const math = @import("math.zig");
+const Bitmap = @import("bitmap.zig");
+const Platform = @import("platform.zig");
 pub const monogram = @import("monogram.zig");
 const Color = types.Color;
 const AABB = @import("shapes.zig").AABB;
+const Vec3 = math.Vec3;
+const Transform = math.Transform;
+const Mat4 = math.Mat4;
 
 pub const CommonConfig = struct {
     /// Maximum supported value for `draw_count_max` across all renderer backends.
@@ -95,7 +102,7 @@ pub const RectConfig = struct {
     pivot_fraction_y: f32 = 0.5,
     /// Positive angles rotate clockwise in Y-down coordinates.
     angle_radians: f32 = 0,
-    texture: ?Texture = null,
+    texture: ?TexturePremultipliedSRGB = null,
     /// Stretch this region over the destination. Null selects the whole texture.
     /// Empty or out-of-bounds regions skip the draw. Missing textures use the fallback color.
     source_rect: ?Rect = null,
@@ -266,7 +273,7 @@ pub const CommandBuffer = struct {
         x: f32,
         y: f32,
         text: []const u8,
-        font: Texture,
+        font: TexturePremultipliedSRGB,
         config: TextConfig,
     ) void {
         std.debug.assert(self.width > 0 and self.height > 0);
@@ -379,7 +386,7 @@ pub const ClearCommand = struct {
 
 pub const DrawRectangleCommand = struct {
     rectangle: RectangleGeometry,
-    texture: ?Texture = null,
+    texture: ?TexturePremultipliedSRGB = null,
     source_rect: ?Rect = null,
     filter: TextureFilter = .bilinear,
     tint_srgb: ?Color = null,
@@ -392,14 +399,462 @@ pub const DrawTextCommand = struct {
     y: f32,
     string_offset: u16,
     string_len: u16,
-    font: Texture,
+    font: TexturePremultipliedSRGB,
     config: TextConfig,
 };
 
-pub const Texture = enum(u32) {
+/// Premultiplied BGRA sRGB texture for 2D sprites, UI, and fonts (`SoftwareRenderer` and
+/// `VulkanRenderer` 2D pass).
+pub const TexturePremultipliedSRGB = enum(u32) {
     missing_texture = 0,
     _,
 };
+
+/// Straight-RGBA sRGB color texture for 3D albedo and emissive maps.
+pub const TextureSRGB = enum(u32) {
+    missing_texture = 0,
+    _,
+};
+
+/// Straight-RGBA linear UNORM data texture for 3D ORM, normal, and height maps.
+pub const TextureLinear = enum(u32) {
+    missing_texture = 0,
+    _,
+};
+
+pub const TextureUploadOptions = struct {
+    generate_mipmaps: bool = true,
+};
+
+/// Backend-agnostic 3D vertex layout matching `VertexInput` locations 0..3 in `mesh.slang`.
+pub const Vertex3D = extern struct {
+    position: [3]f32,
+    normal: [3]f32,
+    uv: [2]f32,
+    /// `xyz` = +U tangent direction, `w` = +/-1 handedness (`B = cross(N, T) * w`).
+    tangent: [4]f32,
+};
+
+pub const DebugView = enum(u32) {
+    lit = 0,
+    world_normals = 1,
+    uv_checker = 2,
+
+    pub fn next(self: DebugView) DebugView {
+        return switch (self) {
+            .lit => .world_normals,
+            .world_normals => .uv_checker,
+            .uv_checker => .lit,
+        };
+    }
+
+    pub fn label(self: DebugView) []const u8 {
+        return switch (self) {
+            .lit => "lit",
+            .world_normals => "world normals",
+            .uv_checker => "UV checker",
+        };
+    }
+};
+
+pub const MeshHandle = enum(u32) { _ };
+pub const ModelHandle = enum(u32) { _ };
+
+/// Value-type PBR material parameters. Omitted texture handles bind the backend's built-in 1x1
+/// neutral fallbacks (`white_srgb`, `white_unorm`, `flat_normal_unorm`).
+pub const Material = struct {
+    base_color: [4]f32 = .{ 1.0, 1.0, 1.0, 1.0 },
+    roughness: f32 = 1.0,
+    metallic: f32 = 0.0,
+    normal_scale: f32 = 0.0,
+    base_color_texture: ?TextureSRGB = null,
+    orm_texture: ?TextureLinear = null,
+    normal_texture: ?TextureLinear = null,
+};
+
+pub const View3D = struct {
+    view_projection: Mat4,
+    camera_position: Vec3,
+};
+
+pub const Lighting3D = struct {
+    to_light: Vec3,
+    light_color: Vec3,
+    sky_ambient: Vec3,
+    ground_ambient: Vec3,
+};
+
+pub const GLBLoadOptions = struct {
+    /// When true, centers vertices around the scene AABB midpoint and scales so the maximum
+    /// extent equals 1.0. Default preserves authored metric scale.
+    normalize_to_unit_extent: bool = false,
+};
+
+pub const DrawStats3D = struct {
+    instance_count: u32 = 0,
+    draw_call_count: u32 = 0,
+};
+
+pub const Scene3DConfig = struct {
+    vertex_capacity: u32 = 65_536,
+    index_capacity: u32 = 262_144,
+    mesh_capacity: u32 = 256,
+    /// Additional texture slots reserved in `VulkanRenderer`'s shared texture table for 3D maps.
+    texture_capacity: u32 = 128,
+    model_capacity: u32 = 64,
+    model_primitive_capacity: u32 = 512,
+    /// Maximum expanded 3D mesh instances emitted per frame (each `pushModel` expands into
+    /// `modelPrimitiveCount(model)` instances). Exceeding this limit panics at push time in all
+    /// build modes.
+    instance_capacity: u32 = 1024,
+};
+
+pub const DrawCommand3D = union(enum) {
+    mesh: struct {
+        mesh: MeshHandle,
+        transform: Transform,
+        material: Material,
+    },
+    model: struct {
+        model: ModelHandle,
+        transform: Transform,
+    },
+};
+
+/// Backend-agnostic per-frame 3D command recorder borrowed from a renderer until `endDrawing3D`.
+/// Call `beginOverlay2D` to switch to the 2D UI overlay pipeline using `Renderer.CommandBuffer`.
+pub const CommandBuffer3D = struct {
+    draws: []DrawCommand3D = &.{},
+    draw_count: u32 = 0,
+    instance_capacity: u32 = 0,
+    instance_count: u32 = 0,
+    model_primitive_counts: []const u32 = &.{},
+    clear_color: Color = .black,
+    view: View3D = undefined,
+    lighting: Lighting3D = undefined,
+    debug_view: DebugView = .lit,
+    width: u16 = 0,
+    height: u16 = 0,
+    overlay_2d: ?*CommandBuffer = null,
+    overlay_2d_active: bool = false,
+
+    pub fn reset(
+        self: *CommandBuffer3D,
+        width: u16,
+        height: u16,
+        clear_color: Color,
+        view: View3D,
+        lighting: Lighting3D,
+        model_primitive_counts: []const u32,
+        overlay_2d: *CommandBuffer,
+    ) void {
+        assert(width > 0);
+        assert(height > 0);
+        assert(self.draws.len > 0);
+        assert(self.draws.len <= std.math.maxInt(u32));
+        assertColorFinite(clear_color);
+        assertMat4Finite(view.view_projection);
+        assertVec3Finite(view.camera_position);
+        assertVec3Finite(lighting.to_light);
+        assertVec3Finite(lighting.light_color);
+        assertVec3Finite(lighting.sky_ambient);
+        assertVec3Finite(lighting.ground_ambient);
+        self.draw_count = 0;
+        self.instance_capacity = @intCast(self.draws.len);
+        self.instance_count = 0;
+        self.model_primitive_counts = model_primitive_counts;
+        self.clear_color = clear_color;
+        self.view = view;
+        self.lighting = lighting;
+        self.debug_view = .lit;
+        self.width = width;
+        self.height = height;
+        self.overlay_2d = overlay_2d;
+        self.overlay_2d_active = false;
+    }
+
+    pub fn remainingInstanceCapacity(self: *const CommandBuffer3D) u32 {
+        assert(self.instance_count <= self.instance_capacity);
+        return self.instance_capacity - self.instance_count;
+    }
+
+    pub fn pushMesh(
+        self: *CommandBuffer3D,
+        mesh: MeshHandle,
+        transform: Transform,
+        material: Material,
+    ) void {
+        assert(self.width > 0);
+        assert(self.height > 0);
+        assertTransformValid(transform);
+        for (material.base_color) |channel| assert(std.math.isFinite(channel));
+        assert(std.math.isFinite(material.roughness));
+        assert(std.math.isFinite(material.metallic));
+        assert(std.math.isFinite(material.normal_scale));
+        if (self.instance_count >= self.instance_capacity) {
+            @panic("3D instance capacity exceeded");
+        }
+        assert(self.draw_count < self.draws.len);
+
+        self.draws[@as(usize, self.draw_count)] = .{
+            .mesh = .{
+                .mesh = mesh,
+                .transform = transform,
+                .material = material,
+            },
+        };
+        self.draw_count += 1;
+        self.instance_count += 1;
+    }
+
+    pub fn pushModel(
+        self: *CommandBuffer3D,
+        model: ModelHandle,
+        transform: Transform,
+    ) void {
+        assert(self.width > 0);
+        assert(self.height > 0);
+        assertTransformValid(transform);
+        const model_index: u32 = @backingInt(model);
+        assert(model_index < self.model_primitive_counts.len);
+        const primitive_count = self.model_primitive_counts[@as(usize, model_index)];
+        assert(primitive_count > 0);
+        if (primitive_count > self.instance_capacity - self.instance_count) {
+            @panic("3D instance capacity exceeded");
+        }
+        assert(self.draw_count < self.draws.len);
+
+        self.draws[@as(usize, self.draw_count)] = .{
+            .model = .{
+                .model = model,
+                .transform = transform,
+            },
+        };
+        self.draw_count += 1;
+        self.instance_count += primitive_count;
+    }
+
+    /// Switches into the 2D UI overlay pass rendered on top of the 3D scene and returns the
+    /// existing 2D `CommandBuffer` so 2D UI helpers work unchanged.
+    pub fn beginOverlay2D(self: *CommandBuffer3D, view: View) *CommandBuffer {
+        assert(self.width > 0);
+        assert(self.height > 0);
+        const overlay = self.overlay_2d orelse
+            @panic("CommandBuffer3D has no attached 2D overlay buffer");
+
+        if (!self.overlay_2d_active) {
+            overlay.reset(self.width, self.height, self.clear_color, view);
+            self.overlay_2d_active = true;
+        } else {
+            overlay.pushView(view);
+        }
+        return overlay;
+    }
+
+    pub fn hasOverlay2DDraws(self: *const CommandBuffer3D) bool {
+        if (!self.overlay_2d_active) return false;
+        const overlay = self.overlay_2d orelse return false;
+        for (overlay.commands.items) |command| {
+            switch (command) {
+                .set_view => {},
+                .clear_screen, .draw_rectangle, .draw_text => return true,
+            }
+        }
+        return false;
+    }
+
+    pub fn drawSlice(self: *const CommandBuffer3D) []const DrawCommand3D {
+        assert(self.draw_count <= self.draws.len);
+        return self.draws[0..@as(usize, self.draw_count)];
+    }
+};
+
+fn assertColorFinite(color: Color) void {
+    assert(std.math.isFinite(color.r));
+    assert(std.math.isFinite(color.g));
+    assert(std.math.isFinite(color.b));
+    assert(std.math.isFinite(color.a));
+}
+
+fn assertVec3Finite(vector: Vec3) void {
+    assert(std.math.isFinite(vector.x));
+    assert(std.math.isFinite(vector.y));
+    assert(std.math.isFinite(vector.z));
+}
+
+fn assertMat4Finite(matrix: Mat4) void {
+    for (matrix.columns) |column| {
+        for (column) |entry| {
+            assert(std.math.isFinite(entry));
+        }
+    }
+}
+
+fn assertTransformValid(transform: Transform) void {
+    assertVec3Finite(transform.position);
+    assertVec3Finite(transform.scale);
+    assert(transform.scale.x > 0.0);
+    assert(transform.scale.y > 0.0);
+    assert(transform.scale.z > 0.0);
+    assert(std.math.isFinite(transform.rotation.x));
+    assert(std.math.isFinite(transform.rotation.y));
+    assert(std.math.isFinite(transform.rotation.z));
+    assert(std.math.isFinite(transform.rotation.w));
+}
+
+comptime {
+    assert(@sizeOf(Vertex3D) == 48);
+    assert(@offsetOf(Vertex3D, "position") == 0);
+    assert(@offsetOf(Vertex3D, "normal") == 12);
+    assert(@offsetOf(Vertex3D, "uv") == 24);
+    assert(@offsetOf(Vertex3D, "tangent") == 32);
+    assert(@sizeOf(Vertex3D) % @alignOf(u32) == 0);
+}
+
+/// Comptime contract check verifying that a renderer backend exposes the exact shared public API
+/// surface (excluding backend-specific `init` and `deinit`). Error-returning methods must return
+/// an error union with the exact expected payload type, while backend error sets may differ.
+pub fn assertBackendApi(comptime Backend: type) void {
+    assertMethod(Backend, "drawableSize", .const_self, &.{}, Platform.PixelSize, false);
+    assertMethod(
+        Backend,
+        "textureSizePremultipliedSRGB",
+        .const_self,
+        &.{TexturePremultipliedSRGB},
+        ?TextureSize,
+        false,
+    );
+    assertMethod(Backend, "textureSizeSRGB", .const_self, &.{TextureSRGB}, ?TextureSize, false);
+    assertMethod(Backend, "textureSizeLinear", .const_self, &.{TextureLinear}, ?TextureSize, false);
+    assertMethod(Backend, "lastFrameStats", .const_self, &.{}, DrawStats, false);
+    assertMethod(Backend, "lastFrameStats3D", .const_self, &.{}, DrawStats3D, false);
+    assertMethod(
+        Backend,
+        "createTexturePremultipliedSRGB",
+        .mut_self,
+        &.{ std.mem.Allocator, Bitmap },
+        TexturePremultipliedSRGB,
+        true,
+    );
+    assertMethod(
+        Backend,
+        "loadTexturePremultipliedSRGB",
+        .mut_self,
+        &.{ std.Io, std.mem.Allocator, std.mem.Allocator, []const u8 },
+        TexturePremultipliedSRGB,
+        false,
+    );
+    assertMethod(
+        Backend,
+        "createTextureSRGB",
+        .mut_self,
+        &.{ u32, u32, []const u8, []const u8, TextureUploadOptions },
+        TextureSRGB,
+        true,
+    );
+    assertMethod(
+        Backend,
+        "createTextureLinear",
+        .mut_self,
+        &.{ u32, u32, []const u8, []const u8, TextureUploadOptions },
+        TextureLinear,
+        true,
+    );
+    assertMethod(
+        Backend,
+        "loadTextureSRGB",
+        .mut_self,
+        &.{ std.Io, std.mem.Allocator, std.mem.Allocator, []const u8, TextureUploadOptions },
+        TextureSRGB,
+        false,
+    );
+    assertMethod(
+        Backend,
+        "loadTextureLinear",
+        .mut_self,
+        &.{ std.Io, std.mem.Allocator, std.mem.Allocator, []const u8, TextureUploadOptions },
+        TextureLinear,
+        false,
+    );
+    assertMethod(
+        Backend,
+        "createMesh",
+        .mut_self,
+        &.{ []const Vertex3D, []const u32 },
+        MeshHandle,
+        true,
+    );
+    assertMethod(
+        Backend,
+        "loadGLB",
+        .mut_self,
+        &.{ std.Io, std.mem.Allocator, []const u8, GLBLoadOptions },
+        ModelHandle,
+        true,
+    );
+    assertMethod(Backend, "modelBounds", .const_self, &.{ModelHandle}, math.AABB3, false);
+    assertMethod(Backend, "modelPrimitiveCount", .const_self, &.{ModelHandle}, u32, false);
+    assertMethod(Backend, "beginDrawing2D", .mut_self, &.{ Color, View }, *CommandBuffer, false);
+    assertMethod(
+        Backend,
+        "endDrawing2D",
+        .mut_self,
+        &.{ std.mem.Allocator, *CommandBuffer },
+        void,
+        false,
+    );
+    assertMethod(
+        Backend,
+        "beginDrawing3D",
+        .mut_self,
+        &.{ Color, View3D, Lighting3D },
+        *CommandBuffer3D,
+        false,
+    );
+    assertMethod(Backend, "endDrawing3D", .mut_self, &.{*CommandBuffer3D}, void, false);
+}
+
+const SelfAccess = enum { const_self, mut_self };
+
+fn assertMethod(
+    comptime Backend: type,
+    comptime name: []const u8,
+    comptime self_access: SelfAccess,
+    comptime expected_params: []const type,
+    comptime expected_return_payload: type,
+    comptime expect_error_union: bool,
+) void {
+    if (!@hasDecl(Backend, name)) {
+        @compileError(@typeName(Backend) ++ " is missing required renderer method: " ++ name);
+    }
+    const fn_info = @typeInfo(@TypeOf(@field(Backend, name))).@"fn";
+    const expected_self = switch (self_access) {
+        .const_self => *const Backend,
+        .mut_self => *Backend,
+    };
+    if (fn_info.param_types.len != expected_params.len + 1) {
+        @compileError(@typeName(Backend) ++ "." ++ name ++ " has wrong parameter count");
+    }
+    if (fn_info.param_types[0] != expected_self) {
+        @compileError(@typeName(Backend) ++ "." ++ name ++ " has wrong self pointer type");
+    }
+    for (expected_params, 0..) |expected_param, index| {
+        if (fn_info.param_types[index + 1] != expected_param) {
+            @compileError(@typeName(Backend) ++ "." ++ name ++ " parameter type mismatch");
+        }
+    }
+    const actual_return = fn_info.return_type.?;
+    if (expect_error_union) {
+        const union_info = @typeInfo(actual_return);
+        if (union_info != .error_union or
+            union_info.error_union.payload != expected_return_payload)
+        {
+            @compileError(@typeName(Backend) ++ "." ++ name ++ " return type mismatch");
+        }
+    } else if (actual_return != expected_return_payload) {
+        @compileError(@typeName(Backend) ++ "." ++ name ++ " return type mismatch");
+    }
+}
 
 test "measureText fits whole cells and counts spaces and explicit empty lines" {
     const Case = struct { text: []const u8, config: TextConfig, width: f32, height: f32 };

@@ -56,6 +56,10 @@ pub fn build(b: *std.Build) !void {
             .name = "quad_shader",
             .module = quad_shader_module,
         },
+        .{
+            .name = "mesh_shader",
+            .module = mesh_shader_module,
+        },
     };
 
     const fracture = b.addModule("fracture", .{
@@ -89,9 +93,6 @@ pub fn build(b: *std.Build) !void {
                 .{ .name = "fracture", .module = fracture },
             },
         });
-        if (std.mem.eql(u8, example, "gpu_3d")) {
-            entrypoint.addImport("mesh_shader", mesh_shader_module);
-        }
 
         const exe = b.addExecutable(.{
             .name = example,
@@ -146,6 +147,8 @@ pub fn build(b: *std.Build) !void {
     test_step.dependOn(&b.addRunArtifact(sound_tests).step);
     for ([_][]const u8{
         "src/collision.zig",
+        "src/math.zig",
+        "src/camera.zig",
         "src/software_renderer.zig",
         "src/wav.zig",
         "src/stdx/png.zig",

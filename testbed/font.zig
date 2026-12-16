@@ -46,7 +46,7 @@ pub fn main(init: std.process.Init) !void {
     var pacing_error: ?fr.Platform.PaceFrameError = null;
 
     const monogram = fr.Renderer.monogram;
-    const font = try renderer.createTexture(allocator, .{
+    const font = try renderer.createTexturePremultipliedSRGB(allocator, .{
         .width = monogram.width,
         .height = monogram.height,
         .pixels = &monogram.pixels,
@@ -91,7 +91,7 @@ pub fn main(init: std.process.Init) !void {
         const half_width = @as(f32, @floatFromInt(drawable_size.width)) / 2.0;
         const half_height = @as(f32, @floatFromInt(drawable_size.height)) / 2.0;
 
-        const cmd = renderer.beginDrawing(.black, .{
+        const cmd = renderer.beginDrawing2D(.black, .{
             .camera_x = half_width,
             .camera_y = half_height,
             .meters_per_pixel = 1,
@@ -107,6 +107,6 @@ pub fn main(init: std.process.Init) !void {
         cmd.pushText(half_width - size.width / 2, half_height - size.height / 2, text, font, layout);
         cmd.pushText(10, 10, writer.buffered(), font, .{ .scale = 1 });
 
-        renderer.endDrawing(arena.allocator(), cmd);
+        renderer.endDrawing2D(arena.allocator(), cmd);
     }
 }

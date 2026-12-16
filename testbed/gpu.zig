@@ -27,18 +27,18 @@ pub fn main(init: std.process.Init) !void {
     });
     defer renderer.deinit(gpa);
 
-    const paving_handle = renderer.loadAndCreateTexture(
+    const paving_handle = renderer.loadTexturePremultipliedSRGB(
         io,
         gpa,
         arena.allocator(),
         "assets/textures/paving2.png",
     );
     assert(paving_handle != .missing_texture);
-    const paving_size = renderer.textureSize(paving_handle) orelse
+    const paving_size = renderer.textureSizePremultipliedSRGB(paving_handle) orelse
         return error.MissingPavingTexture;
 
     const monogram = fr.Renderer.monogram;
-    const font_handle = try renderer.createTexture(gpa, .{
+    const font_handle = try renderer.createTexturePremultipliedSRGB(gpa, .{
         .width = monogram.width,
         .height = monogram.height,
         .pixels = &monogram.pixels,
@@ -97,7 +97,7 @@ pub fn main(init: std.process.Init) !void {
 
         const elapsed_ns = animation_start.durationTo(frame_start).nanoseconds;
         const background_srgb: fr.Color = .{ .r = 0.12, .g = 0.12, .b = 0.14, .a = 1.0 };
-        const commands = renderer.beginDrawing(background_srgb, camera.view());
+        const commands = renderer.beginDrawing2D(background_srgb, camera.view());
         const scene_stats = recordCheckerboardScene(
             commands,
             camera,
@@ -107,7 +107,7 @@ pub fn main(init: std.process.Init) !void {
             renderer.lastFrameStats(),
             elapsed_ns,
         );
-        renderer.endDrawing(arena.allocator(), commands);
+        renderer.endDrawing2D(arena.allocator(), commands);
 
         const draw_stats = renderer.lastFrameStats();
         const stats_due = last_stats_log_timestamp.durationTo(now).nanoseconds >=
@@ -274,9 +274,9 @@ fn paceMinimizedFrame(
 fn recordCheckerboardScene(
     command_buffer: *fr.Renderer.CommandBuffer,
     camera: WorldCamera,
-    paving_handle: fr.Texture,
+    paving_handle: fr.TexturePremultipliedSRGB,
     paving_size: fr.Renderer.TextureSize,
-    font_handle: fr.Texture,
+    font_handle: fr.TexturePremultipliedSRGB,
     previous_stats: fr.Renderer.DrawStats,
     elapsed_ns: i96,
 ) SceneStats {
@@ -428,7 +428,7 @@ fn recordHudOverlay(
     screen_width: u16,
     screen_height: u16,
     camera: WorldCamera,
-    font_handle: fr.Texture,
+    font_handle: fr.TexturePremultipliedSRGB,
     stats: fr.Renderer.DrawStats,
     capped: bool,
 ) void {
