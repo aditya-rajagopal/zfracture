@@ -9,9 +9,11 @@ struct Transform {
 struct GPUInstance {
     Transform transform;
     float4 base_color; // Linear RGBA.
+    float3 emissive_factor; // Linear HDR RGB radiance multiplier (unbounded >= 0).
     float roughness;
     float metallic;
     float normal_scale; // 0.0 disables normal perturbation; glTF normalTexture.scale otherwise.
+    float occlusion_strength; // 0.0 disables ORM.r ambient occlusion; [0, 1] otherwise.
 };
 
 struct FrameUniforms {
@@ -51,6 +53,9 @@ Texture2D<float4> orm_texture;
 Texture2D<float4> normal_texture;
 
 [[vk::binding(5, 0)]]
+Texture2D<float4> emissive_texture;
+
+[[vk::binding(6, 0)]]
 SamplerState material_sampler;
 
 struct VertexInput {
@@ -68,9 +73,9 @@ struct VertexOutput {
     float4 world_tangent : TANGENT0;
     float2 uv : TEXCOORD0;
     float4 base_color : COLOR0;
-    nointerpolation float roughness : TEXCOORD1;
-    nointerpolation float metallic : TEXCOORD2;
-    nointerpolation float normal_scale : TEXCOORD3;
+    nointerpolation float3 emissive_factor : TEXCOORD1;
+    // x = roughness, y = metallic, z = normal_scale, w = occlusion_strength.
+    nointerpolation float4 material_params : TEXCOORD2;
 };
 
 float3 rotateByQuaternion(float4 rotation, float3 vector) {
@@ -130,9 +135,13 @@ VertexOutput vertexMain(VertexInput input, uint instance_index : SV_InstanceID) 
     output.world_tangent = float4(world_tangent, input.tangent.w);
     output.uv = input.uv;
     output.base_color = instance.base_color;
-    output.roughness = instance.roughness;
-    output.metallic = instance.metallic;
-    output.normal_scale = instance.normal_scale;
+    output.emissive_factor = instance.emissive_factor;
+    output.material_params = float4(
+        instance.roughness,
+        instance.metallic,
+        instance.normal_scale,
+        instance.occlusion_strength
+    );
     return output;
 }
 
@@ -142,21 +151,22 @@ float4 fragmentMain(VertexOutput input) : SV_Target {
     // When `normal_scale == 0.0` (no normal map), `tangent_normal` reduces to (0, 0, +1) -> N.
     float3 geometric_normal = normalize(input.world_normal);
     float3 normal = geometric_normal;
+    float normal_scale = input.material_params.z;
     // Sample unconditionally so texture derivatives stay well-defined across the 2x2 pixel quad,
     // then perturb only when `normal_scale != 0.0` and the interpolated tangent is non-degenerate.
     float3 map_sample = normal_texture.Sample(material_sampler, input.uv).rgb * 2.0 - 1.0;
     float3 orthogonal_tangent = input.world_tangent.xyz -
         geometric_normal * dot(geometric_normal, input.world_tangent.xyz);
     float tangent_length_sq = dot(orthogonal_tangent, orthogonal_tangent);
-    if (input.normal_scale != 0.0 && tangent_length_sq > 1e-12) {
+    if (normal_scale != 0.0 && tangent_length_sq > 1e-12) {
         float3 tangent = orthogonal_tangent * rsqrt(tangent_length_sq);
         // Use only the sign of `w`: interpolating mixed +/-1 across a triangle would otherwise
         // shrink the bitangent toward zero.
         float handedness = input.world_tangent.w < 0.0 ? -1.0 : 1.0;
         float3 bitangent = cross(geometric_normal, tangent) * handedness;
         float3 tangent_normal = float3(
-            map_sample.x * input.normal_scale,
-            map_sample.y * input.normal_scale,
+            map_sample.x * normal_scale,
+            map_sample.y * normal_scale,
             map_sample.z
         );
         float3 perturbed =
@@ -182,13 +192,15 @@ float4 fragmentMain(VertexOutput input) : SV_Target {
         return float4(input.base_color.rgb * uv_shade, input.base_color.a);
     }
 
-    // glTF 2.0 metallic-roughness: base_color is sRGB-decoded by hardware; ORM is linear UNORM
-    // with G = roughness, B = metallic (R is reserved for ambient occlusion).
+    // glTF 2.0 metallic-roughness + packed ORM: base_color and emissive are hardware sRGB-decoded;
+    // ORM is linear UNORM with R = ambient occlusion, G = roughness, B = metallic.
     float4 base_color_sample = base_color_texture.Sample(material_sampler, input.uv);
     float4 orm_sample = orm_texture.Sample(material_sampler, input.uv);
+    float3 emissive_sample = emissive_texture.Sample(material_sampler, input.uv).rgb;
     float3 albedo = input.base_color.rgb * base_color_sample.rgb;
-    float roughness = clamp(input.roughness * orm_sample.g, 0.04, 1.0);
-    float metallic = saturate(input.metallic * orm_sample.b);
+    float roughness = clamp(input.material_params.x * orm_sample.g, 0.04, 1.0);
+    float metallic = saturate(input.material_params.y * orm_sample.b);
+    float occlusion = lerp(1.0, orm_sample.r, input.material_params.w);
 
     float3 view_dir = normalize(frame.camera_position - input.world_position);
     // `frame.to_light` is normalized once per frame on the CPU.
@@ -231,10 +243,13 @@ float4 fragmentMain(VertexOutput input) : SV_Target {
     float3 reflection_dir = reflect(-view_dir, normal);
     float3 env_specular = lerp(hemisphereColor(reflection_dir), hemi_normal, roughness);
     float3 indirect_specular = fresnel_ambient * env_specular;
+    // Ambient occlusion attenuates indirect ambient only, never direct light or self-emission.
+    float3 indirect = (indirect_diffuse + indirect_specular) * occlusion;
+    float3 emissive = input.emissive_factor * emissive_sample;
 
     // Output scene-referred linear HDR radiance into `r16g16b16a16_sfloat` for post-processing.
     return float4(
-        direct + indirect_diffuse + indirect_specular,
+        direct + indirect + emissive,
         input.base_color.a * base_color_sample.a
     );
 }

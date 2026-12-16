@@ -51,9 +51,11 @@ const glb_texture_dedup_max: u32 = 64;
 const GPUInstance = extern struct {
     transform: Transform,
     base_color: [4]f32,
+    emissive_factor: [3]f32 = .{ 0.0, 0.0, 0.0 },
     roughness: f32,
     metallic: f32,
     normal_scale: f32 = 0.0,
+    occlusion_strength: f32 = 0.0,
 };
 
 // 16-byte-aligned scalar-layout match for `struct FrameUniforms` in `assets/shaders/mesh.slang`.
@@ -99,10 +101,13 @@ const DrawBatch = struct {
     base_color_view: vk.ImageView,
     orm_view: vk.ImageView,
     normal_view: vk.ImageView,
+    emissive_view: vk.ImageView,
 };
 
 const GLBTextureKey = struct {
-    image_index: u32,
+    primary_image_index: ?u32,
+    /// Non-null only for CPU-packed ORM textures combining separate metallic-roughness/occlusion.
+    occlusion_image_index: ?u32 = null,
     format: vk.Format,
     slot_index: u32,
 };
@@ -256,6 +261,12 @@ const MeshPipeline = struct {
             },
             .{
                 .binding = 5,
+                .descriptor_type = .sampled_image,
+                .descriptor_count = 1,
+                .stage_flags = .{ .fragment = true },
+            },
+            .{
+                .binding = 6,
                 .descriptor_type = .sampler,
                 .descriptor_count = 1,
                 .stage_flags = .{ .fragment = true },
@@ -471,12 +482,14 @@ const MeshPipeline = struct {
 comptime {
     assert(mesh_shader_bytes.len > 0);
     assert(mesh_shader_bytes.len % @sizeOf(u32) == 0);
-    assert(@sizeOf(GPUInstance) == 68);
+    assert(@sizeOf(GPUInstance) == 84);
     assert(@offsetOf(GPUInstance, "transform") == 0);
     assert(@offsetOf(GPUInstance, "base_color") == 40);
-    assert(@offsetOf(GPUInstance, "roughness") == 56);
-    assert(@offsetOf(GPUInstance, "metallic") == 60);
-    assert(@offsetOf(GPUInstance, "normal_scale") == 64);
+    assert(@offsetOf(GPUInstance, "emissive_factor") == 56);
+    assert(@offsetOf(GPUInstance, "roughness") == 68);
+    assert(@offsetOf(GPUInstance, "metallic") == 72);
+    assert(@offsetOf(GPUInstance, "normal_scale") == 76);
+    assert(@offsetOf(GPUInstance, "occlusion_strength") == 80);
     assert(@sizeOf(FrameUniforms) == 144);
     assert(@offsetOf(FrameUniforms, "view_projection") == 0);
     assert(@offsetOf(FrameUniforms, "camera_position") == 64);
@@ -1100,9 +1113,11 @@ pub fn loadGLB(
 
             var material: Material = .{
                 .base_color = .{ 1.0, 1.0, 1.0, 1.0 },
+                .emissive_factor = .{ 0.0, 0.0, 0.0 },
                 .roughness = 1.0,
                 .metallic = 1.0,
                 .normal_scale = 0.0,
+                .occlusion_strength = 0.0,
             };
 
             if (primitive.material) |material_index| {
@@ -1113,6 +1128,11 @@ pub fn loadGLB(
                 }
                 const pbr = glb_material.pbr_metallic_roughness;
                 material.base_color = pbr.base_color_factor;
+                material.emissive_factor = .{
+                    @max(glb_material.emissive_factor[0], 0.0),
+                    @max(glb_material.emissive_factor[1], 0.0),
+                    @max(glb_material.emissive_factor[2], 0.0),
+                };
                 material.roughness = pbr.roughness_factor;
                 material.metallic = pbr.metallic_factor;
 
@@ -1134,14 +1154,41 @@ pub fn loadGLB(
                         material.base_color_texture = @fromBackingInt(slot_index);
                     }
                 }
-                if (pbr.metallic_roughness_texture) |texture_ref| {
-                    if (document.textures[@as(usize, texture_ref.index)].source) |image_index| {
-                        const slot_index = try getOrUploadGLBTextureSlot(
+
+                const metallic_roughness_image: ?u32 =
+                    if (pbr.metallic_roughness_texture) |texture_ref|
+                        document.textures[@as(usize, texture_ref.index)].source
+                    else
+                        null;
+                const occlusion_image: ?u32 = if (glb_material.occlusion_texture) |occlusion_ref|
+                    document.textures[@as(usize, occlusion_ref.index)].source
+                else
+                    null;
+
+                if (occlusion_image) |occlusion_image_index| {
+                    const occlusion_ref = glb_material.occlusion_texture.?;
+                    const orm_slot_index = if (metallic_roughness_image) |primary_index| blk: {
+                        if (primary_index == occlusion_image_index) {
+                            break :blk try getOrUploadGLBTextureSlot(
+                                &texture_cache,
+                                &texture_cache_count,
+                                &document,
+                                primary_index,
+                                .r8g8b8a8_unorm,
+                                gpa,
+                                &png_arena,
+                                device,
+                                transfer,
+                                textures,
+                                file_path,
+                            );
+                        }
+                        break :blk try getOrUploadPackedORMTextureSlot(
                             &texture_cache,
                             &texture_cache_count,
                             &document,
-                            image_index,
-                            .r8g8b8a8_unorm,
+                            primary_index,
+                            occlusion_image_index,
                             gpa,
                             &png_arena,
                             device,
@@ -1149,9 +1196,39 @@ pub fn loadGLB(
                             textures,
                             file_path,
                         );
-                        material.orm_texture = @fromBackingInt(slot_index);
-                    }
+                    } else try getOrUploadPackedORMTextureSlot(
+                        &texture_cache,
+                        &texture_cache_count,
+                        &document,
+                        null,
+                        occlusion_image_index,
+                        gpa,
+                        &png_arena,
+                        device,
+                        transfer,
+                        textures,
+                        file_path,
+                    );
+                    material.orm_texture = @fromBackingInt(orm_slot_index);
+                    material.occlusion_strength = std.math.clamp(occlusion_ref.strength, 0.0, 1.0);
+                } else if (metallic_roughness_image) |primary_index| {
+                    const slot_index = try getOrUploadGLBTextureSlot(
+                        &texture_cache,
+                        &texture_cache_count,
+                        &document,
+                        primary_index,
+                        .r8g8b8a8_unorm,
+                        gpa,
+                        &png_arena,
+                        device,
+                        transfer,
+                        textures,
+                        file_path,
+                    );
+                    material.orm_texture = @fromBackingInt(slot_index);
+                    material.occlusion_strength = 0.0;
                 }
+
                 if (glb_material.normal_texture) |normal_ref| {
                     if (document.textures[@as(usize, normal_ref.index)].source) |image_index| {
                         const slot_index = try getOrUploadGLBTextureSlot(
@@ -1169,6 +1246,24 @@ pub fn loadGLB(
                         );
                         material.normal_texture = @fromBackingInt(slot_index);
                         material.normal_scale = normal_ref.scale;
+                    }
+                }
+                if (glb_material.emissive_texture) |texture_ref| {
+                    if (document.textures[@as(usize, texture_ref.index)].source) |image_index| {
+                        const slot_index = try getOrUploadGLBTextureSlot(
+                            &texture_cache,
+                            &texture_cache_count,
+                            &document,
+                            image_index,
+                            .r8g8b8a8_srgb,
+                            gpa,
+                            &png_arena,
+                            device,
+                            transfer,
+                            textures,
+                            file_path,
+                        );
+                        material.emissive_texture = @fromBackingInt(slot_index);
                     }
                 }
             }
@@ -1371,7 +1466,7 @@ pub fn recordMeshPass(
             .image_view = .null,
             .image_layout = .undefined,
         }};
-        // Push frame-wide descriptors (bindings 0, 1, 5) once; per-batch calls update 2, 3, and 4.
+        // Push frame-wide descriptors (bindings 0, 1, 6) once; per-batch calls update 2..5.
         vk_device.cmdPushDescriptorSet(command_buffer, .graphics, self.pipeline.layout, 0, &.{
             .{
                 .dst_set = .null,
@@ -1391,7 +1486,7 @@ pub fn recordMeshPass(
             },
             .{
                 .dst_set = .null,
-                .dst_binding = 5,
+                .dst_binding = 6,
                 .dst_array_element = 0,
                 .descriptor_count = 1,
                 .descriptor_type = .sampler,
@@ -1432,6 +1527,11 @@ pub fn recordMeshPass(
                 .image_view = batch.normal_view,
                 .image_layout = .shader_read_only_optimal,
             }};
+            const emissive_infos = [_]vk.DescriptorImageInfo{.{
+                .sampler = .null,
+                .image_view = batch.emissive_view,
+                .image_layout = .shader_read_only_optimal,
+            }};
             vk_device.cmdPushDescriptorSet(command_buffer, .graphics, self.pipeline.layout, 0, &.{
                 .{
                     .dst_set = .null,
@@ -1456,6 +1556,14 @@ pub fn recordMeshPass(
                     .descriptor_count = 1,
                     .descriptor_type = .sampled_image,
                     .p_image_info = &normal_infos,
+                },
+                .{
+                    .dst_set = .null,
+                    .dst_binding = 5,
+                    .dst_array_element = 0,
+                    .descriptor_count = 1,
+                    .descriptor_type = .sampled_image,
+                    .p_image_info = &emissive_infos,
                 },
             });
 
@@ -1560,9 +1668,11 @@ fn appendMeshInstance(
     frame_instances[@as(usize, instance_index)] = .{
         .transform = transform,
         .base_color = material.base_color,
+        .emissive_factor = material.emissive_factor,
         .roughness = material.roughness,
         .metallic = material.metallic,
         .normal_scale = material.normal_scale,
+        .occlusion_strength = material.occlusion_strength,
     };
     result.instance_count += 1;
 
@@ -1581,9 +1691,15 @@ fn appendMeshInstance(
         material.normal_texture,
         self.flat_normal_unorm.view,
     );
+    // Omitted `emissive_texture` binds `white_srgb` so untextured `emissive_factor` works as-is.
+    const emissive_view = resolveSRGBTextureView(
+        textures,
+        material.emissive_texture,
+        self.white_srgb.view,
+    );
 
     // Coalesce consecutive instances that share the same mesh and bound material maps.
-    // TODO(bindless-textures): Replace per-batch push descriptors (bindings 2..4) with a bindless
+    // TODO(bindless-textures): Replace per-batch push descriptors (bindings 2..5) with a bindless
     // sampled-image descriptor array and store texture slot indices on `GPUInstance`, so instances
     // with different textures coalesce into one batch (and pair with multi-draw indirect later).
     if (result.batch_count > 0) {
@@ -1593,7 +1709,8 @@ fn appendMeshInstance(
             previous.mesh.vertex_offset == mesh_range.vertex_offset;
         const same_textures = previous.base_color_view == base_color_view and
             previous.orm_view == orm_view and
-            previous.normal_view == normal_view;
+            previous.normal_view == normal_view and
+            previous.emissive_view == emissive_view;
         if (same_mesh and same_textures) {
             previous.instance_count += 1;
             return;
@@ -1608,6 +1725,7 @@ fn appendMeshInstance(
         .base_color_view = base_color_view,
         .orm_view = orm_view,
         .normal_view = normal_view,
+        .emissive_view = emissive_view,
     };
     result.batch_count += 1;
 }
@@ -1656,30 +1774,21 @@ fn createDepthImage(device: *const Device, extent: vk.Extent2D) GPUImage.InitErr
     });
 }
 
-fn getOrUploadGLBTextureSlot(
-    cache: *[glb_texture_dedup_max]GLBTextureKey,
-    cache_count: *u32,
+const DecodedGLBImage = struct {
+    width: u32,
+    height: u32,
+    data: []u8,
+};
+
+fn decodeGLBPNG(
     document: *const glb.Document,
     image_index: u32,
-    format: vk.Format,
     gpa: std.mem.Allocator,
     png_arena: *std.heap.ArenaAllocator,
-    device: *const Device,
-    transfer: *TransferContext,
-    textures: *TextureTable,
     file_path: []const u8,
-) !u32 {
+) !DecodedGLBImage {
     assert(image_index < document.images.len);
-    assert(cache_count.* <= glb_texture_dedup_max);
-    assert(format == .r8g8b8a8_srgb or format == .r8g8b8a8_unorm);
-
-    for (0..cache_count.*) |slot_usize| {
-        const entry = cache[slot_usize];
-        if (entry.image_index == image_index and entry.format == format) {
-            return entry.slot_index;
-        }
-    }
-    if (cache_count.* >= glb_texture_dedup_max) return error.GLBTextureLimitExceeded;
+    assert(file_path.len > 0);
     if (document.images[@as(usize, image_index)].mime_type != .png) {
         return error.UnsupportedGLBImageFormat;
     }
@@ -1704,7 +1813,7 @@ fn getOrUploadGLBTextureSlot(
         }
         return err;
     };
-    defer gpa.free(decoded.data);
+    errdefer gpa.free(decoded.data);
 
     assert(decoded.channels == 4);
     if (decoded.width == 0 or decoded.height == 0 or
@@ -1712,6 +1821,51 @@ fn getOrUploadGLBTextureSlot(
     {
         return error.InvalidTextureDimensions;
     }
+    const expected_bytes: u64 = @as(u64, decoded.width) * decoded.height * 4;
+    assert(decoded.data.len == expected_bytes);
+
+    return .{
+        .width = decoded.width,
+        .height = decoded.height,
+        .data = decoded.data,
+    };
+}
+
+fn getOrUploadGLBTextureSlot(
+    cache: *[glb_texture_dedup_max]GLBTextureKey,
+    cache_count: *u32,
+    document: *const glb.Document,
+    image_index: u32,
+    format: vk.Format,
+    gpa: std.mem.Allocator,
+    png_arena: *std.heap.ArenaAllocator,
+    device: *const Device,
+    transfer: *TransferContext,
+    textures: *TextureTable,
+    file_path: []const u8,
+) !u32 {
+    assert(image_index < document.images.len);
+    assert(cache_count.* <= glb_texture_dedup_max);
+    assert(format == .r8g8b8a8_srgb or format == .r8g8b8a8_unorm);
+
+    for (0..cache_count.*) |slot_usize| {
+        const entry = cache[slot_usize];
+        if (entry.primary_image_index == image_index and
+            entry.occlusion_image_index == null and
+            entry.format == format)
+        {
+            return entry.slot_index;
+        }
+    }
+    if (cache_count.* >= glb_texture_dedup_max) return error.GLBTextureLimitExceeded;
+
+    const decoded = try decodeGLBPNG(document, image_index, gpa, png_arena, file_path);
+    defer gpa.free(decoded.data);
+
+    var label_buffer: [256]u8 = undefined;
+    var label_writer = std.Io.Writer.fixed(&label_buffer);
+    label_writer.print("{s}#image[{d}]", .{ file_path, image_index }) catch {};
+    const label = if (label_writer.buffered().len > 0) label_writer.buffered() else file_path;
 
     const slot_index = try textures.createSlotFromBytes(
         device,
@@ -1726,12 +1880,213 @@ fn getOrUploadGLBTextureSlot(
         decoded.data,
     );
     cache[@as(usize, cache_count.*)] = .{
-        .image_index = image_index,
+        .primary_image_index = image_index,
+        .occlusion_image_index = null,
         .format = format,
         .slot_index = slot_index,
     };
     cache_count.* += 1;
     return slot_index;
+}
+
+/// Packs a separate glTF `occlusionTexture` into the `R` channel of a single linear ORM texture
+/// (`R = AO`, `G = roughness`, `B = metallic`), avoiding a second runtime descriptor and fetch.
+fn getOrUploadPackedORMTextureSlot(
+    cache: *[glb_texture_dedup_max]GLBTextureKey,
+    cache_count: *u32,
+    document: *const glb.Document,
+    metallic_roughness_image_index: ?u32,
+    occlusion_image_index: u32,
+    gpa: std.mem.Allocator,
+    png_arena: *std.heap.ArenaAllocator,
+    device: *const Device,
+    transfer: *TransferContext,
+    textures: *TextureTable,
+    file_path: []const u8,
+) !u32 {
+    assert(occlusion_image_index < document.images.len);
+    assert(cache_count.* <= glb_texture_dedup_max);
+    if (metallic_roughness_image_index) |primary_index| {
+        assert(primary_index < document.images.len);
+        assert(primary_index != occlusion_image_index);
+    }
+
+    for (0..cache_count.*) |slot_usize| {
+        const entry = cache[slot_usize];
+        if (entry.primary_image_index == metallic_roughness_image_index and
+            entry.occlusion_image_index == occlusion_image_index and
+            entry.format == .r8g8b8a8_unorm)
+        {
+            return entry.slot_index;
+        }
+    }
+    if (cache_count.* >= glb_texture_dedup_max) return error.GLBTextureLimitExceeded;
+
+    var label_buffer: [256]u8 = undefined;
+    var label_writer = std.Io.Writer.fixed(&label_buffer);
+    const slot_index: u32 = if (metallic_roughness_image_index) |primary_index| blk: {
+        const metallic_roughness = try decodeGLBPNG(
+            document,
+            primary_index,
+            gpa,
+            png_arena,
+            file_path,
+        );
+        defer gpa.free(metallic_roughness.data);
+
+        const occlusion = try decodeGLBPNG(
+            document,
+            occlusion_image_index,
+            gpa,
+            png_arena,
+            file_path,
+        );
+        defer gpa.free(occlusion.data);
+
+        packOcclusionRedChannel(
+            metallic_roughness.data,
+            metallic_roughness.width,
+            metallic_roughness.height,
+            occlusion.data,
+            occlusion.width,
+            occlusion.height,
+        );
+        label_writer.print(
+            "{s}#orm[{d},{d}]",
+            .{ file_path, primary_index, occlusion_image_index },
+        ) catch {};
+        const label = if (label_writer.buffered().len > 0) label_writer.buffered() else file_path;
+
+        break :blk try textures.createSlotFromBytes(
+            device,
+            transfer,
+            .{
+                .width = metallic_roughness.width,
+                .height = metallic_roughness.height,
+                .format = .r8g8b8a8_unorm,
+                .generate_mipmaps = true,
+                .label = label,
+            },
+            metallic_roughness.data,
+        );
+    } else blk: {
+        const occlusion = try decodeGLBPNG(
+            document,
+            occlusion_image_index,
+            gpa,
+            png_arena,
+            file_path,
+        );
+        defer gpa.free(occlusion.data);
+
+        const pixel_count: u32 = @intCast(@as(u64, occlusion.width) * occlusion.height);
+        for (0..@as(usize, pixel_count)) |pixel_index| {
+            const offset = pixel_index * 4;
+            // Neutral `G = 1.0`, `B = 1.0` preserve scalar roughness/metallic factors unchanged.
+            occlusion.data[offset + 1] = 255;
+            occlusion.data[offset + 2] = 255;
+            occlusion.data[offset + 3] = 255;
+        }
+        label_writer.print("{s}#orm[none,{d}]", .{ file_path, occlusion_image_index }) catch {};
+        const label = if (label_writer.buffered().len > 0) label_writer.buffered() else file_path;
+
+        break :blk try textures.createSlotFromBytes(
+            device,
+            transfer,
+            .{
+                .width = occlusion.width,
+                .height = occlusion.height,
+                .format = .r8g8b8a8_unorm,
+                .generate_mipmaps = true,
+                .label = label,
+            },
+            occlusion.data,
+        );
+    };
+
+    cache[@as(usize, cache_count.*)] = .{
+        .primary_image_index = metallic_roughness_image_index,
+        .occlusion_image_index = occlusion_image_index,
+        .format = .r8g8b8a8_unorm,
+        .slot_index = slot_index,
+    };
+    cache_count.* += 1;
+    return slot_index;
+}
+
+fn packOcclusionRedChannel(
+    target_rgba: []u8,
+    target_width: u32,
+    target_height: u32,
+    source_rgba: []const u8,
+    source_width: u32,
+    source_height: u32,
+) void {
+    assert(target_width > 0);
+    assert(target_height > 0);
+    assert(source_width > 0);
+    assert(source_height > 0);
+    assert(target_rgba.len == @as(u64, target_width) * target_height * 4);
+    assert(source_rgba.len == @as(u64, source_width) * source_height * 4);
+
+    if (target_width == source_width and target_height == source_height) {
+        const pixel_count: u32 = @intCast(@as(u64, target_width) * target_height);
+        for (0..@as(usize, pixel_count)) |pixel_index| {
+            target_rgba[pixel_index * 4] = source_rgba[pixel_index * 4];
+        }
+        return;
+    }
+
+    const source_width_float: f32 = @floatFromInt(source_width);
+    const source_height_float: f32 = @floatFromInt(source_height);
+    const target_width_float: f32 = @floatFromInt(target_width);
+    const target_height_float: f32 = @floatFromInt(target_height);
+    const source_x_max: u32 = source_width - 1;
+    const source_y_max: u32 = source_height - 1;
+    const source_x_max_float: f32 = @floatFromInt(source_x_max);
+    const source_y_max_float: f32 = @floatFromInt(source_y_max);
+
+    var target_y: u32 = 0;
+    while (target_y < target_height) : (target_y += 1) {
+        const raw_source_y =
+            ((@as(f32, @floatFromInt(target_y)) + 0.5) * source_height_float) /
+            target_height_float - 0.5;
+        const clamped_y = std.math.clamp(raw_source_y, 0.0, source_y_max_float);
+        const y0: u32 = @intFromFloat(@floor(clamped_y));
+        const y1: u32 = @min(y0 + 1, source_y_max);
+        const weight_y = clamped_y - @as(f32, @floatFromInt(y0));
+
+        var target_x: u32 = 0;
+        while (target_x < target_width) : (target_x += 1) {
+            const raw_source_x =
+                ((@as(f32, @floatFromInt(target_x)) + 0.5) * source_width_float) /
+                target_width_float - 0.5;
+            const clamped_x = std.math.clamp(raw_source_x, 0.0, source_x_max_float);
+            const x0: u32 = @intFromFloat(@floor(clamped_x));
+            const x1: u32 = @min(x0 + 1, source_x_max);
+            const weight_x = clamped_x - @as(f32, @floatFromInt(x0));
+
+            const top_left = sampleRedChannel(source_rgba, source_width, x0, y0);
+            const top_right = sampleRedChannel(source_rgba, source_width, x1, y0);
+            const bottom_left = sampleRedChannel(source_rgba, source_width, x0, y1);
+            const bottom_right = sampleRedChannel(source_rgba, source_width, x1, y1);
+
+            const top = top_left + (top_right - top_left) * weight_x;
+            const bottom = bottom_left + (bottom_right - bottom_left) * weight_x;
+            const blended = top + (bottom - top) * weight_y;
+            const quantized = std.math.clamp(@round(blended), 0.0, 255.0);
+            const target_offset: usize =
+                (@as(usize, target_y) * @as(usize, target_width) + @as(usize, target_x)) * 4;
+            target_rgba[target_offset] = @intFromFloat(quantized);
+        }
+    }
+}
+
+fn sampleRedChannel(rgba: []const u8, width: u32, x: u32, y: u32) f32 {
+    assert(x < width);
+    const offset: usize = (@as(usize, y) * @as(usize, width) + @as(usize, x)) * 4;
+    assert(offset < rgba.len);
+    return @floatFromInt(rgba[offset]);
 }
 
 fn primitiveHasNormalMap(document: *const glb.Document, primitive: glb.Primitive) bool {
@@ -1777,19 +2132,22 @@ fn warnUnsupportedMaterialFeatures(
             .{ .index = normal_ref.index, .texcoord = normal_ref.texcoord },
         );
     }
-    if (material.occlusion_texture != null) {
-        std.log.warn(
-            "GLB {s} material '{s}': occlusionTexture is not yet supported and will be ignored",
-            .{ file_path, material_name },
+    if (material.occlusion_texture) |occlusion_ref| {
+        warnUnsupportedTextureRef(
+            file_path,
+            material_name,
+            "occlusionTexture",
+            document,
+            .{ .index = occlusion_ref.index, .texcoord = occlusion_ref.texcoord },
         );
     }
-    const has_emissive_factor = material.emissive_factor[0] != 0.0 or
-        material.emissive_factor[1] != 0.0 or
-        material.emissive_factor[2] != 0.0;
-    if (material.emissive_texture != null or has_emissive_factor) {
-        std.log.warn(
-            "GLB {s} material '{s}': emissive map/factor is not yet supported and will be ignored",
-            .{ file_path, material_name },
+    if (material.emissive_texture) |texture_ref| {
+        warnUnsupportedTextureRef(
+            file_path,
+            material_name,
+            "emissiveTexture",
+            document,
+            texture_ref,
         );
     }
     if (material.alpha_mode != .@"opaque") {

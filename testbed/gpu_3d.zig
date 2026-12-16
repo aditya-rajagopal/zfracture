@@ -250,8 +250,8 @@ fn loadSceneAssets(
     };
 }
 
-/// Records the floor slab, central glossy cube, three orbiting satellites, and the two loaded GLB
-/// models (`Avocado.glb` and `WaterBottle.glb`) floating off to the left side.
+/// Records the floor slab, central glossy cube, an untextured HDR emissive beacon, three orbiting
+/// satellites, and the two loaded GLB models (`Avocado.glb` and `WaterBottle.glb`).
 fn recordShowcaseScene(
     command_buffer: *CommandBuffer3D,
     elapsed_seconds: f32,
@@ -279,6 +279,23 @@ fn recordShowcaseScene(
     command_buffer.pushMesh(assets.cube, central_cube_transform, .{
         .base_color = .{ 0.72, 0.16, 0.14, 1.0 },
         .roughness = 0.25,
+        .metallic = 0.0,
+    });
+
+    // Untextured HDR emissive beacon on the +X side (clear of the r ~= 2.8 orbit ring) exercising
+    // solid `emissive_factor > 1.0` with the `white_srgb` fallback; batches with the central cube.
+    const beacon_rotation = Quaternion.rotateY(elapsed_seconds * 0.85).mul(
+        Quaternion.rotateX(elapsed_seconds * 0.55),
+    );
+    const beacon_transform = Transform.init(
+        Vec3.init(3.4, -0.35 + 0.12 * @sin(elapsed_seconds * 1.6), 0.2),
+        beacon_rotation,
+        Vec3.splat(0.55),
+    );
+    command_buffer.pushMesh(assets.cube, beacon_transform, .{
+        .base_color = .{ 0.08, 0.03, 0.02, 1.0 },
+        .emissive_factor = .{ 8.0, 2.2, 0.35 },
+        .roughness = 0.45,
         .metallic = 0.0,
     });
 

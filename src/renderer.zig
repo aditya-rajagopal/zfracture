@@ -462,14 +462,19 @@ pub const ModelHandle = enum(u32) { _ };
 
 /// Value-type PBR material parameters. Omitted texture handles bind the backend's built-in 1x1
 /// neutral fallbacks (`white_srgb`, `white_unorm`, `flat_normal_unorm`).
+/// `orm_texture` uses packed linear channels (`R = AO`, `G = roughness`, `B = metallic`); leave
+/// `occlusion_strength == 0.0` when `orm_texture` carries only roughness and metallic.
 pub const Material = struct {
     base_color: [4]f32 = .{ 1.0, 1.0, 1.0, 1.0 },
+    emissive_factor: [3]f32 = .{ 0.0, 0.0, 0.0 },
     roughness: f32 = 1.0,
     metallic: f32 = 0.0,
     normal_scale: f32 = 0.0,
+    occlusion_strength: f32 = 0.0,
     base_color_texture: ?TextureSRGB = null,
     orm_texture: ?TextureLinear = null,
     normal_texture: ?TextureLinear = null,
+    emissive_texture: ?TextureSRGB = null,
 };
 
 pub const View3D = struct {
@@ -633,9 +638,15 @@ pub const CommandBuffer3D = struct {
         assert(self.height > 0);
         assertTransformValid(transform);
         for (material.base_color) |channel| assert(std.math.isFinite(channel));
+        for (material.emissive_factor) |channel| {
+            assert(std.math.isFinite(channel));
+            assert(channel >= 0.0);
+        }
         assert(std.math.isFinite(material.roughness));
         assert(std.math.isFinite(material.metallic));
         assert(std.math.isFinite(material.normal_scale));
+        assert(material.occlusion_strength >= 0.0);
+        assert(material.occlusion_strength <= 1.0);
         if (self.instance_count >= self.instance_capacity) {
             @panic("3D instance capacity exceeded");
         }
