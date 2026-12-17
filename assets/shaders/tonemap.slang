@@ -11,12 +11,13 @@ struct ToneMapPushConstants {
     float3 power;
     float bloom_intensity; // 0.0 skips sampling bloom_texture.
     // Matches `Renderer.DebugView`: 0 = lit, 1..3 = mesh bypass, 4 = G-Buf norm|rough,
-    // 5 = G-Buf albedo|AO, 6 = Hi-Z min depth, 7 = Hi-Z max depth.
+    // 5 = G-Buf albedo|AO, 6 = Hi-Z min depth, 7 = Hi-Z max depth, 8 = GI irradiance.
     uint debug_view;
     uint hiz_mip;
     float clip_near;
     float clip_far;
     uint is_orthographic;
+    uint gi_active;
 };
 
 [[vk::push_constant]]
@@ -187,8 +188,12 @@ float4 fragmentMain(VertexOutput input) : SV_Target {
         return debugHiZDepth(input.uv, true);
     }
 
+    if (push.debug_view == 8 && push.gi_active == 0) {
+        return float4(0.25, 0.25, 0.25, 1.0);
+    }
+
     float3 hdr = hdr_texture.Load(int3(pixel, 0)).rgb;
-    if (push.debug_view != 0) {
+    if (push.debug_view != 0 && push.debug_view != 8) {
         return float4(hdr, 1.0);
     }
     if (push.bloom_intensity > 0.0) {

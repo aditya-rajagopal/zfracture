@@ -37,7 +37,7 @@ struct FrameUniforms {
     float shadow_edge_fade_fraction;
     uint shadow_filter_mode; // 0 = 2x2 PCF, 1 = 3x3 PCF, 2 = 5x5 tent, 3 = 7x7 tent.
     uint shadow_enabled;
-    float _pad4;
+    uint gi_enabled; // When non-zero, omit hemispheric diffuse (replaced by Radiance Cascades).
 };
 
 struct MeshPushConstants {
@@ -469,7 +469,11 @@ FragmentOutput fragmentMain(VertexOutput input) {
         albedo * (1.0 - metallic) * saturate(1.0 - indirect_specular_weight);
 
     float3 hemi_normal = hemisphereColor(normal);
-    float3 indirect_diffuse = indirect_diffuse_albedo * hemi_normal;
+    // When Radiance Cascades GI is active, diffuse indirect lighting (including sky misses) is
+    // composited by the GI pass so sky illumination is never double-counted.
+    float3 indirect_diffuse = (frame.gi_enabled != 0)
+        ? float3(0.0, 0.0, 0.0)
+        : (indirect_diffuse_albedo * hemi_normal);
     float3 reflection_dir = reflect(-view_dir, normal);
     float3 env_specular = lerp(hemisphereColor(reflection_dir), hemi_normal, roughness);
     float3 indirect_specular = indirect_specular_weight * env_specular;

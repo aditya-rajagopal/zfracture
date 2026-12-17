@@ -89,8 +89,12 @@ pub const PerspectiveCamera = struct {
     }
 
     pub fn view3D(self: PerspectiveCamera, aspect_ratio: f32) Renderer.View3D {
+        const view_matrix = self.viewMatrix();
+        const projection_matrix = self.projectionMatrix(aspect_ratio);
         return .{
-            .view_projection = self.viewProjectionMatrix(aspect_ratio),
+            .view_matrix = view_matrix,
+            .projection_matrix = projection_matrix,
+            .view_projection = projection_matrix.mul(view_matrix),
             .camera_position = self.position,
             .projection = .perspective,
             .clip_near = self.clip_near,
@@ -223,8 +227,12 @@ pub const OrthographicCamera = struct {
     }
 
     pub fn view3D(self: OrthographicCamera) Renderer.View3D {
+        const view_matrix = self.viewMatrix();
+        const projection_matrix = self.projectionMatrix();
         return .{
-            .view_projection = self.viewProjectionMatrix(),
+            .view_matrix = view_matrix,
+            .projection_matrix = projection_matrix,
+            .view_projection = projection_matrix.mul(view_matrix),
             .camera_position = self.position,
             .projection = .orthographic,
             .clip_near = self.clip_near,
@@ -377,6 +385,18 @@ test "PerspectiveCamera and OrthographicCamera populate View3D projection metada
     try std.testing.expectEqual(Renderer.ProjectionKind.perspective, perspective_view.projection);
     try std.testing.expectEqual(@as(f32, 0.5), perspective_view.clip_near);
     try std.testing.expectEqual(@as(f32, 80.0), perspective_view.clip_far);
+    const expected_perspective_vp = perspective_view.projection_matrix.mul(
+        perspective_view.view_matrix,
+    );
+    for (0..4) |column| {
+        for (0..4) |row| {
+            try std.testing.expectApproxEqAbs(
+                expected_perspective_vp.columns[column][row],
+                perspective_view.view_projection.columns[column][row],
+                1e-5,
+            );
+        }
+    }
 
     const ortho = OrthographicCamera.lookAt(
         Vec3.init(0.0, 10.0, 10.0),
@@ -388,4 +408,14 @@ test "PerspectiveCamera and OrthographicCamera populate View3D projection metada
     try std.testing.expectEqual(Renderer.ProjectionKind.orthographic, ortho_view.projection);
     try std.testing.expectEqual(@as(f32, -10.0), ortho_view.clip_near);
     try std.testing.expectEqual(@as(f32, 40.0), ortho_view.clip_far);
+    const expected_ortho_vp = ortho_view.projection_matrix.mul(ortho_view.view_matrix);
+    for (0..4) |column| {
+        for (0..4) |row| {
+            try std.testing.expectApproxEqAbs(
+                expected_ortho_vp.columns[column][row],
+                ortho_view.view_projection.columns[column][row],
+                1e-5,
+            );
+        }
+    }
 }

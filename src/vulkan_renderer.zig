@@ -27,6 +27,7 @@ const makeColorImageBarrier = resources.makeColorImageBarrier;
 const Scene3D = @import("vulkan/scene_3d.zig");
 const ShadowMap = @import("vulkan/shadow_map.zig");
 const HiZPyramid = @import("vulkan/hiz.zig");
+const RadianceCascades = @import("vulkan/radiance_cascades.zig");
 const PostProcess = @import("vulkan/post_process.zig");
 
 const Self = @This();
@@ -48,6 +49,7 @@ frame_index: u32,
 completed_frame_count: u64,
 qpc_frequency: u64,
 last_gpu_work_ns: ?u64,
+last_gpu_pass_timings_3d: ?Renderer.GPUPassTimings3D,
 swapchain_needs_recreate: bool,
 last_frame_stats: Renderer.DrawStats,
 last_frame_stats_3d: Renderer.DrawStats3D,
@@ -107,6 +109,7 @@ comptime {
     assert(@sizeOf(QuadPushConstants) <= push_constant_size_max);
     assert(RetiredSwapchains.retire_delay_frames >= FrameSync.count_max + 2);
     assert(FrameSync.count_max == Scene3D.frames_in_flight_max);
+    assert(FrameSync.count_max == RadianceCascades.frames_in_flight_max);
     Renderer.assertBackendApi(Self);
 }
 
@@ -202,6 +205,13 @@ pub fn init(self: *Self, gpa: std.mem.Allocator, config: Config) !void {
         var hiz = try HiZPyramid.init(&device, swapchain.extent);
         errdefer hiz.deinit(&device);
 
+        var radiance_cascades = try RadianceCascades.init(
+            &device,
+            PostProcess.hdr_format,
+            swapchain.extent,
+        );
+        errdefer radiance_cascades.deinit(&device);
+
         const post_process = try PostProcess.init(
             &device,
             swapchain.surface_format.format,
@@ -211,11 +221,13 @@ pub fn init(self: *Self, gpa: std.mem.Allocator, config: Config) !void {
             .scene = scene,
             .shadow_map = shadow_map,
             .hiz = hiz,
+            .radiance_cascades = radiance_cascades,
             .post_process = post_process,
         };
     } else null;
     errdefer if (pipeline_3d) |*pipeline| {
         pipeline.post_process.deinit(&device);
+        pipeline.radiance_cascades.deinit(&device);
         pipeline.hiz.deinit(&device);
         pipeline.shadow_map.deinit(&device);
         pipeline.scene.deinit(gpa, &device);
@@ -248,6 +260,7 @@ pub fn init(self: *Self, gpa: std.mem.Allocator, config: Config) !void {
         .completed_frame_count = 0,
         .qpc_frequency = qpc_frequency,
         .last_gpu_work_ns = null,
+        .last_gpu_pass_timings_3d = null,
         .swapchain_needs_recreate = false,
         .last_frame_stats = .{},
         .last_frame_stats_3d = .{},
@@ -265,6 +278,7 @@ pub fn deinit(self: *Self, gpa: std.mem.Allocator) void {
     self.command_buffer.commands.deinit(gpa);
     if (self.pipeline_3d) |*pipeline| {
         pipeline.post_process.deinit(&self.device);
+        pipeline.radiance_cascades.deinit(&self.device);
         pipeline.hiz.deinit(&self.device);
         pipeline.shadow_map.deinit(&self.device);
         pipeline.scene.deinit(gpa, &self.device);
@@ -740,6 +754,20 @@ fn submitFrame(self: *Self, payload: FramePayload) Renderer.FrameReport {
             };
             environment.shadow.enabled = false;
         };
+        pipeline.radiance_cascades.ensureConfiguration(
+            &self.device,
+            self.swapchain.extent,
+            environment.gi,
+        ) catch |err| {
+            std.log.err("Vulkan Radiance Cascades resize failed: {t}", .{err});
+            if (builtin.mode == .debug) @panic("VulkanRenderer Radiance Cascades resize failed");
+            report.gi_rejected = .{
+                .requested = environment.gi.probe_spacing,
+                .active = pipeline.radiance_cascades.activeProbeSpacing(),
+                .reason = RadianceCascades.rejectionReasonFromError(err),
+            };
+            environment.gi.enabled = false;
+        };
     }
     const frame_outcome = renderFrame(
         &self.device,
@@ -757,13 +785,20 @@ fn submitFrame(self: *Self, payload: FramePayload) Renderer.FrameReport {
         @panic("VulkanRenderer frame submission failed");
     };
 
-    if (frame_outcome.gpu_work_ns) |gpu_work_ns| {
-        self.last_gpu_work_ns = gpu_work_ns;
+    if (frame_outcome.gpu_timings) |timings| {
+        self.last_gpu_work_ns = timings.work_ns;
+        if (timings.pass_timings_3d) |pass_timings| {
+            self.last_gpu_pass_timings_3d = pass_timings;
+        }
     }
     report.presented = frame_outcome.presented;
     report.dropped_quad_count +|= frame_outcome.dropped_quad_count;
     report.renderer_cpu_work_ns = frame_outcome.renderer_cpu_work_ns;
     report.gpu_work_ns = self.last_gpu_work_ns;
+    report.gpu_pass_timings_3d = if (payload == .three_d)
+        self.last_gpu_pass_timings_3d
+    else
+        null;
 
     switch (frame_outcome.result) {
         .ok => {
@@ -838,6 +873,13 @@ fn recreateSwapchainForSize(self: *Self, drawable_size: Platform.PixelSize) void
             std.log.err("Fatal Vulkan 3D Hi-Z rebuild error: {t}", .{err});
             @panic("VulkanRenderer 3D Hi-Z rebuild failed");
         };
+        pipeline.radiance_cascades.onSwapchainRecreated(
+            &self.device,
+            self.swapchain.extent,
+        ) catch |err| {
+            std.log.err("Fatal Vulkan 3D Radiance Cascades rebuild error: {t}", .{err});
+            @panic("VulkanRenderer 3D Radiance Cascades rebuild failed");
+        };
         pipeline.post_process.onSwapchainRecreated(
             &self.device,
             self.swapchain.surface_format.format,
@@ -854,6 +896,7 @@ const Pipeline3D = struct {
     scene: Scene3D,
     shadow_map: ShadowMap,
     hiz: HiZPyramid,
+    radiance_cascades: RadianceCascades,
     post_process: PostProcess,
     frame_environment: ?Renderer.Environment3D = null,
 };
@@ -1077,6 +1120,11 @@ const FrameResult = enum {
     recreate_swapchain,
 };
 
+const GPUTimings = struct {
+    work_ns: u64,
+    pass_timings_3d: ?Renderer.GPUPassTimings3D = null,
+};
+
 const FrameOutcome = struct {
     result: FrameResult,
     submitted: bool = false,
@@ -1085,7 +1133,7 @@ const FrameOutcome = struct {
     stats_3d: Renderer.DrawStats3D = .{},
     dropped_quad_count: u32 = 0,
     renderer_cpu_work_ns: u64 = 0,
-    gpu_work_ns: ?u64 = null,
+    gpu_timings: ?GPUTimings = null,
 };
 
 fn srgbChannelToLinear(channel: f32) f32 {
@@ -1282,15 +1330,15 @@ fn renderFrame(
     assert(fence_wait == .success);
 
     // Harvest GPU timestamps from this slot's previous completed submission (zero extra stall).
-    var retired_gpu_work_ns: ?u64 = null;
-    if (frame.timestamps_pending_count > 0) {
+    var retired_gpu_timings: ?GPUTimings = null;
+    if (frame.timestamps_pending_mode != .none) {
         assert(frame.timestamp_query_pool != .null);
-        retired_gpu_work_ns = readGpuWorkNs(
+        retired_gpu_timings = readGpuTimings(
             device,
             frame.timestamp_query_pool,
-            frame.timestamps_pending_count,
+            frame.timestamps_pending_mode,
         );
-        frame.timestamps_pending_count = 0;
+        frame.timestamps_pending_mode = .none;
     }
 
     // Acquire before resetting the fence: returning early on OutOfDateKHR must leave the fence
@@ -1305,7 +1353,7 @@ fn renderFrame(
         error.OutOfDateKHR => return .{
             .result = .recreate_swapchain,
             .submitted = false,
-            .gpu_work_ns = retired_gpu_work_ns,
+            .gpu_timings = retired_gpu_timings,
         },
         else => return err,
     };
@@ -1343,6 +1391,7 @@ fn renderFrame(
     var stats: Renderer.DrawStats = .{};
     var stats_3d: Renderer.DrawStats3D = .{};
     var dropped_quad_count: u32 = 0;
+    var recorded_gi_active = false;
     switch (payload) {
         .two_d => |frontend_commands| {
             const recorded = try recordQuadCommands(
@@ -1382,6 +1431,7 @@ fn renderFrame(
             stats = recorded.stats;
             stats_3d = recorded.stats_3d;
             dropped_quad_count = recorded.dropped_quad_count;
+            recorded_gi_active = recorded.gi_active;
         },
     }
     profile.end(prepare_trace);
@@ -1422,12 +1472,15 @@ fn renderFrame(
                 &.{submit_info},
                 frame.in_flight_fence,
             );
-            frame.timestamps_pending_count = if (frame.timestamp_query_pool != .null) 2 else 0;
+            frame.timestamps_pending_mode = if (frame.timestamp_query_pool != .null)
+                .two_d
+            else
+                .none;
         },
         .three_d => {
-            // Submit 0 (shadow, MRT mesh, Hi-Z, bloom) has zero swapchain dependency and starts on
-            // the GPU immediately; Submit 1 (tonemap + HUD) waits on `image_available` at
-            // `.all_commands` so its timestamp pair never traps swapchain/vblank idle time.
+            // Submit 0 (shadow, MRT mesh, Hi-Z, GI, bloom) has zero swapchain dependency and
+            // starts on the GPU immediately; Submit 1 (tonemap + HUD) waits on `image_available`
+            // at `.all_commands` so its timestamp pair never traps swapchain/vblank idle time.
             const offscreen_cmd_infos = [_]vk.CommandBufferSubmitInfo{.{
                 .command_buffer = frame.offscreen_command_buffer,
                 .device_mask = 0,
@@ -1465,7 +1518,12 @@ fn renderFrame(
                 &submit_infos,
                 frame.in_flight_fence,
             );
-            frame.timestamps_pending_count = if (frame.timestamp_query_pool != .null) 4 else 0;
+            frame.timestamps_pending_mode = if (frame.timestamp_query_pool == .null)
+                .none
+            else if (recorded_gi_active)
+                .three_d_with_gi
+            else
+                .three_d_without_gi;
         },
     }
 
@@ -1521,7 +1579,7 @@ fn renderFrame(
             .stats_3d = stats_3d,
             .dropped_quad_count = dropped_quad_count,
             .renderer_cpu_work_ns = renderer_cpu_work_ns,
-            .gpu_work_ns = retired_gpu_work_ns,
+            .gpu_timings = retired_gpu_timings,
         };
     }
     return .{
@@ -1532,7 +1590,7 @@ fn renderFrame(
         .stats_3d = stats_3d,
         .dropped_quad_count = dropped_quad_count,
         .renderer_cpu_work_ns = renderer_cpu_work_ns,
-        .gpu_work_ns = retired_gpu_work_ns,
+        .gpu_timings = retired_gpu_timings,
     };
 }
 
@@ -1542,10 +1600,16 @@ fn ticksToNs(delta_ticks: u64, frequency_hz: u64) u64 {
     return @intCast(@divTrunc(scaled, frequency_hz));
 }
 
-fn readGpuWorkNs(device: *const Device, query_pool: vk.QueryPool, query_count: u32) ?u64 {
+fn readGpuTimings(
+    device: *const Device,
+    query_pool: vk.QueryPool,
+    mode: FrameSync.TimestampMode,
+) ?GPUTimings {
     assert(query_pool != .null);
     assert(device.supportsGpuTimestamps());
-    assert(query_count == 2 or query_count == 4);
+    assert(mode != .none);
+    const query_count = mode.queryCount();
+    assert(query_count > 0);
     assert(query_count <= FrameSync.timestamp_query_count_max);
 
     // Stride is 2 u64s per query (`[timestamp, availability]`).
@@ -1563,26 +1627,105 @@ fn readGpuWorkNs(device: *const Device, query_pool: vk.QueryPool, query_count: u
     ) catch return null;
     if (query_result != .success) return null;
 
-    const valid_bits = device.selected_device.graphics_timestamp_valid_bits;
-    assert(valid_bits > 0);
-    const tick_mask: u64 = if (valid_bits >= 64)
-        std.math.maxInt(u64)
-    else
-        (@as(u64, 1) << @as(u6, @intCast(valid_bits))) - 1;
-
-    var elapsed_ticks: u64 = 0;
-    var pair_start: u32 = 0;
-    while (pair_start < query_count) : (pair_start += 2) {
-        const base: usize = @as(usize, pair_start) * 2;
-        if (results[base + 1] == 0 or results[base + 3] == 0) return null;
-        elapsed_ticks +|= (results[base + 2] -% results[base]) & tick_mask;
+    for (0..@as(usize, query_count)) |index| {
+        if (results[index * 2 + 1] == 0) return null;
     }
 
     const period_ns: f64 = @floatCast(device.selected_device.properties.limits.timestamp_period);
-    const elapsed_ns_f64 = @as(f64, @floatFromInt(elapsed_ticks)) * period_ns;
-    if (!std.math.isFinite(elapsed_ns_f64) or elapsed_ns_f64 < 0.0) return null;
-    const max_ns_f64: f64 = @floatFromInt(std.math.maxInt(u64));
-    return @intFromFloat(@min(elapsed_ns_f64, max_ns_f64));
+    if (!std.math.isFinite(period_ns) or period_ns <= 0.0) return null;
+
+    const valid_bits = device.selected_device.graphics_timestamp_valid_bits;
+    assert(valid_bits > 0);
+    const clamped_bits: u32 = @min(valid_bits, 64);
+    const tick_mask: u64 = if (clamped_bits == 64)
+        std.math.maxInt(u64)
+    else
+        (@as(u64, 1) << @as(u6, @intCast(clamped_bits))) - 1;
+    const half_range: u64 = @as(u64, 1) << @as(u6, @intCast(clamped_bits - 1));
+
+    const converter: TimestampDeltaConverter = .{
+        .results = &results,
+        .tick_mask = tick_mask,
+        .half_range = half_range,
+        .period_ns = period_ns,
+    };
+
+    return switch (mode) {
+        .none => unreachable,
+        .two_d => .{
+            .work_ns = converter.deltaNs(0, 1),
+            .pass_timings_3d = null,
+        },
+        .three_d_without_gi => .{
+            .work_ns = converter.deltaNs(0, 4) +| converter.deltaNs(5, 7),
+            .pass_timings_3d = .{
+                .shadow_ns = converter.deltaNs(0, 1),
+                .mesh_ns = converter.deltaNs(1, 2),
+                .hiz_ns = converter.deltaNs(2, 3),
+                .gi_trace_ns = 0,
+                .gi_gather_ns = 0,
+                .gi_upsample_ns = 0,
+                .bloom_ns = converter.deltaNs(3, 4),
+                .tonemap_ns = converter.deltaNs(5, 6),
+                .hud_ns = converter.deltaNs(6, 7),
+            },
+        },
+        .three_d_with_gi => .{
+            .work_ns = converter.deltaNs(0, 7) +| converter.deltaNs(8, 10),
+            .pass_timings_3d = .{
+                .shadow_ns = converter.deltaNs(0, 1),
+                .mesh_ns = converter.deltaNs(1, 2),
+                .hiz_ns = converter.deltaNs(2, 3),
+                .gi_trace_ns = converter.deltaNs(3, 4),
+                .gi_gather_ns = converter.deltaNs(4, 5),
+                .gi_upsample_ns = converter.deltaNs(5, 6),
+                .bloom_ns = converter.deltaNs(6, 7),
+                .tonemap_ns = converter.deltaNs(8, 9),
+                .hud_ns = converter.deltaNs(9, 10),
+            },
+        },
+    };
+}
+
+const TimestampDeltaConverter = struct {
+    results: *const [FrameSync.timestamp_query_count_max * 2]u64,
+    tick_mask: u64,
+    half_range: u64,
+    period_ns: f64,
+
+    fn deltaNs(self: TimestampDeltaConverter, start_query: u32, end_query: u32) u64 {
+        assert(start_query < end_query);
+        assert(end_query < FrameSync.timestamp_query_count_max);
+
+        const start_ticks = self.results[@as(usize, start_query) * 2];
+        const end_ticks = self.results[@as(usize, end_query) * 2];
+        const delta_ticks = (end_ticks -% start_ticks) & self.tick_mask;
+        // Guard against tiny backward timestamp jitter wrapping across the counter width.
+        if (delta_ticks >= self.half_range) return 0;
+
+        const elapsed_ns_f64 = @as(f64, @floatFromInt(delta_ticks)) * self.period_ns;
+        if (!std.math.isFinite(elapsed_ns_f64) or elapsed_ns_f64 < 0.0) return 0;
+        const max_ns_f64: f64 = @floatFromInt(std.math.maxInt(u64));
+        if (elapsed_ns_f64 >= max_ns_f64) return std.math.maxInt(u64);
+        return @intFromFloat(elapsed_ns_f64);
+    }
+};
+
+fn writeTimestamp(
+    vk_device: vk.DeviceWrapper,
+    command_buffer: vk.CommandBuffer,
+    timestamp_query_pool: vk.QueryPool,
+    query_index: u32,
+) void {
+    assert(query_index < FrameSync.timestamp_query_count_max);
+    if (timestamp_query_pool != .null) {
+        vk_device.cmdWriteTimestamp2(
+            command_buffer,
+            .{ .all_commands = true },
+            timestamp_query_pool,
+            query_index,
+        );
+    }
 }
 
 fn beginTimedCommandBuffer(
@@ -1590,19 +1733,16 @@ fn beginTimedCommandBuffer(
     command_buffer: vk.CommandBuffer,
     timestamp_query_pool: vk.QueryPool,
     first_query: u32,
+    query_count: u32,
 ) !void {
-    assert(first_query + 2 <= FrameSync.timestamp_query_count_max);
+    assert(query_count >= 2);
+    assert(first_query + query_count <= FrameSync.timestamp_query_count_max);
     try vk_device.beginCommandBuffer(command_buffer, &.{
         .flags = .{ .one_time_submit = true },
     });
     if (timestamp_query_pool != .null) {
-        vk_device.cmdResetQueryPool(command_buffer, timestamp_query_pool, first_query, 2);
-        vk_device.cmdWriteTimestamp2(
-            command_buffer,
-            .{ .all_commands = true },
-            timestamp_query_pool,
-            first_query,
-        );
+        vk_device.cmdResetQueryPool(command_buffer, timestamp_query_pool, first_query, query_count);
+        writeTimestamp(vk_device, command_buffer, timestamp_query_pool, first_query);
     }
 }
 
@@ -1610,17 +1750,10 @@ fn endTimedCommandBuffer(
     vk_device: vk.DeviceWrapper,
     command_buffer: vk.CommandBuffer,
     timestamp_query_pool: vk.QueryPool,
-    first_query: u32,
+    end_query: u32,
 ) !void {
-    assert(first_query + 2 <= FrameSync.timestamp_query_count_max);
-    if (timestamp_query_pool != .null) {
-        vk_device.cmdWriteTimestamp2(
-            command_buffer,
-            .{ .all_commands = true },
-            timestamp_query_pool,
-            first_query + 1,
-        );
-    }
+    assert(end_query < FrameSync.timestamp_query_count_max);
+    writeTimestamp(vk_device, command_buffer, timestamp_query_pool, end_query);
     try vk_device.endCommandBuffer(command_buffer);
 }
 
@@ -2024,7 +2157,7 @@ fn recordQuadCommands(
         .a = 1.0,
     });
 
-    try beginTimedCommandBuffer(vk_device, command_buffer, timestamp_query_pool, 0);
+    try beginTimedCommandBuffer(vk_device, command_buffer, timestamp_query_pool, 0, 2);
 
     // Everything before this layout change must finish `color_attachment_output`, pairing with
     // `image_available` wait in `queueSubmit2`. Everything after must wait before entering
@@ -2071,7 +2204,7 @@ fn recordQuadCommands(
         .p_image_memory_barriers = &to_present_barriers,
     });
 
-    try endTimedCommandBuffer(vk_device, command_buffer, timestamp_query_pool, 0);
+    try endTimedCommandBuffer(vk_device, command_buffer, timestamp_query_pool, 1);
     return quad_result;
 }
 
@@ -2079,6 +2212,7 @@ const RecordedScene3DStats = struct {
     stats: Renderer.DrawStats,
     stats_3d: Renderer.DrawStats3D,
     dropped_quad_count: u32 = 0,
+    gi_active: bool = false,
 };
 
 fn recordScene3DCommands(
@@ -2109,13 +2243,33 @@ fn recordScene3DCommands(
         .a = 1.0,
     });
 
-    // --- Submit 0 (offscreen): Shadow, MRT Mesh, Hi-Z, and Bloom with zero swapchain wait ---
-    try beginTimedCommandBuffer(vk_device, offscreen_command_buffer, timestamp_query_pool, 0);
-
     const environment = pipeline_3d.frame_environment.?;
     const hdr_image = &pipeline_3d.post_process.hdr_image;
-    const gbuffer_read_stage = PostProcess.gbuffer_read_stage;
-    const hiz_read_stage = PostProcess.hiz_read_stage;
+    const gi_active = environment.gi.enabled and
+        (commands_3d.debug_view == .lit or commands_3d.debug_view == .gi_irradiance);
+    const offscreen_query_count: u32 = if (gi_active) 8 else 5;
+    const present_first_query: u32 = offscreen_query_count;
+    const present_query_count: u32 = 3;
+    assert(present_first_query + present_query_count <= FrameSync.timestamp_query_count_max);
+
+    // --- Submit 0 (offscreen): Shadow, MRT Mesh, Hi-Z, Radiance Cascades GI, and Bloom ---
+    try beginTimedCommandBuffer(
+        vk_device,
+        offscreen_command_buffer,
+        timestamp_query_pool,
+        0,
+        offscreen_query_count,
+    );
+
+    // Always merge Radiance Cascades compute read stages so disabling GI on frame N still
+    // serializes against frame N-1's compute reads of the shared G-Buffer and Hi-Z images.
+    const hdr_prior_read_stage = PostProcess.hdr_last_read_stage.merge(
+        RadianceCascades.hdr_read_stage,
+    );
+    const gbuffer_read_stage = PostProcess.gbuffer_read_stage.merge(
+        RadianceCascades.gbuffer_read_stage,
+    );
+    const hiz_read_stage = PostProcess.hiz_read_stage.merge(RadianceCascades.hiz_read_stage);
     const stats_3d = pipeline_3d.scene.recordMeshPass(
         device,
         quad_resources.textures,
@@ -2123,7 +2277,7 @@ fn recordScene3DCommands(
         offscreen_command_buffer,
         hdr_image.image,
         hdr_image.view,
-        PostProcess.hdr_last_read_stage,
+        hdr_prior_read_stage,
         gbuffer_read_stage,
         HiZPyramid.depth_read_stage,
         extent,
@@ -2131,8 +2285,14 @@ fn recordScene3DCommands(
         clear_color,
         environment.lighting,
         environment.shadow,
+        gi_active,
         commands_3d,
+        .{
+            .query_pool = timestamp_query_pool,
+            .after_shadow_query = 1,
+        },
     );
+    writeTimestamp(vk_device, offscreen_command_buffer, timestamp_query_pool, 2);
 
     pipeline_3d.hiz.recordBuild(
         device,
@@ -2143,6 +2303,30 @@ fn recordScene3DCommands(
         commands_3d.view.clip_far,
         hiz_read_stage,
     );
+    writeTimestamp(vk_device, offscreen_command_buffer, timestamp_query_pool, 3);
+
+    if (gi_active) {
+        pipeline_3d.radiance_cascades.recordPass(device, offscreen_command_buffer, .{
+            .hdr_image = hdr_image,
+            .hiz_view = pipeline_3d.hiz.chain.image.view,
+            .hiz_mip_count = pipeline_3d.hiz.chain.mip_count,
+            .normal_roughness_view = pipeline_3d.scene.normal_roughness_image.view,
+            .albedo_ao_view = pipeline_3d.scene.albedo_ao_image.view,
+            .frame_index = frame_index,
+            .view = commands_3d.view,
+            .lighting = environment.lighting,
+            .gi = environment.gi,
+            .debug_irradiance_only = commands_3d.debug_view == .gi_irradiance,
+            .pass_timestamps = .{
+                .query_pool = timestamp_query_pool,
+                .after_trace_query = 4,
+                .after_gather_query = 5,
+            },
+        });
+        writeTimestamp(vk_device, offscreen_command_buffer, timestamp_query_pool, 6);
+    } else {
+        pipeline_3d.radiance_cascades.markHistoryInvalid();
+    }
 
     const bloom_enabled = pipeline_3d.post_process.recordOffscreenBloomPass(
         device,
@@ -2152,10 +2336,21 @@ fn recordScene3DCommands(
         commands_3d.debug_view,
     );
 
-    try endTimedCommandBuffer(vk_device, offscreen_command_buffer, timestamp_query_pool, 0);
+    try endTimedCommandBuffer(
+        vk_device,
+        offscreen_command_buffer,
+        timestamp_query_pool,
+        offscreen_query_count - 1,
+    );
 
     // --- Submit 1 (swapchain): ToneMap, 2D HUD overlay, and present transition ---
-    try beginTimedCommandBuffer(vk_device, present_command_buffer, timestamp_query_pool, 2);
+    try beginTimedCommandBuffer(
+        vk_device,
+        present_command_buffer,
+        timestamp_query_pool,
+        present_first_query,
+        present_query_count,
+    );
 
     pipeline_3d.post_process.recordToneMapPass(
         device,
@@ -2171,11 +2366,18 @@ fn recordScene3DCommands(
             .projection = commands_3d.view.projection,
             .clip_near = commands_3d.view.clip_near,
             .clip_far = commands_3d.view.clip_far,
+            .gi_active = gi_active,
             .hiz_view = pipeline_3d.hiz.chain.image.view,
             .hiz_mip_count = pipeline_3d.hiz.chain.mip_count,
             .normal_roughness_view = pipeline_3d.scene.normal_roughness_image.view,
             .albedo_ao_view = pipeline_3d.scene.albedo_ao_image.view,
         },
+    );
+    writeTimestamp(
+        vk_device,
+        present_command_buffer,
+        timestamp_query_pool,
+        present_first_query + 1,
     );
 
     var overlay_result: RecordedQuadPass = .{};
@@ -2223,11 +2425,17 @@ fn recordScene3DCommands(
         .p_image_memory_barriers = &to_present_barriers,
     });
 
-    try endTimedCommandBuffer(vk_device, present_command_buffer, timestamp_query_pool, 2);
+    try endTimedCommandBuffer(
+        vk_device,
+        present_command_buffer,
+        timestamp_query_pool,
+        present_first_query + 2,
+    );
     return .{
         .stats = overlay_result.stats,
         .stats_3d = stats_3d,
         .dropped_quad_count = overlay_result.dropped_quad_count,
+        .gi_active = gi_active,
     };
 }
 
@@ -2238,11 +2446,27 @@ const FrameSync = struct {
     image_available: vk.Semaphore,
     in_flight_fence: vk.Fence,
     timestamp_query_pool: vk.QueryPool,
-    timestamps_pending_count: u32 = 0,
+    timestamps_pending_mode: TimestampMode = .none,
     quad_buffer: HostBuffer,
 
     const count_max: u32 = 2;
-    const timestamp_query_count_max: u32 = 4;
+    const timestamp_query_count_max: u32 = 11;
+
+    const TimestampMode = enum {
+        none,
+        two_d,
+        three_d_without_gi,
+        three_d_with_gi,
+
+        fn queryCount(self: TimestampMode) u32 {
+            return switch (self) {
+                .none => 0,
+                .two_d => 2,
+                .three_d_without_gi => 8,
+                .three_d_with_gi => 11,
+            };
+        }
+    };
 
     const InitError =
         HostBuffer.InitError ||
@@ -2319,7 +2543,7 @@ const FrameSync = struct {
             .image_available = image_available,
             .in_flight_fence = in_flight_fence,
             .timestamp_query_pool = timestamp_query_pool,
-            .timestamps_pending_count = 0,
+            .timestamps_pending_mode = .none,
             .quad_buffer = quad_buffer,
         };
     }
@@ -2346,7 +2570,7 @@ const FrameSync = struct {
         self.image_available = .null;
         self.in_flight_fence = .null;
         self.timestamp_query_pool = .null;
-        self.timestamps_pending_count = 0;
+        self.timestamps_pending_mode = .none;
 
         assert(self.command_pool == .null);
         assert(self.image_available == .null);
@@ -2392,3 +2616,7 @@ const FrameSync = struct {
         }
     }
 };
+
+test {
+    _ = RadianceCascades;
+}

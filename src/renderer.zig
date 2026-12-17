@@ -472,6 +472,7 @@ pub const DebugView = enum(u32) {
     gbuffer_albedo_ao = 5,
     hiz_min_depth = 6,
     hiz_max_depth = 7,
+    gi_irradiance = 8,
 
     pub fn next(self: DebugView) DebugView {
         return switch (self) {
@@ -482,7 +483,8 @@ pub const DebugView = enum(u32) {
             .gbuffer_normal_roughness => .gbuffer_albedo_ao,
             .gbuffer_albedo_ao => .hiz_min_depth,
             .hiz_min_depth => .hiz_max_depth,
-            .hiz_max_depth => .lit,
+            .hiz_max_depth => .gi_irradiance,
+            .gi_irradiance => .lit,
         };
     }
 
@@ -500,6 +502,7 @@ pub const DebugView = enum(u32) {
             .gbuffer_albedo_ao => "G-Buf albedo|AO",
             .hiz_min_depth => "Hi-Z min depth",
             .hiz_max_depth => "Hi-Z max depth",
+            .gi_irradiance => "GI irradiance",
         };
     }
 };
@@ -532,6 +535,8 @@ pub const ProjectionKind = enum(u32) {
 };
 
 pub const View3D = struct {
+    view_matrix: Mat4,
+    projection_matrix: Mat4,
     view_projection: Mat4,
     camera_position: Vec3,
     projection: ProjectionKind,
@@ -734,14 +739,76 @@ pub const PostProcess3D = struct {
     bloom: Bloom3D = .{},
 };
 
+/// Cascade 0 probe spacing policy for screen-space 2.5D Radiance Cascades GI. Changing the
+/// resolved pixel spacing at runtime lazily recreates the ping-pong cascade atlases.
+pub const GIProbeSpacing = enum {
+    /// Adapts to display DPI (`16 px` above 1600p Retina, `8 px` otherwise); temporal accumulation
+    /// preserves soft near-field detail while keeping `1280x720` GI cost ~2.8x lower (~2x faster
+    /// total GPU frame) than `4 px`.
+    auto,
+    fine_4px,
+    medium_8px,
+    coarse_16px,
+
+    pub fn next(self: GIProbeSpacing) GIProbeSpacing {
+        return switch (self) {
+            .auto => .fine_4px,
+            .fine_4px => .medium_8px,
+            .medium_8px => .coarse_16px,
+            .coarse_16px => .auto,
+        };
+    }
+
+    pub fn resolvePixels(self: GIProbeSpacing, framebuffer_height: u32) u32 {
+        assert(framebuffer_height > 0);
+        return switch (self) {
+            .auto => if (framebuffer_height > 1600) 16 else 8,
+            .fine_4px => 4,
+            .medium_8px => 8,
+            .coarse_16px => 16,
+        };
+    }
+
+    pub fn label(self: GIProbeSpacing) []const u8 {
+        return switch (self) {
+            .auto => "auto",
+            .fine_4px => "4px",
+            .medium_8px => "8px",
+            .coarse_16px => "16px",
+        };
+    }
+};
+
+/// Screen-space 2.5D Radiance Cascades diffuse global illumination settings.
+pub const GI3D = struct {
+    enabled: bool = true,
+    probe_spacing: GIProbeSpacing = .auto,
+    /// Multiplier applied to diffuse GI irradiance when compositing onto linear HDR.
+    intensity: f32 = 1.0,
+    /// World-space depth slab thickness in meters used for Hi-Z ray-surface hit tests.
+    surface_thickness_meters: f32 = 0.65,
+    /// Cascade 0 ray length in world meters (5 cascades scale geometrically by 4x:
+    /// `0..0.14..0.56..2.24..8.96..35.84 m`, matching the penumbra Nyquist ratio with `.auto`).
+    base_interval_meters: f32 = 0.14,
+    /// Hue-preserving upper radiance cap on sampled bounce hits to suppress specular fireflies.
+    max_bounce_radiance: f32 = 16.0,
+    /// Exponential moving average weight in `(0.0, 1.0]` for blending current-frame irradiance
+    /// into reprojected temporal history (`1.0` disables temporal accumulation). Prefiltered
+    /// radiance mips let coarse cascades stay steady at high alpha (`~0.55`, ~2-frame convergence)
+    /// without dragging visible trails behind moving objects or shadows.
+    temporal_blend_alpha: f32 = 0.55,
+};
+
 pub const Environment3D = struct {
     lighting: Lighting3D,
     shadow: Shadow3D = .{},
+    gi: GI3D = .{},
     post_process: PostProcess3D = .{},
 
     pub fn assertValid(self: Environment3D) void {
         const lighting = self.lighting;
         const shadow = self.shadow;
+        const gi = self.gi;
         const post_process = self.post_process;
         assertVec3Finite(lighting.to_light);
         assertVec3Finite(lighting.light_color);
@@ -760,6 +827,16 @@ pub const Environment3D = struct {
         assert(shadow.bias.depth_constant >= 0.0);
         assert(std.math.isFinite(shadow.bias.depth_slope));
         assert(shadow.bias.depth_slope >= 0.0);
+        assert(std.math.isFinite(gi.intensity));
+        assert(gi.intensity >= 0.0);
+        assert(std.math.isFinite(gi.surface_thickness_meters));
+        assert(gi.surface_thickness_meters > 0.0);
+        assert(std.math.isFinite(gi.base_interval_meters));
+        assert(gi.base_interval_meters > 0.0);
+        assert(std.math.isFinite(gi.max_bounce_radiance));
+        assert(gi.max_bounce_radiance > 0.0);
+        assert(gi.temporal_blend_alpha > 0.0);
+        assert(gi.temporal_blend_alpha <= 1.0);
         assert(post_process.exposure_ev >= PostProcess3D.exposure_ev_min);
         assert(post_process.exposure_ev <= PostProcess3D.exposure_ev_max);
         assertVec3Finite(post_process.look.slope);
@@ -803,12 +880,40 @@ pub const ShadowRejection = struct {
     reason: ShadowRejectionReason,
 };
 
+pub const GIRejectionReason = enum {
+    out_of_memory,
+    device_error,
+};
+
+pub const GIRejection = struct {
+    requested: GIProbeSpacing,
+    /// Existing cascade probe spacing policy kept in place after the failed resize.
+    active: GIProbeSpacing,
+    reason: GIRejectionReason,
+};
+
+/// Per-pass hardware GPU execution breakdown for a 3D frame, in nanoseconds. Disabled passes
+/// report `0`. The sum of all fields approximates `FrameReport.gpu_work_ns`.
+pub const GPUPassTimings3D = struct {
+    shadow_ns: u64 = 0,
+    mesh_ns: u64 = 0,
+    hiz_ns: u64 = 0,
+    /// Includes the prefiltered radiance pyramid build and 5-cascade trace/merge loop.
+    gi_trace_ns: u64 = 0,
+    gi_gather_ns: u64 = 0,
+    gi_upsample_ns: u64 = 0,
+    bloom_ns: u64 = 0,
+    tonemap_ns: u64 = 0,
+    hud_ns: u64 = 0,
+};
+
 pub const FrameReport = struct {
     presented: bool = false,
     dropped_quad_count: u32 = 0,
     dropped_text_byte_count: u32 = 0,
     dropped_instance_count: u32 = 0,
     shadow_rejected: ?ShadowRejection = null,
+    gi_rejected: ?GIRejection = null,
     /// Active CPU time spent recording and submitting GPU work inside `endDrawing*`, excluding
     /// fence waits, swapchain acquire waits, and presentation/vsync waits.
     renderer_cpu_work_ns: u64 = 0,
@@ -817,6 +922,9 @@ pub const FrameReport = struct {
     /// swapchain acquisition so swapchain/vblank waits are excluded; single-submit 2D frames wait
     /// at `color_attachment_output` and can include swapchain wait time.
     gpu_work_ns: ?u64 = null,
+    /// Most recently completed per-pass GPU breakdown for 3D frames from hardware timestamp
+    /// queries, or `null` for 2D frames or when timestamps are unavailable.
+    gpu_pass_timings_3d: ?GPUPassTimings3D = null,
 };
 
 pub const DrawStats3D = struct {
@@ -883,6 +991,8 @@ pub const CommandBuffer3D = struct {
         assert(self.draws.len > 0);
         assert(self.draws.len <= std.math.maxInt(u32));
         assertColorFinite(clear_color);
+        assertMat4Finite(view.view_matrix);
+        assertMat4Finite(view.projection_matrix);
         assertMat4Finite(view.view_projection);
         assertVec3Finite(view.camera_position);
         assert(std.math.isFinite(view.clip_near));
@@ -1218,4 +1328,16 @@ test "measureText fits whole cells and counts spaces and explicit empty lines" {
         try std.testing.expectEqual(case.width, size.width);
         try std.testing.expectEqual(case.height, size.height);
     }
+}
+
+test "GIProbeSpacing.resolvePixels adapts at the 1600p boundary and honors explicit overrides" {
+    try std.testing.expectEqual(@as(u32, 8), GIProbeSpacing.auto.resolvePixels(720));
+    try std.testing.expectEqual(@as(u32, 8), GIProbeSpacing.auto.resolvePixels(1080));
+    try std.testing.expectEqual(@as(u32, 8), GIProbeSpacing.auto.resolvePixels(1600));
+    try std.testing.expectEqual(@as(u32, 16), GIProbeSpacing.auto.resolvePixels(1601));
+    try std.testing.expectEqual(@as(u32, 16), GIProbeSpacing.auto.resolvePixels(2234));
+
+    try std.testing.expectEqual(@as(u32, 4), GIProbeSpacing.fine_4px.resolvePixels(2234));
+    try std.testing.expectEqual(@as(u32, 8), GIProbeSpacing.medium_8px.resolvePixels(2234));
+    try std.testing.expectEqual(@as(u32, 16), GIProbeSpacing.coarse_16px.resolvePixels(720));
 }

@@ -50,6 +50,13 @@ pub const depth_format: vk.Format = .d32_sfloat;
 pub const normal_roughness_format: vk.Format = .r16g16b16a16_sfloat;
 pub const albedo_ao_format: vk.Format = .r8g8b8a8_srgb;
 
+/// Optional GPU timestamp query written after the shadow depth pass so callers can split shadow
+/// and MRT mesh GPU time without changing pass ownership.
+pub const PassTimestamps = struct {
+    query_pool: vk.QueryPool = .null,
+    after_shadow_query: u32 = 0,
+};
+
 const mesh_shader_bytes align(@alignOf(u32)) = @embedFile("mesh_shader").*;
 const push_constant_size_max: u32 = 128;
 const glb_texture_dedup_max: u32 = 64;
@@ -86,7 +93,7 @@ const FrameUniforms = extern struct {
     shadow_edge_fade_fraction: f32,
     shadow_filter_mode: u32,
     shadow_enabled: u32,
-    _pad4: f32 = 0.0,
+    gi_enabled: u32,
 };
 
 // Scalar-layout match for `struct MeshPushConstants` in `assets/shaders/mesh.slang`.
@@ -555,6 +562,7 @@ comptime {
     assert(@offsetOf(FrameUniforms, "shadow_edge_fade_fraction") == 224);
     assert(@offsetOf(FrameUniforms, "shadow_filter_mode") == 228);
     assert(@offsetOf(FrameUniforms, "shadow_enabled") == 232);
+    assert(@offsetOf(FrameUniforms, "gi_enabled") == 236);
     assert(@sizeOf(MeshPushConstants) == 4);
     assert(@sizeOf(MeshPushConstants) <= push_constant_size_max);
     assert(@sizeOf(MeshPushConstants) % 4 == 0);
@@ -1440,7 +1448,9 @@ pub fn recordMeshPass(
     clear_color_linear: [4]f32,
     lighting: Lighting3D,
     shadow: Shadow3D,
+    gi_enabled: bool,
     commands: *const CommandBuffer3D,
+    pass_timestamps: PassTimestamps,
 ) DrawStats3D {
     assert(color_image != .null);
     assert(color_view != .null);
@@ -1493,6 +1503,7 @@ pub fn recordMeshPass(
         .shadow_edge_fade_fraction = effective_shadow.edge_fade_fraction,
         .shadow_filter_mode = @backingInt(effective_shadow.filter),
         .shadow_enabled = @intFromBool(effective_shadow.enabled),
+        .gi_enabled = @intFromBool(gi_enabled),
     };
 
     const frame_instances = frame.instance_buffer.mappedSlice(GPUInstance, self.instance_capacity);
@@ -1520,6 +1531,14 @@ pub fn recordMeshPass(
     );
 
     const vk_device = device.vk_device;
+    if (pass_timestamps.query_pool != .null) {
+        vk_device.cmdWriteTimestamp2(
+            command_buffer,
+            .{ .all_commands = true },
+            pass_timestamps.query_pool,
+            pass_timestamps.after_shadow_query,
+        );
+    }
 
     // Serialize the shared HDR, MRT G-Buffer, and depth targets against the prior frame's reads
     // (post-process, Hi-Z compute, future GI) and depth tests; `old_layout = .undefined` lets TBDR

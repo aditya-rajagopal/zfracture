@@ -37,6 +37,7 @@ pub const DebugInspectInputs = struct {
     projection: ProjectionKind,
     clip_near: f32,
     clip_far: f32,
+    gi_active: bool,
     hiz_view: vk.ImageView,
     hiz_mip_count: u32,
     normal_roughness_view: vk.ImageView,
@@ -76,6 +77,7 @@ const ToneMapPushConstants = extern struct {
     clip_near: f32,
     clip_far: f32,
     is_orthographic: u32,
+    gi_active: u32,
 };
 
 /// Single mipmapped `r16g16b16a16_sfloat` pyramid starting at half resolution, with per-mip
@@ -669,7 +671,7 @@ comptime {
     assert(@sizeOf(BloomPushConstants) <= push_constant_size_max);
     assert(@sizeOf(BloomPushConstants) % 4 == 0);
 
-    assert(@sizeOf(ToneMapPushConstants) == 68);
+    assert(@sizeOf(ToneMapPushConstants) == 72);
     assert(@offsetOf(ToneMapPushConstants, "exposure_scale") == 0);
     assert(@offsetOf(ToneMapPushConstants, "saturation") == 4);
     assert(@offsetOf(ToneMapPushConstants, "slope") == 8);
@@ -681,6 +683,7 @@ comptime {
     assert(@offsetOf(ToneMapPushConstants, "clip_near") == 56);
     assert(@offsetOf(ToneMapPushConstants, "clip_far") == 60);
     assert(@offsetOf(ToneMapPushConstants, "is_orthographic") == 64);
+    assert(@offsetOf(ToneMapPushConstants, "gi_active") == 68);
     assert(@sizeOf(ToneMapPushConstants) <= push_constant_size_max);
     assert(@sizeOf(ToneMapPushConstants) % 4 == 0);
 }
@@ -1028,6 +1031,7 @@ pub fn recordToneMapPass(
         .clip_near = debug_inspect.clip_near,
         .clip_far = debug_inspect.clip_far,
         .is_orthographic = @intFromBool(debug_inspect.projection == .orthographic),
+        .gi_active = @intFromBool(debug_inspect.gi_active),
     };
     vk_device.cmdPushConstants(
         command_buffer,
@@ -1350,6 +1354,8 @@ fn createHDRImage(device: *const Device, extent: vk.Extent2D) GPUImage.InitError
         .height = extent.height,
         .mip_levels = 1,
         .format = hdr_format,
+        // Keep `hdr_image` attachment + sampled only (no `.storage`) so Apple Silicon Metal and
+        // desktop DCC/CCS lossless framebuffer compression stay active.
         .usage = .{ .color_attachment = true, .sampled = true },
         .aspect_mask = .{ .color = true },
     });

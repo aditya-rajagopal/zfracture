@@ -87,6 +87,16 @@ pub fn build(b: *std.Build) !void {
         .root_source_file = hiz_shader_file,
     });
 
+    const radiance_cascades_shader_file = compileSlangShader(
+        b,
+        optimize,
+        b.path("assets/shaders/radiance_cascades.slang"),
+        "radiance_cascades.spv",
+    );
+    const radiance_cascades_shader_module = b.createModule(.{
+        .root_source_file = radiance_cascades_shader_file,
+    });
+
     // ================================== MODULES ==================================/
     // Bake in the build runner so edits to an example can reuse the prepared atlas.
     const atlas = comptime @import("src/bake_monogram.zig").bake(@embedFile("assets/fonts/monogram-bitmap.png"));
@@ -129,6 +139,10 @@ pub fn build(b: *std.Build) !void {
         .{
             .name = "hiz_shader",
             .module = hiz_shader_module,
+        },
+        .{
+            .name = "radiance_cascades_shader",
+            .module = radiance_cascades_shader_module,
         },
     };
 
@@ -219,6 +233,7 @@ pub fn build(b: *std.Build) !void {
         "src/collision.zig",
         "src/math.zig",
         "src/camera.zig",
+        "src/renderer.zig",
         "src/software_renderer.zig",
         "src/wav.zig",
         "src/stdx/png.zig",
@@ -242,6 +257,23 @@ pub fn build(b: *std.Build) !void {
         check.dependOn(&host_tests.step);
         test_step.dependOn(&b.addRunArtifact(host_tests).step);
     }
+
+    const vulkan_renderer_test_module = b.createModule(.{
+        .root_source_file = b.path("src/vulkan_renderer.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .imports = &fracture_imports,
+    });
+    try addPlatformDependencies(b, vulkan_renderer_test_module);
+    const vulkan_test_options = b.addOptions();
+    vulkan_test_options.addOption(bool, "window_smoke", false);
+    vulkan_renderer_test_module.addOptions("test_options", vulkan_test_options);
+    const vulkan_renderer_tests = b.addTest(.{
+        .name = "vulkan-renderer-tests",
+        .root_module = vulkan_renderer_test_module,
+    });
+    check.dependOn(&vulkan_renderer_tests.step);
+    test_step.dependOn(&b.addRunArtifact(vulkan_renderer_tests).step);
 
     const window_smoke = b.option(bool, "macos-window-smoke", "Run native macOS window tests (requires a desktop)") orelse false;
     const platform_module = b.createModule(.{

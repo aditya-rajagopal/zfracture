@@ -36,7 +36,7 @@ struct FrameUniforms {
     float shadow_edge_fade_fraction;
     uint shadow_filter_mode;
     uint shadow_enabled;
-    float _pad4;
+    uint gi_enabled;
 };
 
 struct MeshPushConstants {

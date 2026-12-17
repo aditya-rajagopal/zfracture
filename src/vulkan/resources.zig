@@ -965,6 +965,7 @@ pub const GPUImage = struct {
             .b8g8r8a8_unorm,
             .r8g8b8a8_srgb,
             .r8g8b8a8_unorm,
+            .r8g8b8a8_snorm,
             .r16g16_sfloat,
             .r32_sfloat,
             .d32_sfloat,

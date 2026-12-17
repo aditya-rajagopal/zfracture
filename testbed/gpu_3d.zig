@@ -16,6 +16,9 @@ const ModelHandle = Renderer.ModelHandle;
 const Lighting3D = Renderer.Lighting3D;
 const Shadow3D = Renderer.Shadow3D;
 const ShadowQuality = Renderer.ShadowQuality;
+const GI3D = Renderer.GI3D;
+const GIProbeSpacing = Renderer.GIProbeSpacing;
+const GPUPassTimings3D = Renderer.GPUPassTimings3D;
 const PostProcess3D = Renderer.PostProcess3D;
 const Environment3D = Renderer.Environment3D;
 const CommandBuffer3D = Renderer.CommandBuffer3D;
@@ -53,6 +56,7 @@ pub fn main(init: std.process.Init) !void {
         },
         .platform = &platform,
         .application_name = "gpu-3d-testbed",
+        .preferred_present_mode = .immediate_khr,
         .enable_validation = (builtin.mode == .debug),
         .scene_3d = .{},
     });
@@ -62,8 +66,9 @@ pub fn main(init: std.process.Init) !void {
 
     std.log.info(
         "Controls: ESDF ground pan, Scroll zoom, C ARPG/Orbit (Orbit: LMB orbit, RMB pan), " ++
-            "R reset camera, N sun on/off, L sun orbit, V debug view, ,/. Hi-Z mip, H shadows, " ++
-            "T AgX look, B bloom, [/] exposure EV, Space pause, Alt+Enter fullscreen, Esc quit",
+            "R reset camera, N sun on/off, L sun orbit, V debug view, ,/. Hi-Z mip, " ++
+            "G GI on/off, P GI probe spacing, H shadows, T AgX look, B bloom, [/] exposure EV, " ++
+            "Space pause, Alt+Enter fullscreen, Esc quit",
         .{},
     );
     platform.setCursorHidden(false);
@@ -89,6 +94,8 @@ pub fn main(init: std.process.Init) !void {
     var debug_view: DebugView = .lit;
     var debug_hiz_mip: u32 = 0;
     var shadow_quality: ShadowQuality = .high;
+    var gi_enabled = true;
+    var gi_probe_spacing: GIProbeSpacing = .auto;
     var use_punchy_look = true;
     var bloom_enabled = true;
     var exposure_ev: f32 = 0.0;
@@ -138,6 +145,14 @@ pub fn main(init: std.process.Init) !void {
         if (action.cycle_shadow_quality) {
             shadow_quality = shadow_quality.next();
             std.log.info("Shadow quality: {s}", .{shadow_quality.label()});
+        }
+        if (action.toggle_gi) {
+            gi_enabled = !gi_enabled;
+            std.log.info("GI: {s}", .{if (gi_enabled) "on" else "off"});
+        }
+        if (action.cycle_gi_probe_spacing) {
+            gi_probe_spacing = gi_probe_spacing.next();
+            std.log.info("GI probe spacing: {s}", .{gi_probe_spacing.label()});
         }
         if (action.toggle_look_preset) {
             use_punchy_look = !use_punchy_look;
@@ -215,9 +230,15 @@ pub fn main(init: std.process.Init) !void {
         shadow.half_extent_meters = 18.0;
         shadow.half_depth_meters = 35.0;
 
+        const gi: GI3D = .{
+            .enabled = gi_enabled,
+            .probe_spacing = gi_probe_spacing,
+            .temporal_blend_alpha = 0.7,
+        };
         const environment: Environment3D = .{
             .lighting = buildSceneLighting(light_elapsed_seconds, sun_enabled),
             .shadow = shadow,
+            .gi = gi,
             .post_process = post_process,
         };
         const clear_color = if (sun_enabled) background_clear_srgb else fr.Color.black;
@@ -238,6 +259,8 @@ pub fn main(init: std.process.Init) !void {
             debug_hiz_mip,
             hiz_mip_max,
             shadow_quality,
+            gi_enabled,
+            gi_probe_spacing,
             use_punchy_look,
             bloom_enabled,
             exposure_ev,
@@ -254,7 +277,11 @@ pub fn main(init: std.process.Init) !void {
                 app_cpu_end_ticks -| app_cpu_start_ticks,
                 qpc_frequency,
             );
-            work_timings.record(app_cpu_work_ns + report.renderer_cpu_work_ns, report.gpu_work_ns);
+            work_timings.record(
+                app_cpu_work_ns + report.renderer_cpu_work_ns,
+                report.gpu_work_ns,
+                report.gpu_pass_timings_3d,
+            );
         }
         if (report.shadow_rejected) |rejection| {
             std.log.warn(
@@ -266,6 +293,13 @@ pub fn main(init: std.process.Init) !void {
                 .medium_2048 => .high,
                 .high_4096 => .ultra,
             } else .off;
+        }
+        if (report.gi_rejected) |rejection| {
+            std.log.warn(
+                "GI resize rejected ({t}); reverting probe spacing to {s}",
+                .{ rejection.reason, rejection.active.label() },
+            );
+            gi_probe_spacing = rejection.active;
         }
         if (report.dropped_quad_count > 0 or
             report.dropped_text_byte_count > 0 or
@@ -812,6 +846,8 @@ fn recordHudOverlay(
     debug_hiz_mip: u32,
     hiz_mip_max: u32,
     shadow_quality: ShadowQuality,
+    gi_enabled: bool,
+    gi_probe_spacing: GIProbeSpacing,
     use_punchy_look: bool,
     bloom_enabled: bool,
     exposure_ev: f32,
@@ -841,6 +877,16 @@ fn recordHudOverlay(
     else
         "";
 
+    var probe_buffer: [24]u8 = undefined;
+    const probe_label: []const u8 = if (gi_probe_spacing == .auto)
+        std.fmt.bufPrint(
+            &probe_buffer,
+            "auto({d}px)",
+            .{gi_probe_spacing.resolvePixels(drawable_size.height)},
+        ) catch "auto"
+    else
+        gi_probe_spacing.label();
+
     var timing_buffer: [64]u8 = undefined;
     const timing_line: []const u8 = if (timings.gpu_ms) |gpu_ms|
         std.fmt.bufPrint(
@@ -855,13 +901,14 @@ fn recordHudOverlay(
             .{ timings.cpu_ms, timings.cpu_ms },
         ) catch "";
 
-    var text_buffer: [448]u8 = undefined;
+    var text_buffer: [512]u8 = undefined;
     const exposure_sign = if (exposure_ev >= 0.0) "+" else "";
     const hud_text = std.fmt.bufPrint(
         &text_buffer,
         "{s}\n" ++
             "Cam[C]: {s} | View[V]: {s}{s}\n" ++
             "Sun[N]: {s} | Orbit[L]: {s} | Shadow[H]: {s}\n" ++
+            "GI[G]: {s} | Probe[P]: {s}\n" ++
             "Look[T]: {s} | Bloom[B]: {s} | EV[[/]]: {s}{d:.2} | Anim[Spc]: {s}\n" ++
             "3D: {d} inst / {d} draws (shadow: {d})",
         .{
@@ -872,6 +919,8 @@ fn recordHudOverlay(
             if (sun_enabled) "on" else "off",
             if (light_orbit_enabled) "orbit" else "fixed",
             shadow_quality.label(),
+            if (gi_enabled) "on" else "off",
+            probe_label,
             if (use_punchy_look) "punchy" else "default",
             if (bloom_enabled) "on" else "off",
             exposure_sign,
@@ -895,11 +944,12 @@ fn recordHudOverlay(
     const padding_x: f32 = 4.0 * scale_float;
     const padding_y: f32 = 2.5 * scale_float;
 
+    const main_box_height = text_size.height + padding_y * 2.0;
     ui.pushRect(
         margin_x,
         margin_y,
         text_size.width + padding_x * 2.0,
-        text_size.height + padding_y * 2.0,
+        main_box_height,
         .{
             .pivot_fraction_x = 0.0,
             .pivot_fraction_y = 0.0,
@@ -907,6 +957,103 @@ fn recordHudOverlay(
         },
     );
     ui.pushText(margin_x + padding_x, margin_y + padding_y, hud_text, font, text_config);
+
+    var pass_buffer: [384]u8 = undefined;
+    const pass_text: []const u8 = if (timings.gpu_passes_ms) |passes| blk: {
+        // On Apple Silicon / KosmicKrisp, Metal samples counters at encoder boundaries and batches
+        // consecutive compute passes (`Hi-Z`, plus `GI Trace`/`GI Gather` when GI is active) into
+        // `Mesh`'s span.
+        const gi_active = gi_enabled and (debug_view == .lit or debug_view == .gi_irradiance);
+        const compute_batched = builtin.os.tag == .macos and
+            passes.hiz_ms == 0.0 and
+            passes.gi_trace_ms == 0.0 and
+            passes.gi_gather_ms == 0.0;
+        if (compute_batched) {
+            const gi_compute_label: []const u8 = if (gi_active) "(batched)" else "   0.00ms";
+            break :blk std.fmt.bufPrint(
+                &pass_buffer,
+                "GPU Passes\n" ++
+                    "Shadow       {d:>5.2}ms\n" ++
+                    "Mesh (+comp) {d:>5.2}ms\n" ++
+                    "Hi-Z       (batched)\n" ++
+                    "GI Mip+Tr  {s}\n" ++
+                    "GI Gather  {s}\n" ++
+                    "GI Upsample  {d:>5.2}ms\n" ++
+                    "Bloom        {d:>5.2}ms\n" ++
+                    "Tonemap      {d:>5.2}ms\n" ++
+                    "HUD          {d:>5.2}ms\n" ++
+                    "Sum          {d:>5.2}ms",
+                .{
+                    passes.shadow_ms,
+                    passes.mesh_ms,
+                    gi_compute_label,
+                    gi_compute_label,
+                    passes.gi_upsample_ms,
+                    passes.bloom_ms,
+                    passes.tonemap_ms,
+                    passes.hud_ms,
+                    passes.sumMs(),
+                },
+            ) catch return;
+        }
+        break :blk std.fmt.bufPrint(
+            &pass_buffer,
+            "GPU Passes\n" ++
+                "Shadow      {d:>5.2}ms\n" ++
+                "Mesh        {d:>5.2}ms\n" ++
+                "Hi-Z        {d:>5.2}ms\n" ++
+                "GI Mip+Tr   {d:>5.2}ms\n" ++
+                "GI Gather   {d:>5.2}ms\n" ++
+                "GI Upsample {d:>5.2}ms\n" ++
+                "Bloom       {d:>5.2}ms\n" ++
+                "Tonemap     {d:>5.2}ms\n" ++
+                "HUD         {d:>5.2}ms\n" ++
+                "Sum         {d:>5.2}ms",
+            .{
+                passes.shadow_ms,
+                passes.mesh_ms,
+                passes.hiz_ms,
+                passes.gi_trace_ms,
+                passes.gi_gather_ms,
+                passes.gi_upsample_ms,
+                passes.bloom_ms,
+                passes.tonemap_ms,
+                passes.hud_ms,
+                passes.sumMs(),
+            },
+        ) catch return;
+    } else "GPU Passes\nn/a";
+
+    const pass_text_scale: u16 = @max(text_scale - 1, 1);
+    const pass_scale_float: f32 = @floatFromInt(pass_text_scale);
+    const pass_text_config: fr.Renderer.TextConfig = .{
+        .scale = pass_text_scale,
+        .tint_srgb = fr.Color.white,
+    };
+    const pass_text_size = fr.Renderer.measureText(pass_text, pass_text_config);
+    const pass_padding_x: f32 = 4.0 * pass_scale_float;
+    const pass_padding_y: f32 = 2.5 * pass_scale_float;
+    const panel_gap_y: f32 = 3.0 * pass_scale_float;
+    const pass_box_y = margin_y + main_box_height + panel_gap_y;
+
+    ui.pushRect(
+        margin_x,
+        pass_box_y,
+        pass_text_size.width + pass_padding_x * 2.0,
+        pass_text_size.height + pass_padding_y * 2.0,
+        .{
+            .pivot_fraction_x = 0.0,
+            .pivot_fraction_y = 0.0,
+            .tint_srgb = .{ .r = 0.05, .g = 0.06, .b = 0.08, .a = 0.72 },
+        },
+    );
+    ui.pushText(
+        margin_x + pass_padding_x,
+        pass_box_y + pass_padding_y,
+        pass_text,
+        font,
+        pass_text_config,
+    );
 }
 
 fn buildSceneLighting(light_elapsed_seconds: f32, sun_enabled: bool) Lighting3D {
@@ -964,6 +1111,8 @@ const SceneInput = struct {
         hiz_mip_steps: i32 = 0,
         toggle_camera_mode: bool = false,
         cycle_shadow_quality: bool = false,
+        toggle_gi: bool = false,
+        cycle_gi_probe_spacing: bool = false,
         toggle_look_preset: bool = false,
         toggle_bloom: bool = false,
         exposure_ev_steps: i32 = 0,
@@ -1023,6 +1172,12 @@ const SceneInput = struct {
                         },
                         .h => {
                             if (event == .key_pressed) action.cycle_shadow_quality = true;
+                        },
+                        .g => {
+                            if (event == .key_pressed) action.toggle_gi = true;
+                        },
+                        .p => {
+                            if (event == .key_pressed) action.cycle_gi_probe_spacing = true;
                         },
                         .t => {
                             if (event == .key_pressed) action.toggle_look_preset = true;
@@ -1536,9 +1691,87 @@ const unit_pyramid_indices = [_]u32{
     12, 13, 14, 12, 14, 15, // Base (-Y)
 };
 
+const GPUPassTimingsMs = struct {
+    shadow_ms: f64,
+    mesh_ms: f64,
+    hiz_ms: f64,
+    gi_trace_ms: f64,
+    gi_gather_ms: f64,
+    gi_upsample_ms: f64,
+    bloom_ms: f64,
+    tonemap_ms: f64,
+    hud_ms: f64,
+
+    fn sumMs(self: GPUPassTimingsMs) f64 {
+        return self.shadow_ms +
+            self.mesh_ms +
+            self.hiz_ms +
+            self.gi_trace_ms +
+            self.gi_gather_ms +
+            self.gi_upsample_ms +
+            self.bloom_ms +
+            self.tonemap_ms +
+            self.hud_ms;
+    }
+};
+
 const WorkTimingSummary = struct {
     cpu_ms: f64,
     gpu_ms: ?f64,
+    gpu_passes_ms: ?GPUPassTimingsMs,
+};
+
+const GPUPassSumsNs = struct {
+    shadow_ns: u128 = 0,
+    mesh_ns: u128 = 0,
+    hiz_ns: u128 = 0,
+    gi_trace_ns: u128 = 0,
+    gi_gather_ns: u128 = 0,
+    gi_upsample_ns: u128 = 0,
+    bloom_ns: u128 = 0,
+    tonemap_ns: u128 = 0,
+    hud_ns: u128 = 0,
+
+    fn add(self: *GPUPassSumsNs, sample: GPUPassTimings3D) void {
+        self.shadow_ns += sample.shadow_ns;
+        self.mesh_ns += sample.mesh_ns;
+        self.hiz_ns += sample.hiz_ns;
+        self.gi_trace_ns += sample.gi_trace_ns;
+        self.gi_gather_ns += sample.gi_gather_ns;
+        self.gi_upsample_ns += sample.gi_upsample_ns;
+        self.bloom_ns += sample.bloom_ns;
+        self.tonemap_ns += sample.tonemap_ns;
+        self.hud_ns += sample.hud_ns;
+    }
+
+    fn sub(self: *GPUPassSumsNs, sample: GPUPassTimings3D) void {
+        self.shadow_ns -= sample.shadow_ns;
+        self.mesh_ns -= sample.mesh_ns;
+        self.hiz_ns -= sample.hiz_ns;
+        self.gi_trace_ns -= sample.gi_trace_ns;
+        self.gi_gather_ns -= sample.gi_gather_ns;
+        self.gi_upsample_ns -= sample.gi_upsample_ns;
+        self.bloom_ns -= sample.bloom_ns;
+        self.tonemap_ns -= sample.tonemap_ns;
+        self.hud_ns -= sample.hud_ns;
+    }
+
+    fn averageMs(self: GPUPassSumsNs, sample_count: u32) GPUPassTimingsMs {
+        assert(sample_count > 0);
+        const divisor: f64 = @as(f64, @floatFromInt(sample_count)) *
+            @as(f64, @floatFromInt(std.time.ns_per_ms));
+        return .{
+            .shadow_ms = @as(f64, @floatFromInt(self.shadow_ns)) / divisor,
+            .mesh_ms = @as(f64, @floatFromInt(self.mesh_ns)) / divisor,
+            .hiz_ms = @as(f64, @floatFromInt(self.hiz_ns)) / divisor,
+            .gi_trace_ms = @as(f64, @floatFromInt(self.gi_trace_ns)) / divisor,
+            .gi_gather_ms = @as(f64, @floatFromInt(self.gi_gather_ns)) / divisor,
+            .gi_upsample_ms = @as(f64, @floatFromInt(self.gi_upsample_ns)) / divisor,
+            .bloom_ms = @as(f64, @floatFromInt(self.bloom_ns)) / divisor,
+            .tonemap_ms = @as(f64, @floatFromInt(self.tonemap_ns)) / divisor,
+            .hud_ms = @as(f64, @floatFromInt(self.hud_ns)) / divisor,
+        };
+    }
 };
 
 /// Fixed-capacity rolling average over the latest 32 frames so HUD CPU/GPU work timings stay
@@ -1554,11 +1787,22 @@ const WorkTimingHistory = struct {
     gpu_count: u32 = 0,
     gpu_cursor: u32 = 0,
 
+    gpu_pass_samples_ns: [sample_count_max]GPUPassTimings3D = @splat(.{}),
+    gpu_pass_sums_ns: GPUPassSumsNs = .{},
+    gpu_pass_count: u32 = 0,
+    gpu_pass_cursor: u32 = 0,
+
     const sample_count_max: u32 = 32;
 
-    fn record(self: *WorkTimingHistory, cpu_work_ns: u64, gpu_work_ns: ?u64) void {
+    fn record(
+        self: *WorkTimingHistory,
+        cpu_work_ns: u64,
+        gpu_work_ns: ?u64,
+        gpu_pass_timings_3d: ?GPUPassTimings3D,
+    ) void {
         assert(self.cpu_count <= sample_count_max);
         assert(self.gpu_count <= sample_count_max);
+        assert(self.gpu_pass_count <= sample_count_max);
 
         const cpu_slot: usize = @intCast(self.cpu_cursor);
         if (self.cpu_count == sample_count_max) {
@@ -1581,11 +1825,24 @@ const WorkTimingHistory = struct {
             self.gpu_sum_ns += gpu_ns;
             self.gpu_cursor = (self.gpu_cursor + 1) % sample_count_max;
         }
+
+        if (gpu_pass_timings_3d) |pass_timings| {
+            const pass_slot: usize = @intCast(self.gpu_pass_cursor);
+            if (self.gpu_pass_count == sample_count_max) {
+                self.gpu_pass_sums_ns.sub(self.gpu_pass_samples_ns[pass_slot]);
+            } else {
+                self.gpu_pass_count += 1;
+            }
+            self.gpu_pass_samples_ns[pass_slot] = pass_timings;
+            self.gpu_pass_sums_ns.add(pass_timings);
+            self.gpu_pass_cursor = (self.gpu_pass_cursor + 1) % sample_count_max;
+        }
     }
 
     fn summary(self: *const WorkTimingHistory) WorkTimingSummary {
         assert(self.cpu_count <= sample_count_max);
         assert(self.gpu_count <= sample_count_max);
+        assert(self.gpu_pass_count <= sample_count_max);
         const ns_per_ms: f64 = @floatFromInt(std.time.ns_per_ms);
         const cpu_ms: f64 = if (self.cpu_count > 0)
             @as(f64, @floatFromInt(self.cpu_sum_ns)) /
@@ -1597,7 +1854,15 @@ const WorkTimingHistory = struct {
                 (@as(f64, @floatFromInt(self.gpu_count)) * ns_per_ms)
         else
             null;
-        return .{ .cpu_ms = cpu_ms, .gpu_ms = gpu_ms };
+        const gpu_passes_ms: ?GPUPassTimingsMs = if (self.gpu_pass_count > 0)
+            self.gpu_pass_sums_ns.averageMs(self.gpu_pass_count)
+        else
+            null;
+        return .{
+            .cpu_ms = cpu_ms,
+            .gpu_ms = gpu_ms,
+            .gpu_passes_ms = gpu_passes_ms,
+        };
     }
 };
 
