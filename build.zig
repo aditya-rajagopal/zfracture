@@ -77,6 +77,16 @@ pub fn build(b: *std.Build) !void {
         .root_source_file = brdf_lut_shader_file,
     });
 
+    const hiz_shader_file = compileSlangShader(
+        b,
+        optimize,
+        b.path("assets/shaders/hiz.slang"),
+        "hiz.spv",
+    );
+    const hiz_shader_module = b.createModule(.{
+        .root_source_file = hiz_shader_file,
+    });
+
     // ================================== MODULES ==================================/
     // Bake in the build runner so edits to an example can reuse the prepared atlas.
     const atlas = comptime @import("src/bake_monogram.zig").bake(@embedFile("assets/fonts/monogram-bitmap.png"));
@@ -115,6 +125,10 @@ pub fn build(b: *std.Build) !void {
         .{
             .name = "brdf_lut_shader",
             .module = brdf_lut_shader_module,
+        },
+        .{
+            .name = "hiz_shader",
+            .module = hiz_shader_module,
         },
     };
 

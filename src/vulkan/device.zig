@@ -35,6 +35,7 @@ pub const SelectedDevice = struct {
     handle: vk.PhysicalDevice,
     graphics_queue_family: u32,
     present_queue_family: u32,
+    graphics_timestamp_valid_bits: u32,
     supports_compute_on_graphics_queue: bool,
     supports_device_local_host_visible: bool,
     supports_sampler_anisotropy: bool,
@@ -59,6 +60,7 @@ const SurfaceMaintenanceSupport = struct {
 const QueueSelection = struct {
     graphics_family: u32,
     present_family: u32,
+    graphics_timestamp_valid_bits: u32,
     supports_compute: bool,
 };
 
@@ -312,6 +314,11 @@ pub fn waitIdle(self: *const Device) void {
     };
 }
 
+pub fn supportsGpuTimestamps(self: *const Device) bool {
+    return self.selected_device.graphics_timestamp_valid_bits > 0 and
+        self.selected_device.properties.limits.timestamp_period > 0.0;
+}
+
 pub fn deinit(self: *Device) void {
     assert(self.surface != .null);
     self.vk_device.destroyDevice(self.logical_device, null);
@@ -473,6 +480,7 @@ fn evaluatePhysicalDevice(
         .handle = physical_device,
         .graphics_queue_family = queues.graphics_family,
         .present_queue_family = queues.present_family,
+        .graphics_timestamp_valid_bits = queues.graphics_timestamp_valid_bits,
         .supports_compute_on_graphics_queue = queues.supports_compute,
         .supports_device_local_host_visible = supports_device_local_host_visible,
         .supports_sampler_anisotropy = feature_support.sampler_anisotropy,
@@ -678,6 +686,8 @@ fn selectQueueFamilies(
         return .{
             .graphics_family = family_index,
             .present_family = family_index,
+            .graphics_timestamp_valid_bits = family_buffer[@as(usize, family_index)]
+                .timestamp_valid_bits,
             .supports_compute = true,
         };
     }
@@ -689,6 +699,8 @@ fn selectQueueFamilies(
             return .{
                 .graphics_family = graphics_family,
                 .present_family = present_family,
+                .graphics_timestamp_valid_bits = family_buffer[@as(usize, graphics_family)]
+                    .timestamp_valid_bits,
                 .supports_compute = true,
             };
         }

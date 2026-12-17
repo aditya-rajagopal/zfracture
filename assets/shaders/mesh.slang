@@ -19,7 +19,8 @@ struct GPUInstance {
 struct FrameUniforms {
     column_major float4x4 view_projection;
     float3 camera_position;
-    uint debug_view; // 0 = lit, 1 = world normals, 2 = UV checker, 3 = shadow visibility.
+    // 0 (and >= 4 post-pass G-Buffer/Hi-Z views) = lit MRT; 1 = normals, 2 = UV, 3 = shadows.
+    uint debug_view;
     float3 to_light; // Unit vector pointing from surface toward directional sun.
     float _pad0;
     float3 light_color; // Linear RGB radiance.
@@ -323,8 +324,25 @@ VertexOutput vertexMain(VertexInput input, uint instance_index : SV_InstanceID) 
     return output;
 }
 
+// TODO(specular-gi): If metallic specular GI or screen-space reflections are added later,
+// compress world normals to octahedral fp16 `(oct_n.xy, roughness, ao)` and switch target 2 to
+// `(raw_albedo.rgb, metallic)` so metallic F0 survives into screen-space lighting.
+struct FragmentOutput {
+    float4 hdr : SV_Target0;
+    float4 normal_roughness : SV_Target1;
+    float4 albedo_ao : SV_Target2;
+};
+
+FragmentOutput makeDebugOutput(float4 color) {
+    FragmentOutput output;
+    output.hdr = color;
+    output.normal_roughness = float4(0.0, 0.0, 0.0, 0.0);
+    output.albedo_ao = float4(0.0, 0.0, 0.0, 1.0);
+    return output;
+}
+
 [shader("fragment")]
-float4 fragmentMain(VertexOutput input) : SV_Target {
+FragmentOutput fragmentMain(VertexOutput input) {
     // Re-normalize after rasterizer interpolation, then apply tangent-space normal mapping.
     // When `normal_scale == 0.0` (no normal map), `tangent_normal` reduces to (0, 0, +1) -> N.
     float3 geometric_normal = normalize(input.world_normal);
@@ -360,19 +378,19 @@ float4 fragmentMain(VertexOutput input) : SV_Target {
     if (frame.debug_view == 1) {
         // Approximate sRGB-to-linear decode so axis colors stay vivid on the sRGB swapchain.
         float3 normal_rgb = normal * 0.5 + 0.5;
-        return float4(normal_rgb * normal_rgb, 1.0);
+        return makeDebugOutput(float4(normal_rgb * normal_rgb, 1.0));
     }
 
     if (frame.debug_view == 2) {
         int2 cell = int2(floor(input.uv * 4.0));
         float checker = float((cell.x + cell.y) & 1);
         float uv_shade = lerp(0.55, 1.0, checker);
-        return float4(input.base_color.rgb * uv_shade, input.base_color.a);
+        return makeDebugOutput(float4(input.base_color.rgb * uv_shade, input.base_color.a));
     }
 
     if (frame.debug_view == 3) {
         if (frame.shadow_enabled == 0) {
-            return float4(0.25, 0.25, 0.25, 1.0);
+            return makeDebugOutput(float4(0.25, 0.25, 0.25, 1.0));
         }
         float geo_n_dot_l = max(dot(geometric_normal, frame.to_light), 0.0);
         ShadowSample debug_shadow = evaluateShadow(
@@ -381,13 +399,13 @@ float4 fragmentMain(VertexOutput input) : SV_Target {
             geo_n_dot_l
         );
         if (!debug_shadow.in_frustum) {
-            return float4(0.14, 0.11, 0.08, 1.0);
+            return makeDebugOutput(float4(0.14, 0.11, 0.08, 1.0));
         }
         // Show shadow visibility with a cyan tint over the frustum edge-fade band.
         float vis = debug_shadow.visibility;
         float3 shade = float3(vis * vis, vis * vis, vis * vis);
         shade = lerp(shade, float3(0.08, 0.45, 0.75), 0.35 * debug_shadow.edge_fade);
-        return float4(shade, 1.0);
+        return makeDebugOutput(float4(shade, 1.0));
     }
 
     // glTF 2.0 metallic-roughness + packed ORM: base_color and emissive are hardware sRGB-decoded;
@@ -459,9 +477,14 @@ float4 fragmentMain(VertexOutput input) : SV_Target {
     float3 indirect = (indirect_diffuse + indirect_specular) * occlusion;
     float3 emissive = input.emissive_factor * emissive_sample;
 
-    // Output scene-referred linear HDR radiance into `r16g16b16a16_sfloat` for post-processing.
-    return float4(
+    // Output scene-referred linear HDR radiance into `r16g16b16a16_sfloat` for post-processing,
+    // alongside world-space `(normal.xyz, roughness)` and `(indirect_diffuse_albedo.rgb, ao)`.
+    FragmentOutput output;
+    output.hdr = float4(
         direct + indirect + emissive,
         input.base_color.a * base_color_sample.a
     );
+    output.normal_roughness = float4(normal, roughness);
+    output.albedo_ao = float4(indirect_diffuse_albedo, occlusion);
+    return output;
 }

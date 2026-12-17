@@ -4,6 +4,7 @@ const builtin = @import("builtin");
 const vk = @import("vulkan");
 
 const profile = @import("profiling.zig");
+const tracer = @import("stdx/tracer.zig");
 const Bitmap = @import("bitmap.zig");
 const Color = @import("types.zig").Color;
 const Platform = @import("platform.zig");
@@ -25,6 +26,7 @@ const TextureTable = resources.TextureTable;
 const makeColorImageBarrier = resources.makeColorImageBarrier;
 const Scene3D = @import("vulkan/scene_3d.zig");
 const ShadowMap = @import("vulkan/shadow_map.zig");
+const HiZPyramid = @import("vulkan/hiz.zig");
 const PostProcess = @import("vulkan/post_process.zig");
 
 const Self = @This();
@@ -44,6 +46,8 @@ platform: *Platform,
 draw_count_max: u32,
 frame_index: u32,
 completed_frame_count: u64,
+qpc_frequency: u64,
+last_gpu_work_ns: ?u64,
 swapchain_needs_recreate: bool,
 last_frame_stats: Renderer.DrawStats,
 last_frame_stats_3d: Renderer.DrawStats3D,
@@ -195,6 +199,9 @@ pub fn init(self: *Self, gpa: std.mem.Allocator, config: Config) !void {
         var shadow_map = try ShadowMap.init(&device);
         errdefer shadow_map.deinit(&device);
 
+        var hiz = try HiZPyramid.init(&device, swapchain.extent);
+        errdefer hiz.deinit(&device);
+
         const post_process = try PostProcess.init(
             &device,
             swapchain.surface_format.format,
@@ -203,11 +210,13 @@ pub fn init(self: *Self, gpa: std.mem.Allocator, config: Config) !void {
         break :blk .{
             .scene = scene,
             .shadow_map = shadow_map,
+            .hiz = hiz,
             .post_process = post_process,
         };
     } else null;
     errdefer if (pipeline_3d) |*pipeline| {
         pipeline.post_process.deinit(&device);
+        pipeline.hiz.deinit(&device);
         pipeline.shadow_map.deinit(&device);
         pipeline.scene.deinit(gpa, &device);
     };
@@ -217,6 +226,9 @@ pub fn init(self: *Self, gpa: std.mem.Allocator, config: Config) !void {
         frontend_command_capacity,
     );
     errdefer frontend_commands.deinit(gpa);
+
+    const qpc_frequency = tracer.queryPerformanceFrequency();
+    assert(qpc_frequency > 0);
 
     self.* = .{
         .device = device,
@@ -234,6 +246,8 @@ pub fn init(self: *Self, gpa: std.mem.Allocator, config: Config) !void {
         .draw_count_max = draw_count_max,
         .frame_index = 0,
         .completed_frame_count = 0,
+        .qpc_frequency = qpc_frequency,
+        .last_gpu_work_ns = null,
         .swapchain_needs_recreate = false,
         .last_frame_stats = .{},
         .last_frame_stats_3d = .{},
@@ -251,6 +265,7 @@ pub fn deinit(self: *Self, gpa: std.mem.Allocator) void {
     self.command_buffer.commands.deinit(gpa);
     if (self.pipeline_3d) |*pipeline| {
         pipeline.post_process.deinit(&self.device);
+        pipeline.hiz.deinit(&self.device);
         pipeline.shadow_map.deinit(&self.device);
         pipeline.scene.deinit(gpa, &self.device);
     }
@@ -732,6 +747,7 @@ fn submitFrame(self: *Self, payload: FramePayload) Renderer.FrameReport {
         &self.quad_pipeline,
         &self.frames[@as(usize, self.frame_index)],
         self.frame_index,
+        self.qpc_frequency,
         quad_resources,
         pipeline_3d_ptr,
         payload,
@@ -741,8 +757,13 @@ fn submitFrame(self: *Self, payload: FramePayload) Renderer.FrameReport {
         @panic("VulkanRenderer frame submission failed");
     };
 
+    if (frame_outcome.gpu_work_ns) |gpu_work_ns| {
+        self.last_gpu_work_ns = gpu_work_ns;
+    }
     report.presented = frame_outcome.presented;
     report.dropped_quad_count +|= frame_outcome.dropped_quad_count;
+    report.renderer_cpu_work_ns = frame_outcome.renderer_cpu_work_ns;
+    report.gpu_work_ns = self.last_gpu_work_ns;
 
     switch (frame_outcome.result) {
         .ok => {
@@ -813,6 +834,10 @@ fn recreateSwapchainForSize(self: *Self, drawable_size: Platform.PixelSize) void
             std.log.err("Fatal Vulkan 3D swapchain rebuild error: {t}", .{err});
             @panic("VulkanRenderer 3D swapchain rebuild failed");
         };
+        pipeline.hiz.onSwapchainRecreated(&self.device, self.swapchain.extent) catch |err| {
+            std.log.err("Fatal Vulkan 3D Hi-Z rebuild error: {t}", .{err});
+            @panic("VulkanRenderer 3D Hi-Z rebuild failed");
+        };
         pipeline.post_process.onSwapchainRecreated(
             &self.device,
             self.swapchain.surface_format.format,
@@ -828,6 +853,7 @@ fn recreateSwapchainForSize(self: *Self, drawable_size: Platform.PixelSize) void
 const Pipeline3D = struct {
     scene: Scene3D,
     shadow_map: ShadowMap,
+    hiz: HiZPyramid,
     post_process: PostProcess,
     frame_environment: ?Renderer.Environment3D = null,
 };
@@ -1058,6 +1084,8 @@ const FrameOutcome = struct {
     stats: Renderer.DrawStats = .{},
     stats_3d: Renderer.DrawStats3D = .{},
     dropped_quad_count: u32 = 0,
+    renderer_cpu_work_ns: u64 = 0,
+    gpu_work_ns: ?u64 = null,
 };
 
 fn srgbChannelToLinear(channel: f32) f32 {
@@ -1212,8 +1240,9 @@ fn renderFrame(
     device: *const Device,
     swapchain: *Swapchain,
     quad_pipeline: *const QuadPipeline,
-    frame: *const FrameSync,
+    frame: *FrameSync,
     frame_index: u32,
+    qpc_frequency: u64,
     quad_resources: QuadResources,
     pipeline_3d: ?*Pipeline3D,
     payload: FramePayload,
@@ -1236,6 +1265,7 @@ fn renderFrame(
     assert(frame.in_flight_fence != .null);
     assert(frame.quad_buffer.handle != .null);
     assert(frame_index < FrameSync.count_max);
+    assert(qpc_frequency > 0);
     assert(quad_resources.textures.count >= 1);
     assert(quad_resources.textures.white_texture.view != .null);
     assert(quad_resources.textures.slots[0].view != .null);
@@ -1251,6 +1281,18 @@ fn renderFrame(
     );
     assert(fence_wait == .success);
 
+    // Harvest GPU timestamps from this slot's previous completed submission (zero extra stall).
+    var retired_gpu_work_ns: ?u64 = null;
+    if (frame.timestamps_pending_count > 0) {
+        assert(frame.timestamp_query_pool != .null);
+        retired_gpu_work_ns = readGpuWorkNs(
+            device,
+            frame.timestamp_query_pool,
+            frame.timestamps_pending_count,
+        );
+        frame.timestamps_pending_count = 0;
+    }
+
     // Acquire before resetting the fence: returning early on OutOfDateKHR must leave the fence
     // signaled so the next frame does not deadlock in waitForFences.
     const acquire = vk_device.acquireNextImageKHR(
@@ -1260,7 +1302,11 @@ fn renderFrame(
         frame.image_available,
         .null,
     ) catch |err| switch (err) {
-        error.OutOfDateKHR => return .{ .result = .recreate_swapchain, .submitted = false },
+        error.OutOfDateKHR => return .{
+            .result = .recreate_swapchain,
+            .submitted = false,
+            .gpu_work_ns = retired_gpu_work_ns,
+        },
         else => return err,
     };
     assert(acquire.result == .success or acquire.result == .suboptimal_khr);
@@ -1284,6 +1330,8 @@ fn renderFrame(
         swapchain.present_fence_pending[image_index] = false;
     }
 
+    // Measure pure CPU recording + submit work, excluding the waits above and `queuePresentKHR`.
+    const cpu_work_start_ticks = tracer.queryPerformanceCounter();
     try vk_device.resetFences(logical_device, &.{frame.in_flight_fence});
     try vk_device.resetCommandPool(logical_device, frame.command_pool, .{});
 
@@ -1300,6 +1348,7 @@ fn renderFrame(
             const recorded = try recordQuadCommands(
                 vk_device,
                 frame.command_buffer,
+                frame.timestamp_query_pool,
                 swapchain_image,
                 swapchain_image_view,
                 swapchain.extent,
@@ -1316,7 +1365,9 @@ fn renderFrame(
             const pipeline = pipeline_3d.?;
             const recorded = try recordScene3DCommands(
                 device,
+                frame.offscreen_command_buffer,
                 frame.command_buffer,
+                frame.timestamp_query_pool,
                 swapchain_image,
                 swapchain_image_view,
                 swapchain.extent,
@@ -1338,16 +1389,6 @@ fn renderFrame(
     const present_trace = profile.begin(.present);
     defer profile.end(present_trace);
 
-    const wait_semaphores = [_]vk.SemaphoreSubmitInfo{.{
-        .semaphore = frame.image_available,
-        .value = 0,
-        .stage_mask = .{ .color_attachment_output = true },
-        .device_index = 0,
-    }};
-    const command_buffer_infos = [_]vk.CommandBufferSubmitInfo{.{
-        .command_buffer = frame.command_buffer,
-        .device_mask = 0,
-    }};
     // Signal at all_commands so the final present-layout barrier (target_stage = none) completes
     // before the presentation engine reads the swapchain image.
     const signal_semaphores = [_]vk.SemaphoreSubmitInfo{.{
@@ -1356,15 +1397,83 @@ fn renderFrame(
         .stage_mask = .{ .all_commands = true },
         .device_index = 0,
     }};
-    const submit_info = vk.SubmitInfo2{
-        .wait_semaphore_info_count = wait_semaphores.len,
-        .p_wait_semaphore_infos = &wait_semaphores,
-        .command_buffer_info_count = command_buffer_infos.len,
-        .p_command_buffer_infos = &command_buffer_infos,
-        .signal_semaphore_info_count = signal_semaphores.len,
-        .p_signal_semaphore_infos = &signal_semaphores,
-    };
-    try vk_device.queueSubmit2(device.graphics_queue, &.{submit_info}, frame.in_flight_fence);
+    switch (payload) {
+        .two_d => {
+            const wait_semaphores = [_]vk.SemaphoreSubmitInfo{.{
+                .semaphore = frame.image_available,
+                .value = 0,
+                .stage_mask = .{ .color_attachment_output = true },
+                .device_index = 0,
+            }};
+            const command_buffer_infos = [_]vk.CommandBufferSubmitInfo{.{
+                .command_buffer = frame.command_buffer,
+                .device_mask = 0,
+            }};
+            const submit_info = vk.SubmitInfo2{
+                .wait_semaphore_info_count = wait_semaphores.len,
+                .p_wait_semaphore_infos = &wait_semaphores,
+                .command_buffer_info_count = command_buffer_infos.len,
+                .p_command_buffer_infos = &command_buffer_infos,
+                .signal_semaphore_info_count = signal_semaphores.len,
+                .p_signal_semaphore_infos = &signal_semaphores,
+            };
+            try vk_device.queueSubmit2(
+                device.graphics_queue,
+                &.{submit_info},
+                frame.in_flight_fence,
+            );
+            frame.timestamps_pending_count = if (frame.timestamp_query_pool != .null) 2 else 0;
+        },
+        .three_d => {
+            // Submit 0 (shadow, MRT mesh, Hi-Z, bloom) has zero swapchain dependency and starts on
+            // the GPU immediately; Submit 1 (tonemap + HUD) waits on `image_available` at
+            // `.all_commands` so its timestamp pair never traps swapchain/vblank idle time.
+            const offscreen_cmd_infos = [_]vk.CommandBufferSubmitInfo{.{
+                .command_buffer = frame.offscreen_command_buffer,
+                .device_mask = 0,
+            }};
+            const present_wait_semaphores = [_]vk.SemaphoreSubmitInfo{.{
+                .semaphore = frame.image_available,
+                .value = 0,
+                .stage_mask = .{ .all_commands = true },
+                .device_index = 0,
+            }};
+            const present_cmd_infos = [_]vk.CommandBufferSubmitInfo{.{
+                .command_buffer = frame.command_buffer,
+                .device_mask = 0,
+            }};
+            const submit_infos = [_]vk.SubmitInfo2{
+                .{
+                    .wait_semaphore_info_count = 0,
+                    .p_wait_semaphore_infos = null,
+                    .command_buffer_info_count = offscreen_cmd_infos.len,
+                    .p_command_buffer_infos = &offscreen_cmd_infos,
+                    .signal_semaphore_info_count = 0,
+                    .p_signal_semaphore_infos = null,
+                },
+                .{
+                    .wait_semaphore_info_count = present_wait_semaphores.len,
+                    .p_wait_semaphore_infos = &present_wait_semaphores,
+                    .command_buffer_info_count = present_cmd_infos.len,
+                    .p_command_buffer_infos = &present_cmd_infos,
+                    .signal_semaphore_info_count = signal_semaphores.len,
+                    .p_signal_semaphore_infos = &signal_semaphores,
+                },
+            };
+            try vk_device.queueSubmit2(
+                device.graphics_queue,
+                &submit_infos,
+                frame.in_flight_fence,
+            );
+            frame.timestamps_pending_count = if (frame.timestamp_query_pool != .null) 4 else 0;
+        },
+    }
+
+    const cpu_work_end_ticks = tracer.queryPerformanceCounter();
+    const renderer_cpu_work_ns = ticksToNs(
+        cpu_work_end_ticks -| cpu_work_start_ticks,
+        qpc_frequency,
+    );
 
     const present_wait_semaphores = [_]vk.Semaphore{render_finished};
     const swapchains = [_]vk.SwapchainKHR{swapchain.handle};
@@ -1411,6 +1520,8 @@ fn renderFrame(
             .stats = stats,
             .stats_3d = stats_3d,
             .dropped_quad_count = dropped_quad_count,
+            .renderer_cpu_work_ns = renderer_cpu_work_ns,
+            .gpu_work_ns = retired_gpu_work_ns,
         };
     }
     return .{
@@ -1420,7 +1531,97 @@ fn renderFrame(
         .stats = stats,
         .stats_3d = stats_3d,
         .dropped_quad_count = dropped_quad_count,
+        .renderer_cpu_work_ns = renderer_cpu_work_ns,
+        .gpu_work_ns = retired_gpu_work_ns,
     };
+}
+
+fn ticksToNs(delta_ticks: u64, frequency_hz: u64) u64 {
+    assert(frequency_hz > 0);
+    const scaled: u128 = @as(u128, delta_ticks) * std.time.ns_per_s;
+    return @intCast(@divTrunc(scaled, frequency_hz));
+}
+
+fn readGpuWorkNs(device: *const Device, query_pool: vk.QueryPool, query_count: u32) ?u64 {
+    assert(query_pool != .null);
+    assert(device.supportsGpuTimestamps());
+    assert(query_count == 2 or query_count == 4);
+    assert(query_count <= FrameSync.timestamp_query_count_max);
+
+    // Stride is 2 u64s per query (`[timestamp, availability]`).
+    var results: [FrameSync.timestamp_query_count_max * 2]u64 = @splat(0);
+    const data_size_bytes: usize = @as(usize, query_count) * 2 * @sizeOf(u64);
+    const query_result = device.vk_device.getQueryPoolResults(
+        device.logical_device,
+        query_pool,
+        0,
+        query_count,
+        data_size_bytes,
+        &results,
+        2 * @sizeOf(u64),
+        .{ .@"64" = true, .with_availability = true },
+    ) catch return null;
+    if (query_result != .success) return null;
+
+    const valid_bits = device.selected_device.graphics_timestamp_valid_bits;
+    assert(valid_bits > 0);
+    const tick_mask: u64 = if (valid_bits >= 64)
+        std.math.maxInt(u64)
+    else
+        (@as(u64, 1) << @as(u6, @intCast(valid_bits))) - 1;
+
+    var elapsed_ticks: u64 = 0;
+    var pair_start: u32 = 0;
+    while (pair_start < query_count) : (pair_start += 2) {
+        const base: usize = @as(usize, pair_start) * 2;
+        if (results[base + 1] == 0 or results[base + 3] == 0) return null;
+        elapsed_ticks +|= (results[base + 2] -% results[base]) & tick_mask;
+    }
+
+    const period_ns: f64 = @floatCast(device.selected_device.properties.limits.timestamp_period);
+    const elapsed_ns_f64 = @as(f64, @floatFromInt(elapsed_ticks)) * period_ns;
+    if (!std.math.isFinite(elapsed_ns_f64) or elapsed_ns_f64 < 0.0) return null;
+    const max_ns_f64: f64 = @floatFromInt(std.math.maxInt(u64));
+    return @intFromFloat(@min(elapsed_ns_f64, max_ns_f64));
+}
+
+fn beginTimedCommandBuffer(
+    vk_device: vk.DeviceWrapper,
+    command_buffer: vk.CommandBuffer,
+    timestamp_query_pool: vk.QueryPool,
+    first_query: u32,
+) !void {
+    assert(first_query + 2 <= FrameSync.timestamp_query_count_max);
+    try vk_device.beginCommandBuffer(command_buffer, &.{
+        .flags = .{ .one_time_submit = true },
+    });
+    if (timestamp_query_pool != .null) {
+        vk_device.cmdResetQueryPool(command_buffer, timestamp_query_pool, first_query, 2);
+        vk_device.cmdWriteTimestamp2(
+            command_buffer,
+            .{ .all_commands = true },
+            timestamp_query_pool,
+            first_query,
+        );
+    }
+}
+
+fn endTimedCommandBuffer(
+    vk_device: vk.DeviceWrapper,
+    command_buffer: vk.CommandBuffer,
+    timestamp_query_pool: vk.QueryPool,
+    first_query: u32,
+) !void {
+    assert(first_query + 2 <= FrameSync.timestamp_query_count_max);
+    if (timestamp_query_pool != .null) {
+        vk_device.cmdWriteTimestamp2(
+            command_buffer,
+            .{ .all_commands = true },
+            timestamp_query_pool,
+            first_query + 1,
+        );
+    }
+    try vk_device.endCommandBuffer(command_buffer);
 }
 
 fn flushQuadBatch(
@@ -1800,6 +2001,7 @@ fn recordQuadPass(
 fn recordQuadCommands(
     vk_device: vk.DeviceWrapper,
     command_buffer: vk.CommandBuffer,
+    timestamp_query_pool: vk.QueryPool,
     image: vk.Image,
     image_view: vk.ImageView,
     extent: vk.Extent2D,
@@ -1822,9 +2024,7 @@ fn recordQuadCommands(
         .a = 1.0,
     });
 
-    try vk_device.beginCommandBuffer(command_buffer, &.{
-        .flags = .{ .one_time_submit = true },
-    });
+    try beginTimedCommandBuffer(vk_device, command_buffer, timestamp_query_pool, 0);
 
     // Everything before this layout change must finish `color_attachment_output`, pairing with
     // `image_available` wait in `queueSubmit2`. Everything after must wait before entering
@@ -1871,7 +2071,7 @@ fn recordQuadCommands(
         .p_image_memory_barriers = &to_present_barriers,
     });
 
-    try vk_device.endCommandBuffer(command_buffer);
+    try endTimedCommandBuffer(vk_device, command_buffer, timestamp_query_pool, 0);
     return quad_result;
 }
 
@@ -1883,7 +2083,9 @@ const RecordedScene3DStats = struct {
 
 fn recordScene3DCommands(
     device: *const Device,
-    command_buffer: vk.CommandBuffer,
+    offscreen_command_buffer: vk.CommandBuffer,
+    present_command_buffer: vk.CommandBuffer,
+    timestamp_query_pool: vk.QueryPool,
     image: vk.Image,
     image_view: vk.ImageView,
     extent: vk.Extent2D,
@@ -1907,20 +2109,23 @@ fn recordScene3DCommands(
         .a = 1.0,
     });
 
-    try vk_device.beginCommandBuffer(command_buffer, &.{
-        .flags = .{ .one_time_submit = true },
-    });
+    // --- Submit 0 (offscreen): Shadow, MRT Mesh, Hi-Z, and Bloom with zero swapchain wait ---
+    try beginTimedCommandBuffer(vk_device, offscreen_command_buffer, timestamp_query_pool, 0);
 
     const environment = pipeline_3d.frame_environment.?;
     const hdr_image = &pipeline_3d.post_process.hdr_image;
+    const gbuffer_read_stage = PostProcess.gbuffer_read_stage;
+    const hiz_read_stage = PostProcess.hiz_read_stage;
     const stats_3d = pipeline_3d.scene.recordMeshPass(
         device,
         quad_resources.textures,
         &pipeline_3d.shadow_map,
-        command_buffer,
+        offscreen_command_buffer,
         hdr_image.image,
         hdr_image.view,
         PostProcess.hdr_last_read_stage,
+        gbuffer_read_stage,
+        HiZPyramid.depth_read_stage,
         extent,
         frame_index,
         clear_color,
@@ -1929,15 +2134,48 @@ fn recordScene3DCommands(
         commands_3d,
     );
 
-    const bypass_tonemap = commands_3d.debug_view != .lit;
-    pipeline_3d.post_process.recordPostProcessPass(
+    pipeline_3d.hiz.recordBuild(
         device,
-        command_buffer,
+        offscreen_command_buffer,
+        &pipeline_3d.scene.depth_image,
+        commands_3d.view.projection,
+        commands_3d.view.clip_near,
+        commands_3d.view.clip_far,
+        hiz_read_stage,
+    );
+
+    const bloom_enabled = pipeline_3d.post_process.recordOffscreenBloomPass(
+        device,
+        offscreen_command_buffer,
+        extent,
+        environment.post_process,
+        commands_3d.debug_view,
+    );
+
+    try endTimedCommandBuffer(vk_device, offscreen_command_buffer, timestamp_query_pool, 0);
+
+    // --- Submit 1 (swapchain): ToneMap, 2D HUD overlay, and present transition ---
+    try beginTimedCommandBuffer(vk_device, present_command_buffer, timestamp_query_pool, 2);
+
+    pipeline_3d.post_process.recordToneMapPass(
+        device,
+        present_command_buffer,
         image,
         image_view,
         extent,
         environment.post_process,
-        bypass_tonemap,
+        bloom_enabled,
+        .{
+            .debug_view = commands_3d.debug_view,
+            .hiz_mip = commands_3d.debug_hiz_mip,
+            .projection = commands_3d.view.projection,
+            .clip_near = commands_3d.view.clip_near,
+            .clip_far = commands_3d.view.clip_far,
+            .hiz_view = pipeline_3d.hiz.chain.image.view,
+            .hiz_mip_count = pipeline_3d.hiz.chain.mip_count,
+            .normal_roughness_view = pipeline_3d.scene.normal_roughness_image.view,
+            .albedo_ao_view = pipeline_3d.scene.albedo_ao_image.view,
+        },
     );
 
     var overlay_result: RecordedQuadPass = .{};
@@ -1952,14 +2190,14 @@ fn recordScene3DCommands(
                 .color_attachment_write = true,
             },
         }};
-        vk_device.cmdPipelineBarrier2(command_buffer, &.{
+        vk_device.cmdPipelineBarrier2(present_command_buffer, &.{
             .memory_barrier_count = overlay_barriers.len,
             .p_memory_barriers = &overlay_barriers,
         });
 
         overlay_result = recordQuadPass(
             vk_device,
-            command_buffer,
+            present_command_buffer,
             image_view,
             extent,
             .load,
@@ -1980,12 +2218,12 @@ fn recordScene3DCommands(
         .old_layout = .color_attachment_optimal,
         .new_layout = .present_src_khr,
     })};
-    vk_device.cmdPipelineBarrier2(command_buffer, &.{
+    vk_device.cmdPipelineBarrier2(present_command_buffer, &.{
         .image_memory_barrier_count = to_present_barriers.len,
         .p_image_memory_barriers = &to_present_barriers,
     });
 
-    try vk_device.endCommandBuffer(command_buffer);
+    try endTimedCommandBuffer(vk_device, present_command_buffer, timestamp_query_pool, 2);
     return .{
         .stats = overlay_result.stats,
         .stats_3d = stats_3d,
@@ -1995,19 +2233,24 @@ fn recordScene3DCommands(
 
 const FrameSync = struct {
     command_pool: vk.CommandPool,
+    offscreen_command_buffer: vk.CommandBuffer,
     command_buffer: vk.CommandBuffer,
     image_available: vk.Semaphore,
     in_flight_fence: vk.Fence,
+    timestamp_query_pool: vk.QueryPool,
+    timestamps_pending_count: u32 = 0,
     quad_buffer: HostBuffer,
 
     const count_max: u32 = 2;
+    const timestamp_query_count_max: u32 = 4;
 
     const InitError =
         HostBuffer.InitError ||
         vk.DeviceWrapper.CreateCommandPoolError ||
         vk.DeviceWrapper.AllocateCommandBuffersError ||
         vk.DeviceWrapper.CreateSemaphoreError ||
-        vk.DeviceWrapper.CreateFenceError;
+        vk.DeviceWrapper.CreateFenceError ||
+        vk.DeviceWrapper.CreateQueryPoolError;
 
     fn init(
         device: *const Device,
@@ -2026,13 +2269,14 @@ const FrameSync = struct {
         errdefer vk_device.destroyCommandPool(logical_device, command_pool, null);
         assert(command_pool != .null);
 
-        var command_buffers: [1]vk.CommandBuffer = undefined;
+        var command_buffers: [2]vk.CommandBuffer = undefined;
         try vk_device.allocateCommandBuffers(logical_device, &.{
             .command_pool = command_pool,
             .level = .primary,
             .command_buffer_count = command_buffers.len,
         }, &command_buffers);
-        const command_buffer = command_buffers[0];
+        const offscreen_command_buffer = command_buffers[0];
+        const command_buffer = command_buffers[1];
 
         const image_available = try vk_device.createSemaphore(logical_device, &.{
             .flags = .{},
@@ -2047,6 +2291,19 @@ const FrameSync = struct {
         errdefer vk_device.destroyFence(logical_device, in_flight_fence, null);
         assert(in_flight_fence != .null);
 
+        const timestamp_query_pool: vk.QueryPool = if (device.supportsGpuTimestamps()) blk: {
+            const pool = try vk_device.createQueryPool(logical_device, &.{
+                .query_type = .timestamp,
+                .query_count = timestamp_query_count_max,
+                .pipeline_statistics = .{},
+            }, null);
+            assert(pool != .null);
+            break :blk pool;
+        } else .null;
+        errdefer if (timestamp_query_pool != .null) {
+            vk_device.destroyQueryPool(logical_device, timestamp_query_pool, null);
+        };
+
         var quad_buffer = try HostBuffer.init(
             device,
             quad_buffer_size_bytes,
@@ -2057,9 +2314,12 @@ const FrameSync = struct {
 
         return .{
             .command_pool = command_pool,
+            .offscreen_command_buffer = offscreen_command_buffer,
             .command_buffer = command_buffer,
             .image_available = image_available,
             .in_flight_fence = in_flight_fence,
+            .timestamp_query_pool = timestamp_query_pool,
+            .timestamps_pending_count = 0,
             .quad_buffer = quad_buffer,
         };
     }
@@ -2073,18 +2333,25 @@ const FrameSync = struct {
         const vk_device = device.vk_device;
         const logical_device = device.logical_device;
         self.quad_buffer.deinit(device);
+        if (self.timestamp_query_pool != .null) {
+            vk_device.destroyQueryPool(logical_device, self.timestamp_query_pool, null);
+        }
         vk_device.destroyFence(logical_device, self.in_flight_fence, null);
         vk_device.destroySemaphore(logical_device, self.image_available, null);
         vk_device.destroyCommandPool(logical_device, self.command_pool, null);
 
         self.command_pool = .null;
+        self.offscreen_command_buffer = undefined;
         self.command_buffer = undefined;
         self.image_available = .null;
         self.in_flight_fence = .null;
+        self.timestamp_query_pool = .null;
+        self.timestamps_pending_count = 0;
 
         assert(self.command_pool == .null);
         assert(self.image_available == .null);
         assert(self.in_flight_fence == .null);
+        assert(self.timestamp_query_pool == .null);
         assert(self.quad_buffer.handle == .null);
     }
 

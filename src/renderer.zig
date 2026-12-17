@@ -468,14 +468,26 @@ pub const DebugView = enum(u32) {
     world_normals = 1,
     uv_checker = 2,
     shadow_visibility = 3,
+    gbuffer_normal_roughness = 4,
+    gbuffer_albedo_ao = 5,
+    hiz_min_depth = 6,
+    hiz_max_depth = 7,
 
     pub fn next(self: DebugView) DebugView {
         return switch (self) {
             .lit => .world_normals,
             .world_normals => .uv_checker,
             .uv_checker => .shadow_visibility,
-            .shadow_visibility => .lit,
+            .shadow_visibility => .gbuffer_normal_roughness,
+            .gbuffer_normal_roughness => .gbuffer_albedo_ao,
+            .gbuffer_albedo_ao => .hiz_min_depth,
+            .hiz_min_depth => .hiz_max_depth,
+            .hiz_max_depth => .lit,
         };
+    }
+
+    pub fn isHiZ(self: DebugView) bool {
+        return self == .hiz_min_depth or self == .hiz_max_depth;
     }
 
     pub fn label(self: DebugView) []const u8 {
@@ -484,6 +496,10 @@ pub const DebugView = enum(u32) {
             .world_normals => "world normals",
             .uv_checker => "UV checker",
             .shadow_visibility => "shadow visibility",
+            .gbuffer_normal_roughness => "G-Buf norm|rough",
+            .gbuffer_albedo_ao => "G-Buf albedo|AO",
+            .hiz_min_depth => "Hi-Z min depth",
+            .hiz_max_depth => "Hi-Z max depth",
         };
     }
 };
@@ -510,9 +526,17 @@ pub const Material = struct {
     cast_shadows: bool = true,
 };
 
+pub const ProjectionKind = enum(u32) {
+    perspective = 0,
+    orthographic = 1,
+};
+
 pub const View3D = struct {
     view_projection: Mat4,
     camera_position: Vec3,
+    projection: ProjectionKind,
+    clip_near: f32,
+    clip_far: f32,
 };
 
 pub const Lighting3D = struct {
@@ -785,6 +809,14 @@ pub const FrameReport = struct {
     dropped_text_byte_count: u32 = 0,
     dropped_instance_count: u32 = 0,
     shadow_rejected: ?ShadowRejection = null,
+    /// Active CPU time spent recording and submitting GPU work inside `endDrawing*`, excluding
+    /// fence waits, swapchain acquire waits, and presentation/vsync waits.
+    renderer_cpu_work_ns: u64 = 0,
+    /// Most recently completed GPU execution time from hardware timestamp queries, or `null` when
+    /// unavailable. For 3D frames, offscreen passes run in a separate submit without waiting on
+    /// swapchain acquisition so swapchain/vblank waits are excluded; single-submit 2D frames wait
+    /// at `color_attachment_output` and can include swapchain wait time.
+    gpu_work_ns: ?u64 = null,
 };
 
 pub const DrawStats3D = struct {
@@ -831,6 +863,7 @@ pub const CommandBuffer3D = struct {
     clear_color: Color = .black,
     view: View3D = undefined,
     debug_view: DebugView = .lit,
+    debug_hiz_mip: u32 = 0,
     width: u16 = 0,
     height: u16 = 0,
     overlay_2d: ?*CommandBuffer = null,
@@ -852,6 +885,12 @@ pub const CommandBuffer3D = struct {
         assertColorFinite(clear_color);
         assertMat4Finite(view.view_projection);
         assertVec3Finite(view.camera_position);
+        assert(std.math.isFinite(view.clip_near));
+        assert(std.math.isFinite(view.clip_far));
+        if (view.projection == .perspective) {
+            assert(view.clip_near > 0.0);
+        }
+        assert(view.clip_far > view.clip_near);
         self.draw_count = 0;
         self.instance_capacity = @intCast(self.draws.len);
         self.instance_count = 0;
@@ -860,6 +899,7 @@ pub const CommandBuffer3D = struct {
         self.clear_color = clear_color;
         self.view = view;
         self.debug_view = .lit;
+        self.debug_hiz_mip = 0;
         self.width = width;
         self.height = height;
         self.overlay_2d = overlay_2d;

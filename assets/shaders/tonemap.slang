@@ -1,4 +1,5 @@
-// Minimal AgX display transform with ASC-CDL look grading (Troy Sobotka / Benjamin Wrensch).
+// Minimal AgX display transform with ASC-CDL look grading (Troy Sobotka / Benjamin Wrensch),
+// plus post-pass inspection views for the stored MRT G-Buffer and linear Hi-Z depth pyramid.
 // Reads 1:1 linear HDR radiance via texel Load, optionally composites half-res bloom before
 // exposure/AgX, and outputs linear Rec.709/sRGB for the hardware sRGB swapchain.
 
@@ -9,7 +10,13 @@ struct ToneMapPushConstants {
     float3 offset;
     float3 power;
     float bloom_intensity; // 0.0 skips sampling bloom_texture.
-    uint bypass;           // Non-zero skips bloom + exposure + AgX for diagnostic debug views.
+    // Matches `Renderer.DebugView`: 0 = lit, 1..3 = mesh bypass, 4 = G-Buf norm|rough,
+    // 5 = G-Buf albedo|AO, 6 = Hi-Z min depth, 7 = Hi-Z max depth.
+    uint debug_view;
+    uint hiz_mip;
+    float clip_near;
+    float clip_far;
+    uint is_orthographic;
 };
 
 [[vk::push_constant]]
@@ -23,6 +30,15 @@ Texture2D<float4> bloom_texture;
 
 [[vk::binding(2, 0)]]
 SamplerState linear_sampler;
+
+[[vk::binding(3, 0)]]
+Texture2D<float2> hiz_texture;
+
+[[vk::binding(4, 0)]]
+Texture2D<float4> normal_roughness_texture;
+
+[[vk::binding(5, 0)]]
+Texture2D<float4> albedo_ao_texture;
 
 struct VertexOutput {
     float4 position : SV_Position;
@@ -80,6 +96,71 @@ float3 agxEotf(float3 value) {
     return srgbToLinear(outset);
 }
 
+float4 debugNormalRoughness(int2 pixel, float uv_x) {
+    if (abs(uv_x - 0.5) < 0.001) {
+        return float4(0.22, 0.22, 0.22, 1.0);
+    }
+    float4 nr = normal_roughness_texture.Load(int3(pixel, 0));
+    if (dot(nr.xyz, nr.xyz) < 1e-4) {
+        // Zero normal sentinel marks cleared sky pixels.
+        return float4(0.012, 0.018, 0.045, 1.0);
+    }
+    if (uv_x < 0.5) {
+        float3 normal_rgb = saturate(nr.xyz * 0.5 + 0.5);
+        return float4(normal_rgb * normal_rgb, 1.0);
+    }
+    float roughness = saturate(nr.w);
+    float linear_shade = roughness * roughness;
+    return float4(linear_shade, linear_shade, linear_shade, 1.0);
+}
+
+float4 debugAlbedoAO(int2 pixel, float uv_x) {
+    if (abs(uv_x - 0.5) < 0.001) {
+        return float4(0.22, 0.22, 0.22, 1.0);
+    }
+    float4 albedo_ao = albedo_ao_texture.Load(int3(pixel, 0));
+    if (uv_x < 0.5) {
+        return float4(albedo_ao.rgb, 1.0);
+    }
+    float ao = saturate(albedo_ao.a);
+    float linear_shade = ao * ao;
+    return float4(linear_shade, linear_shade, linear_shade, 1.0);
+}
+
+float4 debugHiZDepth(float2 uv, bool show_max) {
+    uint mip_width = 0;
+    uint mip_height = 0;
+    uint mip_levels = 0;
+    hiz_texture.GetDimensions(push.hiz_mip, mip_width, mip_height, mip_levels);
+
+    // Follow the Hi-Z UV-indexing contract (`floor(uv * mip_extent[k])`, never `pixel >> k`).
+    int2 hiz_coord = min(
+        int2(uv * float2(float(mip_width), float(mip_height))),
+        int2(int(mip_width) - 1, int(mip_height) - 1)
+    );
+    float2 bounds = hiz_texture.Load(int3(hiz_coord, int(push.hiz_mip)));
+    if (bounds.x > bounds.y) {
+        // Finite empty-sky sentinel `(clip_far + 1.0, clip_near - 1.0)`.
+        return float4(0.015, 0.032, 0.085, 1.0);
+    }
+
+    float depth_meters = show_max ? bounds.y : bounds.x;
+    float normalized = 0.0;
+    if (push.is_orthographic != 0) {
+        float linear_range = max(push.clip_far - push.clip_near, 1e-4);
+        normalized = saturate((depth_meters - push.clip_near) / linear_range);
+    } else {
+        float log_range = max(log2(push.clip_far / push.clip_near), 1e-4);
+        normalized = saturate(
+            log2(max(depth_meters, push.clip_near) / push.clip_near) / log_range
+        );
+    }
+    float brightness = 1.0 - normalized;
+    float linear_shade = brightness * brightness;
+    float3 tint = show_max ? float3(1.0, 0.88, 0.72) : float3(0.80, 0.95, 1.0);
+    return float4(tint * linear_shade, 1.0);
+}
+
 [shader("vertex")]
 VertexOutput vertexMain(uint vertex_id : SV_VertexID) {
     // Oversized clip-space triangle covering [-1, 1]^2 without a vertex buffer or diagonal seam.
@@ -92,8 +173,22 @@ VertexOutput vertexMain(uint vertex_id : SV_VertexID) {
 
 [shader("fragment")]
 float4 fragmentMain(VertexOutput input) : SV_Target {
-    float3 hdr = hdr_texture.Load(int3(int2(input.position.xy), 0)).rgb;
-    if (push.bypass != 0) {
+    int2 pixel = int2(input.position.xy);
+    if (push.debug_view == 4) {
+        return debugNormalRoughness(pixel, input.uv.x);
+    }
+    if (push.debug_view == 5) {
+        return debugAlbedoAO(pixel, input.uv.x);
+    }
+    if (push.debug_view == 6) {
+        return debugHiZDepth(input.uv, false);
+    }
+    if (push.debug_view == 7) {
+        return debugHiZDepth(input.uv, true);
+    }
+
+    float3 hdr = hdr_texture.Load(int3(pixel, 0)).rgb;
+    if (push.debug_view != 0) {
         return float4(hdr, 1.0);
     }
     if (push.bloom_intensity > 0.0) {

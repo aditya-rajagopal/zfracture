@@ -92,6 +92,9 @@ pub const PerspectiveCamera = struct {
         return .{
             .view_projection = self.viewProjectionMatrix(aspect_ratio),
             .camera_position = self.position,
+            .projection = .perspective,
+            .clip_near = self.clip_near,
+            .clip_far = self.clip_far,
         };
     }
 
@@ -223,6 +226,9 @@ pub const OrthographicCamera = struct {
         return .{
             .view_projection = self.viewProjectionMatrix(),
             .camera_position = self.position,
+            .projection = .orthographic,
+            .clip_near = self.clip_near,
+            .clip_far = self.clip_far,
         };
     }
 
@@ -358,4 +364,28 @@ test "PerspectiveCamera.fromTransform ignores non-uniform scale" {
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), right.length(), 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), up.length(), 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), forward.length(), 1e-5);
+}
+
+test "PerspectiveCamera and OrthographicCamera populate View3D projection metadata" {
+    const perspective = PerspectiveCamera.lookAt(
+        Vec3.init(0.0, 5.0, 10.0),
+        Vec3.zero,
+        Vec3.unit_y,
+        .{ .clip_near = 0.5, .clip_far = 80.0 },
+    );
+    const perspective_view = perspective.view3D(16.0 / 9.0);
+    try std.testing.expectEqual(Renderer.ProjectionKind.perspective, perspective_view.projection);
+    try std.testing.expectEqual(@as(f32, 0.5), perspective_view.clip_near);
+    try std.testing.expectEqual(@as(f32, 80.0), perspective_view.clip_far);
+
+    const ortho = OrthographicCamera.lookAt(
+        Vec3.init(0.0, 10.0, 10.0),
+        Vec3.zero,
+        Vec3.unit_y,
+        OrthographicCamera.Projection.symmetric(8.0, 8.0, -10.0, 40.0),
+    );
+    const ortho_view = ortho.view3D();
+    try std.testing.expectEqual(Renderer.ProjectionKind.orthographic, ortho_view.projection);
+    try std.testing.expectEqual(@as(f32, -10.0), ortho_view.clip_near);
+    try std.testing.expectEqual(@as(f32, 40.0), ortho_view.clip_far);
 }

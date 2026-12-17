@@ -44,6 +44,11 @@ const Self = @This();
 
 pub const frames_in_flight_max: u32 = 2;
 pub const depth_format: vk.Format = .d32_sfloat;
+// TODO(specular-gi): If metallic specular GI or screen-space reflections are added later,
+// compress world normals to octahedral fp16 `(oct_n.xy, roughness, ao)` and switch target 2 to
+// `(raw_albedo.rgb, metallic)` so metallic F0 survives into screen-space lighting.
+pub const normal_roughness_format: vk.Format = .r16g16b16a16_sfloat;
+pub const albedo_ao_format: vk.Format = .r8g8b8a8_srgb;
 
 const mesh_shader_bytes align(@alignOf(u32)) = @embedFile("mesh_shader").*;
 const push_constant_size_max: u32 = 128;
@@ -428,7 +433,7 @@ const MeshPipeline = struct {
             .min_depth_bounds = 0.0,
             .max_depth_bounds = 1.0,
         };
-        const color_blend_attachments = [_]vk.PipelineColorBlendAttachmentState{.{
+        const opaque_blend_attachment = vk.PipelineColorBlendAttachmentState{
             .blend_enable = .false,
             .src_color_blend_factor = .one,
             .dst_color_blend_factor = .zero,
@@ -437,7 +442,12 @@ const MeshPipeline = struct {
             .dst_alpha_blend_factor = .zero,
             .alpha_blend_op = .add,
             .color_write_mask = .{ .r = true, .g = true, .b = true, .a = true },
-        }};
+        };
+        const color_blend_attachments = [_]vk.PipelineColorBlendAttachmentState{
+            opaque_blend_attachment,
+            opaque_blend_attachment,
+            opaque_blend_attachment,
+        };
         const color_blend_state = vk.PipelineColorBlendStateCreateInfo{
             .logic_op_enable = .false,
             .logic_op = .copy,
@@ -450,7 +460,11 @@ const MeshPipeline = struct {
             .dynamic_state_count = dynamic_states.len,
             .p_dynamic_states = &dynamic_states,
         };
-        const color_attachment_formats = [_]vk.Format{color_format};
+        const color_attachment_formats = [_]vk.Format{
+            color_format,
+            normal_roughness_format,
+            albedo_ao_format,
+        };
         const rendering_info = vk.PipelineRenderingCreateInfo{
             .view_mask = 0,
             .color_attachment_count = color_attachment_formats.len,
@@ -548,6 +562,8 @@ comptime {
 
 pipeline: MeshPipeline,
 depth_image: GPUImage,
+normal_roughness_image: GPUImage,
+albedo_ao_image: GPUImage,
 material_sampler: MaterialSampler,
 white_srgb: GPUImage,
 white_unorm: GPUImage,
@@ -605,6 +621,12 @@ pub fn init(
 
     var depth_image = try createDepthImage(device, extent);
     errdefer depth_image.deinit(device);
+
+    var normal_roughness_image = try createNormalRoughnessImage(device, extent);
+    errdefer normal_roughness_image.deinit(device);
+
+    var albedo_ao_image = try createAlbedoAOImage(device, extent);
+    errdefer albedo_ao_image.deinit(device);
 
     var material_sampler = try MaterialSampler.init(device);
     errdefer material_sampler.deinit(device);
@@ -717,6 +739,8 @@ pub fn init(
     errdefer gpa.free(scratch_shadow_batches);
 
     depth_image.logSummary("3D depth buffer");
+    normal_roughness_image.logSummary("3D G-Buffer normal/roughness");
+    albedo_ao_image.logSummary("3D G-Buffer albedo/AO");
     vertex_buffer.logSummary("3D vertex mega-buffer");
     index_buffer.logSummary("3D index mega-buffer");
     frame_buffers[0].instance_buffer.logSummary("Per-frame 3D instance SSBO");
@@ -725,6 +749,8 @@ pub fn init(
     return .{
         .pipeline = pipeline,
         .depth_image = depth_image,
+        .normal_roughness_image = normal_roughness_image,
+        .albedo_ao_image = albedo_ao_image,
         .material_sampler = material_sampler,
         .white_srgb = white_srgb,
         .white_unorm = white_unorm,
@@ -754,6 +780,8 @@ pub fn init(
 pub fn deinit(self: *Self, gpa: std.mem.Allocator, device: *const Device) void {
     assert(self.pipeline.handle != .null);
     assert(self.depth_image.image != .null);
+    assert(self.normal_roughness_image.image != .null);
+    assert(self.albedo_ao_image.image != .null);
 
     gpa.free(self.scratch_shadow_batches);
     gpa.free(self.scratch_batches);
@@ -776,6 +804,8 @@ pub fn deinit(self: *Self, gpa: std.mem.Allocator, device: *const Device) void {
     self.white_unorm.deinit(device);
     self.white_srgb.deinit(device);
     self.material_sampler.deinit(device);
+    self.albedo_ao_image.deinit(device);
+    self.normal_roughness_image.deinit(device);
     self.depth_image.deinit(device);
     self.pipeline.deinit(device);
     self.* = undefined;
@@ -789,12 +819,28 @@ pub fn onSwapchainRecreated(
     assert(extent.width > 0);
     assert(extent.height > 0);
 
-    if (extent.width != self.depth_image.width or extent.height != self.depth_image.height) {
-        const replacement_depth = try createDepthImage(device, extent);
-        self.depth_image.deinit(device);
-        self.depth_image = replacement_depth;
-        self.depth_image.logSummary("3D depth buffer");
+    if (extent.width == self.depth_image.width and extent.height == self.depth_image.height) {
+        return;
     }
+
+    var replacement_depth = try createDepthImage(device, extent);
+    errdefer replacement_depth.deinit(device);
+
+    var replacement_normal_roughness = try createNormalRoughnessImage(device, extent);
+    errdefer replacement_normal_roughness.deinit(device);
+
+    const replacement_albedo_ao = try createAlbedoAOImage(device, extent);
+
+    self.albedo_ao_image.deinit(device);
+    self.normal_roughness_image.deinit(device);
+    self.depth_image.deinit(device);
+    self.depth_image = replacement_depth;
+    self.normal_roughness_image = replacement_normal_roughness;
+    self.albedo_ao_image = replacement_albedo_ao;
+
+    self.depth_image.logSummary("3D depth buffer");
+    self.normal_roughness_image.logSummary("3D G-Buffer normal/roughness");
+    self.albedo_ao_image.logSummary("3D G-Buffer albedo/AO");
 }
 
 pub fn beginFrame(
@@ -1373,8 +1419,11 @@ pub fn modelPrimitiveCount(self: *const Self, model: ModelHandle) u32 {
 }
 
 /// Uploads per-frame uniforms & batched instances into `frame_index`'s host buffers, runs the
-/// directional depth-only shadow pass via `shadow_map`, and records the 3D HDR Dynamic Rendering
-/// pass (`load_op = .clear` color + depth). Leaves `color_image` in `.color_attachment_optimal`.
+/// directional depth-only shadow pass via `shadow_map`, and records the 3D MRT HDR Dynamic
+/// Rendering pass (`load_op = .clear`, `store_op = .store` on HDR color, G-Buffer targets, and
+/// depth). Leaves `color_image` in `.color_attachment_optimal`, `depth_image` in
+/// `.depth_stencil_attachment_optimal`, and transitions `normal_roughness_image` and
+/// `albedo_ao_image` to `.shader_read_only_optimal` for `gbuffer_read_stage`.
 pub fn recordMeshPass(
     self: *Self,
     device: *const Device,
@@ -1384,6 +1433,8 @@ pub fn recordMeshPass(
     color_image: vk.Image,
     color_view: vk.ImageView,
     color_prior_read_stage: vk.PipelineStageFlags2,
+    gbuffer_read_stage: vk.PipelineStageFlags2,
+    depth_prior_read_stage: vk.PipelineStageFlags2,
     extent: vk.Extent2D,
     frame_index: u32,
     clear_color_linear: [4]f32,
@@ -1394,11 +1445,17 @@ pub fn recordMeshPass(
     assert(color_image != .null);
     assert(color_view != .null);
     assert(color_prior_read_stage.toInt() != 0);
+    assert(gbuffer_read_stage.toInt() != 0);
+    assert(depth_prior_read_stage.toInt() != 0);
     assert(extent.width > 0);
     assert(extent.height > 0);
     assert(frame_index < frames_in_flight_max);
     assert(self.depth_image.width == extent.width);
     assert(self.depth_image.height == extent.height);
+    assert(self.normal_roughness_image.width == extent.width);
+    assert(self.normal_roughness_image.height == extent.height);
+    assert(self.albedo_ao_image.width == extent.width);
+    assert(self.albedo_ao_image.height == extent.height);
 
     const frame = &self.frame_buffers[@as(usize, frame_index)];
     const uniform_slice = frame.uniform_buffer.mappedSlice(FrameUniforms, 1);
@@ -1464,12 +1521,32 @@ pub fn recordMeshPass(
 
     const vk_device = device.vk_device;
 
-    // Serialize the shared HDR color target against the prior frame's post-process reads and the
-    // shared depth image against the prior frame's depth tests; `old_layout = .undefined` lets
-    // TBDR GPUs discard previous contents cleanly before clearing.
+    // Serialize the shared HDR, MRT G-Buffer, and depth targets against the prior frame's reads
+    // (post-process, Hi-Z compute, future GI) and depth tests; `old_layout = .undefined` lets TBDR
+    // GPUs discard previous contents cleanly before clearing.
+    const depth_source_stage = (vk.PipelineStageFlags2{
+        .early_fragment_tests = true,
+        .late_fragment_tests = true,
+    }).merge(depth_prior_read_stage);
     const pre_render_barriers = [_]vk.ImageMemoryBarrier2{
         makeColorImageBarrier(color_image, .{
             .source_stage_mask = color_prior_read_stage,
+            .source_access_mask = .{},
+            .target_stage_mask = .{ .color_attachment_output = true },
+            .target_access_mask = .{ .color_attachment_write = true },
+            .old_layout = .undefined,
+            .new_layout = .color_attachment_optimal,
+        }),
+        makeColorImageBarrier(self.normal_roughness_image.image, .{
+            .source_stage_mask = gbuffer_read_stage,
+            .source_access_mask = .{},
+            .target_stage_mask = .{ .color_attachment_output = true },
+            .target_access_mask = .{ .color_attachment_write = true },
+            .old_layout = .undefined,
+            .new_layout = .color_attachment_optimal,
+        }),
+        makeColorImageBarrier(self.albedo_ao_image.image, .{
+            .source_stage_mask = gbuffer_read_stage,
             .source_access_mask = .{},
             .target_stage_mask = .{ .color_attachment_output = true },
             .target_access_mask = .{ .color_attachment_write = true },
@@ -1480,7 +1557,7 @@ pub fn recordMeshPass(
             self.depth_image.image,
             .{ .aspect_mask = .{ .depth = true }, .base_mip_level = 0, .level_count = 1 },
             .{
-                .source_stage_mask = .{ .early_fragment_tests = true, .late_fragment_tests = true },
+                .source_stage_mask = depth_source_stage,
                 .source_access_mask = .{ .depth_stencil_attachment_write = true },
                 .target_stage_mask = .{ .early_fragment_tests = true, .late_fragment_tests = true },
                 .target_access_mask = .{
@@ -1497,16 +1574,39 @@ pub fn recordMeshPass(
         .p_image_memory_barriers = &pre_render_barriers,
     });
 
-    const color_attachments = [_]vk.RenderingAttachmentInfo{.{
-        .image_view = color_view,
-        .image_layout = .color_attachment_optimal,
-        .resolve_mode = .{},
-        .resolve_image_view = .null,
-        .resolve_image_layout = .undefined,
-        .load_op = .clear,
-        .store_op = .store,
-        .clear_value = .{ .color = .{ .float_32 = clear_color_linear } },
-    }};
+    const color_attachments = [_]vk.RenderingAttachmentInfo{
+        .{
+            .image_view = color_view,
+            .image_layout = .color_attachment_optimal,
+            .resolve_mode = .{},
+            .resolve_image_view = .null,
+            .resolve_image_layout = .undefined,
+            .load_op = .clear,
+            .store_op = .store,
+            .clear_value = .{ .color = .{ .float_32 = clear_color_linear } },
+        },
+        .{
+            .image_view = self.normal_roughness_image.view,
+            .image_layout = .color_attachment_optimal,
+            .resolve_mode = .{},
+            .resolve_image_view = .null,
+            .resolve_image_layout = .undefined,
+            .load_op = .clear,
+            .store_op = .store,
+            // Zero world normal unambiguously marks sky pixels for downstream GI passes.
+            .clear_value = .{ .color = .{ .float_32 = .{ 0.0, 0.0, 0.0, 0.0 } } },
+        },
+        .{
+            .image_view = self.albedo_ao_image.view,
+            .image_layout = .color_attachment_optimal,
+            .resolve_mode = .{},
+            .resolve_image_view = .null,
+            .resolve_image_layout = .undefined,
+            .load_op = .clear,
+            .store_op = .store,
+            .clear_value = .{ .color = .{ .float_32 = .{ 0.0, 0.0, 0.0, 1.0 } } },
+        },
+    };
     const depth_attachment = vk.RenderingAttachmentInfo{
         .image_view = self.depth_image.view,
         .image_layout = .depth_stencil_attachment_optimal,
@@ -1514,7 +1614,8 @@ pub fn recordMeshPass(
         .resolve_image_view = .null,
         .resolve_image_layout = .undefined,
         .load_op = .clear,
-        .store_op = .dont_care,
+        // Store depth to memory so the downstream Hi-Z compute pyramid can read it.
+        .store_op = .store,
         .clear_value = .{ .depth_stencil = .{ .depth = 1.0, .stencil = 0 } },
     };
     vk_device.cmdBeginRendering(command_buffer, &.{
@@ -1738,6 +1839,31 @@ pub fn recordMeshPass(
 
     vk_device.cmdEndRendering(command_buffer);
 
+    // Publish Scene3D's G-Buffer targets for downstream shader reads so consumers (such as GI)
+    // never depend on unrelated passes to transition these images.
+    const post_gbuffer_barriers = [_]vk.ImageMemoryBarrier2{
+        makeColorImageBarrier(self.normal_roughness_image.image, .{
+            .source_stage_mask = .{ .color_attachment_output = true },
+            .source_access_mask = .{ .color_attachment_write = true },
+            .target_stage_mask = gbuffer_read_stage,
+            .target_access_mask = .{ .shader_sampled_read = true },
+            .old_layout = .color_attachment_optimal,
+            .new_layout = .shader_read_only_optimal,
+        }),
+        makeColorImageBarrier(self.albedo_ao_image.image, .{
+            .source_stage_mask = .{ .color_attachment_output = true },
+            .source_access_mask = .{ .color_attachment_write = true },
+            .target_stage_mask = gbuffer_read_stage,
+            .target_access_mask = .{ .shader_sampled_read = true },
+            .old_layout = .color_attachment_optimal,
+            .new_layout = .shader_read_only_optimal,
+        }),
+    };
+    vk_device.cmdPipelineBarrier2(command_buffer, &.{
+        .image_memory_barrier_count = post_gbuffer_barriers.len,
+        .p_image_memory_barriers = &post_gbuffer_barriers,
+    });
+
     return .{
         .instance_count = batch_result.instance_count,
         .draw_call_count = batch_result.batch_count,
@@ -1953,8 +2079,37 @@ fn createDepthImage(device: *const Device, extent: vk.Extent2D) GPUImage.InitErr
         .height = extent.height,
         .mip_levels = 1,
         .format = depth_format,
-        .usage = .{ .depth_stencil_attachment = true },
+        .usage = .{ .depth_stencil_attachment = true, .sampled = true },
         .aspect_mask = .{ .depth = true },
+    });
+}
+
+fn createNormalRoughnessImage(
+    device: *const Device,
+    extent: vk.Extent2D,
+) GPUImage.InitError!GPUImage {
+    assert(extent.width > 0);
+    assert(extent.height > 0);
+    return GPUImage.init(device, .{
+        .width = extent.width,
+        .height = extent.height,
+        .mip_levels = 1,
+        .format = normal_roughness_format,
+        .usage = .{ .color_attachment = true, .sampled = true },
+        .aspect_mask = .{ .color = true },
+    });
+}
+
+fn createAlbedoAOImage(device: *const Device, extent: vk.Extent2D) GPUImage.InitError!GPUImage {
+    assert(extent.width > 0);
+    assert(extent.height > 0);
+    return GPUImage.init(device, .{
+        .width = extent.width,
+        .height = extent.height,
+        .mip_levels = 1,
+        .format = albedo_ao_format,
+        .usage = .{ .color_attachment = true, .sampled = true },
+        .aspect_mask = .{ .color = true },
     });
 }
 

@@ -4,7 +4,9 @@ const vk = @import("vulkan");
 
 const Renderer = @import("../renderer.zig");
 const Bloom3D = Renderer.Bloom3D;
+const DebugView = Renderer.DebugView;
 const PostProcess3D = Renderer.PostProcess3D;
+const ProjectionKind = Renderer.ProjectionKind;
 
 const Device = @import("device.zig");
 const resources = @import("resources.zig");
@@ -25,6 +27,21 @@ pub const hdr_format: vk.Format = .r16g16b16a16_sfloat;
 /// Last GPU stage that reads `hdr_image` before the next frame overwrites it. Passed to the 3D
 /// scene pass so its pre-render WAR barrier stays decoupled from post-process implementation.
 pub const hdr_last_read_stage: vk.PipelineStageFlags2 = .{ .fragment_shader = true };
+/// Fragment stage at which post-pass debug inspection reads the MRT G-Buffer and Hi-Z pyramid.
+pub const gbuffer_read_stage: vk.PipelineStageFlags2 = .{ .fragment_shader = true };
+pub const hiz_read_stage: vk.PipelineStageFlags2 = .{ .fragment_shader = true };
+
+pub const DebugInspectInputs = struct {
+    debug_view: DebugView,
+    hiz_mip: u32,
+    projection: ProjectionKind,
+    clip_near: f32,
+    clip_far: f32,
+    hiz_view: vk.ImageView,
+    hiz_mip_count: u32,
+    normal_roughness_view: vk.ImageView,
+    albedo_ao_view: vk.ImageView,
+};
 
 pub const InitError =
     GPUImage.InitError ||
@@ -54,7 +71,11 @@ const ToneMapPushConstants = extern struct {
     offset: [3]f32,
     power: [3]f32,
     bloom_intensity: f32,
-    bypass: u32,
+    debug_view: u32,
+    hiz_mip: u32,
+    clip_near: f32,
+    clip_far: f32,
+    is_orthographic: u32,
 };
 
 /// Single mipmapped `r16g16b16a16_sfloat` pyramid starting at half resolution, with per-mip
@@ -464,6 +485,24 @@ const ToneMapPipeline = struct {
                 .descriptor_count = 1,
                 .stage_flags = .{ .fragment = true },
             },
+            .{
+                .binding = 3,
+                .descriptor_type = .sampled_image,
+                .descriptor_count = 1,
+                .stage_flags = .{ .fragment = true },
+            },
+            .{
+                .binding = 4,
+                .descriptor_type = .sampled_image,
+                .descriptor_count = 1,
+                .stage_flags = .{ .fragment = true },
+            },
+            .{
+                .binding = 5,
+                .descriptor_type = .sampled_image,
+                .descriptor_count = 1,
+                .stage_flags = .{ .fragment = true },
+            },
         };
         const descriptor_set_layout = try vk_device.createDescriptorSetLayout(logical_device, &.{
             .flags = .{ .push_descriptor = true },
@@ -630,14 +669,18 @@ comptime {
     assert(@sizeOf(BloomPushConstants) <= push_constant_size_max);
     assert(@sizeOf(BloomPushConstants) % 4 == 0);
 
-    assert(@sizeOf(ToneMapPushConstants) == 52);
+    assert(@sizeOf(ToneMapPushConstants) == 68);
     assert(@offsetOf(ToneMapPushConstants, "exposure_scale") == 0);
     assert(@offsetOf(ToneMapPushConstants, "saturation") == 4);
     assert(@offsetOf(ToneMapPushConstants, "slope") == 8);
     assert(@offsetOf(ToneMapPushConstants, "offset") == 20);
     assert(@offsetOf(ToneMapPushConstants, "power") == 32);
     assert(@offsetOf(ToneMapPushConstants, "bloom_intensity") == 44);
-    assert(@offsetOf(ToneMapPushConstants, "bypass") == 48);
+    assert(@offsetOf(ToneMapPushConstants, "debug_view") == 48);
+    assert(@offsetOf(ToneMapPushConstants, "hiz_mip") == 52);
+    assert(@offsetOf(ToneMapPushConstants, "clip_near") == 56);
+    assert(@offsetOf(ToneMapPushConstants, "clip_far") == 60);
+    assert(@offsetOf(ToneMapPushConstants, "is_orthographic") == 64);
     assert(@sizeOf(ToneMapPushConstants) <= push_constant_size_max);
     assert(@sizeOf(ToneMapPushConstants) % 4 == 0);
 }
@@ -724,10 +767,72 @@ pub fn onSwapchainRecreated(
     }
 }
 
-/// Runs optional 5-mip dual-filter HDR bloom on `hdr_image`, transitions `swapchain_image` into
-/// `.color_attachment_optimal`, and runs the fullscreen AgX tone-map pass. Leaves
-/// `swapchain_image` in `.color_attachment_optimal` for an optional 2D HUD overlay pass.
-pub fn recordPostProcessPass(
+/// Runs optional 5-mip dual-filter HDR bloom on `hdr_image` (no swapchain dependency) and
+/// transitions `hdr_image` plus bloom mip 0 (when active) into `.shader_read_only_optimal` for
+/// the subsequent `recordToneMapPass`. Returns whether bloom ran.
+pub fn recordOffscreenBloomPass(
+    self: *const Self,
+    device: *const Device,
+    command_buffer: vk.CommandBuffer,
+    extent: vk.Extent2D,
+    post_process: PostProcess3D,
+    debug_view: DebugView,
+) bool {
+    assert(self.hdr_image.image != .null);
+    assert(self.hdr_image.view != .null);
+    assert(self.bloom_chain.image.image != .null);
+    assert(self.linear_clamp_sampler.handle != .null);
+    assert(self.bloom_pipelines.downsample != .null);
+    assert(extent.width == self.hdr_image.width);
+    assert(extent.height == self.hdr_image.height);
+
+    const vk_device = device.vk_device;
+    const run_bloom = debug_view == .lit and post_process.bloom.intensity > 0.0;
+
+    if (run_bloom) {
+        self.recordBloomPasses(device, command_buffer, extent, post_process.bloom);
+
+        // Publish final bloom mip 0 writes for `recordToneMapPass` fragment sampling.
+        const bloom_to_read = [_]vk.ImageMemoryBarrier2{makeImageBarrier(
+            self.bloom_chain.image.image,
+            .{ .aspect_mask = .{ .color = true }, .base_mip_level = 0, .level_count = 1 },
+            .{
+                .source_stage_mask = .{ .color_attachment_output = true },
+                .source_access_mask = .{ .color_attachment_write = true },
+                .target_stage_mask = .{ .fragment_shader = true },
+                .target_access_mask = .{ .shader_sampled_read = true },
+                .old_layout = .color_attachment_optimal,
+                .new_layout = .shader_read_only_optimal,
+            },
+        )};
+        vk_device.cmdPipelineBarrier2(command_buffer, &.{
+            .image_memory_barrier_count = bloom_to_read.len,
+            .p_image_memory_barriers = &bloom_to_read,
+        });
+    } else {
+        // Skip all bloom passes; publish `hdr_image` writes for `recordToneMapPass`.
+        const hdr_to_read = [_]vk.ImageMemoryBarrier2{makeColorImageBarrier(self.hdr_image.image, .{
+            .source_stage_mask = .{ .color_attachment_output = true },
+            .source_access_mask = .{ .color_attachment_write = true },
+            .target_stage_mask = .{ .fragment_shader = true },
+            .target_access_mask = .{ .shader_sampled_read = true },
+            .old_layout = .color_attachment_optimal,
+            .new_layout = .shader_read_only_optimal,
+        })};
+        vk_device.cmdPipelineBarrier2(command_buffer, &.{
+            .image_memory_barrier_count = hdr_to_read.len,
+            .p_image_memory_barriers = &hdr_to_read,
+        });
+    }
+
+    return run_bloom;
+}
+
+/// Transitions `swapchain_image` into `.color_attachment_optimal` and runs the fullscreen AgX
+/// tone-map / debug-inspection pass reading `hdr_image`, optional bloom mip 0, G-Buffer, and Hi-Z
+/// prepared by `recordOffscreenBloomPass`. Leaves `swapchain_image` in `.color_attachment_optimal`
+/// for an optional 2D HUD overlay pass.
+pub fn recordToneMapPass(
     self: *const Self,
     device: *const Device,
     command_buffer: vk.CommandBuffer,
@@ -735,77 +840,46 @@ pub fn recordPostProcessPass(
     swapchain_view: vk.ImageView,
     extent: vk.Extent2D,
     post_process: PostProcess3D,
-    bypass_tonemap: bool,
+    bloom_enabled: bool,
+    debug_inspect: DebugInspectInputs,
 ) void {
     assert(self.hdr_image.image != .null);
     assert(self.hdr_image.view != .null);
     assert(self.bloom_chain.image.image != .null);
     assert(self.linear_clamp_sampler.handle != .null);
-    assert(self.bloom_pipelines.downsample != .null);
     assert(self.tonemap_pipeline.handle != .null);
     assert(swapchain_image != .null);
     assert(swapchain_view != .null);
     assert(extent.width == self.hdr_image.width);
     assert(extent.height == self.hdr_image.height);
+    assert(debug_inspect.hiz_view != .null);
+    assert(debug_inspect.hiz_mip_count >= 1);
+    assert(debug_inspect.normal_roughness_view != .null);
+    assert(debug_inspect.albedo_ao_view != .null);
+    assert(std.math.isFinite(debug_inspect.clip_near));
+    assert(std.math.isFinite(debug_inspect.clip_far));
+    if (debug_inspect.projection == .perspective) {
+        assert(debug_inspect.clip_near > 0.0);
+    }
+    assert(debug_inspect.clip_far > debug_inspect.clip_near);
+    const expected_bloom = debug_inspect.debug_view == .lit and post_process.bloom.intensity > 0.0;
+    assert(bloom_enabled == expected_bloom);
 
     const vk_device = device.vk_device;
-    const run_bloom = !bypass_tonemap and post_process.bloom.intensity > 0.0;
+    const run_bloom = bloom_enabled;
 
-    if (run_bloom) {
-        self.recordBloomPasses(device, command_buffer, extent, post_process.bloom);
-
-        // Flush final bloom mip 0 writes and acquire the swapchain layout in one barrier.
-        const pre_tonemap_barriers = [_]vk.ImageMemoryBarrier2{
-            makeImageBarrier(
-                self.bloom_chain.image.image,
-                .{ .aspect_mask = .{ .color = true }, .base_mip_level = 0, .level_count = 1 },
-                .{
-                    .source_stage_mask = .{ .color_attachment_output = true },
-                    .source_access_mask = .{ .color_attachment_write = true },
-                    .target_stage_mask = .{ .fragment_shader = true },
-                    .target_access_mask = .{ .shader_sampled_read = true },
-                    .old_layout = .color_attachment_optimal,
-                    .new_layout = .shader_read_only_optimal,
-                },
-            ),
-            makeColorImageBarrier(swapchain_image, .{
-                .source_stage_mask = .{ .color_attachment_output = true },
-                .source_access_mask = .{},
-                .target_stage_mask = .{ .color_attachment_output = true },
-                .target_access_mask = .{ .color_attachment_write = true },
-                .old_layout = .undefined,
-                .new_layout = .color_attachment_optimal,
-            }),
-        };
-        vk_device.cmdPipelineBarrier2(command_buffer, &.{
-            .image_memory_barrier_count = pre_tonemap_barriers.len,
-            .p_image_memory_barriers = &pre_tonemap_barriers,
-        });
-    } else {
-        // Skip all bloom passes; flush HDR writes for fragment reading and transition swapchain.
-        const pre_tonemap_barriers = [_]vk.ImageMemoryBarrier2{
-            makeColorImageBarrier(self.hdr_image.image, .{
-                .source_stage_mask = .{ .color_attachment_output = true },
-                .source_access_mask = .{ .color_attachment_write = true },
-                .target_stage_mask = .{ .fragment_shader = true },
-                .target_access_mask = .{ .shader_sampled_read = true },
-                .old_layout = .color_attachment_optimal,
-                .new_layout = .shader_read_only_optimal,
-            }),
-            makeColorImageBarrier(swapchain_image, .{
-                .source_stage_mask = .{ .color_attachment_output = true },
-                .source_access_mask = .{},
-                .target_stage_mask = .{ .color_attachment_output = true },
-                .target_access_mask = .{ .color_attachment_write = true },
-                .old_layout = .undefined,
-                .new_layout = .color_attachment_optimal,
-            }),
-        };
-        vk_device.cmdPipelineBarrier2(command_buffer, &.{
-            .image_memory_barrier_count = pre_tonemap_barriers.len,
-            .p_image_memory_barriers = &pre_tonemap_barriers,
-        });
-    }
+    const swapchain_to_color = [_]vk.ImageMemoryBarrier2{makeColorImageBarrier(swapchain_image, .{
+        .source_stage_mask = .{ .color_attachment_output = true },
+        .source_access_mask = .{},
+        .target_stage_mask = .{ .color_attachment_output = true },
+        .target_access_mask = .{ .color_attachment_write = true },
+        .old_layout = .undefined,
+        .new_layout = .color_attachment_optimal,
+    })};
+    vk_device.cmdPipelineBarrier2(command_buffer, &.{
+        .image_memory_barrier_count = swapchain_to_color.len,
+        .p_image_memory_barriers = &swapchain_to_color,
+    });
 
     // Fullscreen triangle overwrites every pixel, so `.dont_care` avoids an unnecessary clear.
     const color_attachments = [_]vk.RenderingAttachmentInfo{.{
@@ -865,6 +939,21 @@ pub fn recordPostProcessPass(
         .image_view = .null,
         .image_layout = .undefined,
     }};
+    const hiz_image_infos = [_]vk.DescriptorImageInfo{.{
+        .sampler = .null,
+        .image_view = debug_inspect.hiz_view,
+        .image_layout = .shader_read_only_optimal,
+    }};
+    const normal_roughness_infos = [_]vk.DescriptorImageInfo{.{
+        .sampler = .null,
+        .image_view = debug_inspect.normal_roughness_view,
+        .image_layout = .shader_read_only_optimal,
+    }};
+    const albedo_ao_infos = [_]vk.DescriptorImageInfo{.{
+        .sampler = .null,
+        .image_view = debug_inspect.albedo_ao_view,
+        .image_layout = .shader_read_only_optimal,
+    }};
     vk_device.cmdPushDescriptorSet(
         command_buffer,
         .graphics,
@@ -895,6 +984,30 @@ pub fn recordPostProcessPass(
                 .descriptor_type = .sampler,
                 .p_image_info = &sampler_infos,
             },
+            .{
+                .dst_set = .null,
+                .dst_binding = 3,
+                .dst_array_element = 0,
+                .descriptor_count = 1,
+                .descriptor_type = .sampled_image,
+                .p_image_info = &hiz_image_infos,
+            },
+            .{
+                .dst_set = .null,
+                .dst_binding = 4,
+                .dst_array_element = 0,
+                .descriptor_count = 1,
+                .descriptor_type = .sampled_image,
+                .p_image_info = &normal_roughness_infos,
+            },
+            .{
+                .dst_set = .null,
+                .dst_binding = 5,
+                .dst_array_element = 0,
+                .descriptor_count = 1,
+                .descriptor_type = .sampled_image,
+                .p_image_info = &albedo_ao_infos,
+            },
         },
     );
 
@@ -902,6 +1015,7 @@ pub fn recordPostProcessPass(
     assert(std.math.isFinite(exposure_scale));
     assert(exposure_scale > 0.0);
 
+    const clamped_hiz_mip = @min(debug_inspect.hiz_mip, debug_inspect.hiz_mip_count - 1);
     const push_constants: ToneMapPushConstants = .{
         .exposure_scale = exposure_scale,
         .saturation = post_process.look.saturation,
@@ -909,7 +1023,11 @@ pub fn recordPostProcessPass(
         .offset = post_process.look.offset.toArray(),
         .power = post_process.look.power.toArray(),
         .bloom_intensity = if (run_bloom) post_process.bloom.intensity else 0.0,
-        .bypass = @intFromBool(bypass_tonemap),
+        .debug_view = @backingInt(debug_inspect.debug_view),
+        .hiz_mip = clamped_hiz_mip,
+        .clip_near = debug_inspect.clip_near,
+        .clip_far = debug_inspect.clip_far,
+        .is_orthographic = @intFromBool(debug_inspect.projection == .orthographic),
     };
     vk_device.cmdPushConstants(
         command_buffer,
