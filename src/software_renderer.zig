@@ -23,6 +23,7 @@ platform: ?*Platform,
 front_face_winding_order: @FieldType(Config, "front_face_winding_order") = .clockwise,
 cull_mode: @FieldType(Config, "cull_mode") = .back,
 textures: [128]Bitmap,
+texture_states: [128]TextureSlotState,
 head: u8 = 1,
 prepared_commands: PreparedCommandBuffer,
 command_buffer: Renderer.CommandBuffer,
@@ -30,6 +31,12 @@ workers: TileWorkers = .{},
 draw_count_max: u32 = 0,
 last_frame_stats: Renderer.DrawStats = .{},
 frame_dropped_quad_count: u32 = 0,
+
+const TextureSlotState = enum(u8) {
+    empty,
+    owned,
+    placeholder,
+};
 
 const render_tile_size: u64 = 64;
 
@@ -247,6 +254,8 @@ pub fn init(
     self.front_face_winding_order = config.front_face_winding_order;
     self.cull_mode = config.cull_mode;
     self.textures = @splat(.{ .width = 1, .height = 1, .pixels = missing_pixels });
+    self.texture_states = @splat(.empty);
+    self.texture_states[0] = .owned;
     self.head = 1;
     if (config.workers) |workers| {
         const cols = @divFloor(
@@ -271,8 +280,12 @@ pub fn deinit(self: *Self, gpa: std.mem.Allocator) void {
     gpa.free(self.prepared_commands.headers);
     gpa.free(self.prepared_commands.data);
     gpa.free(self.prepared_commands.tile_bounds);
-    for (self.textures[0..self.head]) |texture| {
-        gpa.free(texture.pixels);
+    for (self.textures[0..self.head], self.texture_states[0..self.head]) |texture, state| {
+        switch (state) {
+            .owned => gpa.free(texture.pixels),
+            .placeholder => {},
+            .empty => unreachable,
+        }
     }
 }
 
@@ -286,9 +299,8 @@ pub fn textureSizePremultipliedSRGB(
     self: *const Self,
     texture: Renderer.TexturePremultipliedSRGB,
 ) ?Renderer.TextureSize {
-    const index: u32 = @backingInt(texture);
-    if (texture == .missing_texture or index >= self.head) return null;
-    const bitmap = self.textures[index];
+    if (self.isFallbackTexture(texture)) return null;
+    const bitmap = self.textures[@backingInt(texture)];
     assert(bitmap.width > 0);
     assert(bitmap.height > 0);
     return .{ .width = bitmap.width, .height = bitmap.height };
@@ -384,6 +396,82 @@ pub fn loadTextureLinear(
     _ = file_path;
     _ = options;
     @compileError("loadTextureLinear is not implemented in SoftwareRenderer");
+}
+
+pub fn replaceTextureSRGB(
+    self: *Self,
+    handle: Renderer.TextureSRGB,
+    width: u32,
+    height: u32,
+    rgba_bytes: []const u8,
+    label: []const u8,
+    options: Renderer.TextureUploadOptions,
+) error{}!void {
+    _ = self;
+    _ = handle;
+    _ = width;
+    _ = height;
+    _ = rgba_bytes;
+    _ = label;
+    _ = options;
+    @compileError("replaceTextureSRGB is not implemented in SoftwareRenderer");
+}
+
+pub fn replaceTextureLinear(
+    self: *Self,
+    handle: Renderer.TextureLinear,
+    width: u32,
+    height: u32,
+    rgba_bytes: []const u8,
+    label: []const u8,
+    options: Renderer.TextureUploadOptions,
+) error{}!void {
+    _ = self;
+    _ = handle;
+    _ = width;
+    _ = height;
+    _ = rgba_bytes;
+    _ = label;
+    _ = options;
+    @compileError("replaceTextureLinear is not implemented in SoftwareRenderer");
+}
+
+pub fn reloadTextureSRGB(
+    self: *Self,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    scratch_arena: std.mem.Allocator,
+    handle: Renderer.TextureSRGB,
+    file_path: []const u8,
+    options: Renderer.TextureUploadOptions,
+) error{}!void {
+    _ = self;
+    _ = io;
+    _ = gpa;
+    _ = scratch_arena;
+    _ = handle;
+    _ = file_path;
+    _ = options;
+    @compileError("reloadTextureSRGB is not implemented in SoftwareRenderer");
+}
+
+pub fn reloadTextureLinear(
+    self: *Self,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    scratch_arena: std.mem.Allocator,
+    handle: Renderer.TextureLinear,
+    file_path: []const u8,
+    options: Renderer.TextureUploadOptions,
+) error{}!void {
+    _ = self;
+    _ = io;
+    _ = gpa;
+    _ = scratch_arena;
+    _ = handle;
+    _ = file_path;
+    _ = options;
+    @compileError("reloadTextureLinear is not implemented in SoftwareRenderer");
 }
 
 pub fn createMesh(
@@ -994,10 +1082,15 @@ fn renderCommands(self: *Self, arena: std.mem.Allocator, command_buffer: *Render
     }
 }
 
-fn textureAt(self: *const Self, texture: Renderer.TexturePremultipliedSRGB) Bitmap {
+fn isFallbackTexture(self: *const Self, texture: Renderer.TexturePremultipliedSRGB) bool {
     const index: u32 = @backingInt(texture);
-    if (index >= self.head) return self.textures[0];
-    return self.textures[index];
+    if (texture == .missing_texture or index >= self.head) return true;
+    return self.texture_states[index] != .owned;
+}
+
+fn textureAt(self: *const Self, texture: Renderer.TexturePremultipliedSRGB) Bitmap {
+    if (self.isFallbackTexture(texture)) return self.textures[0];
+    return self.textures[@backingInt(texture)];
 }
 
 fn textureView(
@@ -1007,7 +1100,7 @@ fn textureView(
 ) ?TextureView {
     const bitmap = self.textureAt(texture);
     const rect = source_rect orelse return .full(bitmap);
-    if (texture == .missing_texture or @backingInt(texture) >= self.head) return .full(bitmap);
+    if (self.isFallbackTexture(texture)) return .full(bitmap);
     if (rect.x < 0 or rect.y < 0 or rect.width <= 0 or rect.height <= 0) return null;
     if (rect.right() > bitmap.width or rect.bottom() > bitmap.height) return null;
 
@@ -1040,13 +1133,30 @@ pub fn createTexturePremultipliedSRGB(
 
     const copied_pixels = try gpa.dupe(u32, bitmap.pixels[0..pixel_count]);
     const slot_index = self.head;
+    assert(self.texture_states[slot_index] == .empty);
     self.textures[slot_index] = .{
         .width = bitmap.width,
         .height = bitmap.height,
         .pixels = copied_pixels,
     };
+    self.texture_states[slot_index] = .owned;
     self.head += 1;
 
+    const handle: Renderer.TexturePremultipliedSRGB = @fromBackingInt(slot_index);
+    assert(handle != .missing_texture);
+    return handle;
+}
+
+fn reservePlaceholderSlot(self: *Self) Renderer.TexturePremultipliedSRGB {
+    assert(self.head >= 1);
+    assert(self.head <= self.textures.len);
+    if (self.head >= self.textures.len) return .missing_texture;
+
+    const slot_index = self.head;
+    assert(self.texture_states[slot_index] == .empty);
+    self.textures[slot_index] = self.textures[0];
+    self.texture_states[slot_index] = .placeholder;
+    self.head += 1;
     const handle: Renderer.TexturePremultipliedSRGB = @fromBackingInt(slot_index);
     assert(handle != .missing_texture);
     return handle;
@@ -1066,13 +1176,73 @@ pub fn loadTexturePremultipliedSRGB(
         return .missing_texture;
     }
 
-    const bitmap = Bitmap.loadFromFile(io, gpa, arena, file_path) orelse return .missing_texture;
+    const bitmap = Bitmap.loadFromFile(io, gpa, arena, file_path) orelse {
+        return self.reservePlaceholderSlot();
+    };
     assert(bitmap.width > 0);
     assert(bitmap.height > 0);
     const slot_index = self.head;
+    assert(self.texture_states[slot_index] == .empty);
     self.textures[slot_index] = bitmap;
+    self.texture_states[slot_index] = .owned;
     self.head += 1;
     return @fromBackingInt(slot_index);
+}
+
+fn validateMutableTextureSlot(
+    self: *const Self,
+    handle: Renderer.TexturePremultipliedSRGB,
+) error{InvalidTextureHandle}!usize {
+    const slot_index: u32 = @backingInt(handle);
+    if (handle == .missing_texture or slot_index == 0 or slot_index >= self.head) {
+        return error.InvalidTextureHandle;
+    }
+    assert(self.texture_states[slot_index] == .owned or
+        self.texture_states[slot_index] == .placeholder);
+    return @intCast(slot_index);
+}
+
+pub fn replaceTexturePremultipliedSRGB(
+    self: *Self,
+    gpa: std.mem.Allocator,
+    handle: Renderer.TexturePremultipliedSRGB,
+    bitmap: Bitmap,
+) error{ InvalidTextureHandle, InvalidTexture, OutOfMemory }!void {
+    const slot_index = try self.validateMutableTextureSlot(handle);
+    if (bitmap.width == 0 or bitmap.height == 0) return error.InvalidTexture;
+    const pixel_count: usize = @as(usize, bitmap.width) * bitmap.height;
+    if (bitmap.pixels.len < pixel_count) return error.InvalidTexture;
+
+    const copied_pixels = try gpa.dupe(u32, bitmap.pixels[0..pixel_count]);
+    if (self.texture_states[slot_index] == .owned) {
+        gpa.free(self.textures[slot_index].pixels);
+    }
+    self.textures[slot_index] = .{
+        .width = bitmap.width,
+        .height = bitmap.height,
+        .pixels = copied_pixels,
+    };
+    self.texture_states[slot_index] = .owned;
+}
+
+pub fn reloadTexturePremultipliedSRGB(
+    self: *Self,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    handle: Renderer.TexturePremultipliedSRGB,
+    file_path: []const u8,
+) error{ InvalidTextureHandle, TextureLoadFailed }!void {
+    const slot_index = try self.validateMutableTextureSlot(handle);
+    const bitmap = Bitmap.loadFromFile(io, gpa, arena, file_path) orelse
+        return error.TextureLoadFailed;
+    assert(bitmap.width > 0);
+    assert(bitmap.height > 0);
+    if (self.texture_states[slot_index] == .owned) {
+        gpa.free(self.textures[slot_index].pixels);
+    }
+    self.textures[slot_index] = bitmap;
+    self.texture_states[slot_index] = .owned;
 }
 
 fn packClear(r: f32, g: f32, b: f32) u32 {
@@ -4052,5 +4222,210 @@ test "renderer metadata queries and draw_count_max validation" {
     try std.testing.expectEqual(
         Renderer.TextureSize{ .width = 3, .height = 2 },
         renderer.textureSizePremultipliedSRGB(handle).?,
+    );
+}
+
+test "replaceTexturePremultipliedSRGB updates pixels atomically and preserves texture on error" {
+    var renderer: Self = undefined;
+    try renderer.init(std.testing.allocator, .{
+        .common = .{ .draw_count_max = 8 },
+        .width = 4,
+        .height = 4,
+    });
+    defer renderer.deinit(std.testing.allocator);
+
+    const red = Color.pure_red.toARGB();
+    const green = Color.pure_green.toARGB();
+    const initial_texels = [_]u32{ red, red };
+    const handle = try renderer.createTexturePremultipliedSRGB(
+        std.testing.allocator,
+        .{ .width = 2, .height = 1, .pixels = &initial_texels },
+    );
+
+    // Invalid replacements must return an error without mutating the existing slot.
+    try std.testing.expectError(
+        error.InvalidTexture,
+        renderer.replaceTexturePremultipliedSRGB(
+            std.testing.allocator,
+            handle,
+            .{ .width = 0, .height = 1, .pixels = &initial_texels },
+        ),
+    );
+    try std.testing.expectError(
+        error.InvalidTexture,
+        renderer.replaceTexturePremultipliedSRGB(
+            std.testing.allocator,
+            handle,
+            .{ .width = 2, .height = 2, .pixels = &initial_texels },
+        ),
+    );
+    try std.testing.expectEqual(
+        Renderer.TextureSize{ .width = 2, .height = 1 },
+        renderer.textureSizePremultipliedSRGB(handle).?,
+    );
+
+    const replacement_texels = [_]u32{ green, green, green, green, green, green };
+    try renderer.replaceTexturePremultipliedSRGB(
+        std.testing.allocator,
+        handle,
+        .{ .width = 3, .height = 2, .pixels = &replacement_texels },
+    );
+    try std.testing.expectEqual(
+        Renderer.TextureSize{ .width = 3, .height = 2 },
+        renderer.textureSizePremultipliedSRGB(handle).?,
+    );
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const commands = renderer.beginDrawing2D(
+        .black,
+        .{ .meters_per_pixel = 1, .camera_x = 2, .camera_y = 2 },
+    );
+    commands.pushRect(0, 0, 4, 4, .{
+        .pivot_fraction_x = 0,
+        .pivot_fraction_y = 0,
+        .texture = handle,
+        .filter = .nearest,
+    });
+    _ = renderer.endDrawing2D(arena.allocator(), commands);
+    for (renderer.back_buffer.pixels()) |pixel| {
+        try std.testing.expectEqual(green, pixel);
+    }
+
+    // Invalid handles (`.missing_texture` or out-of-range) are rejected at runtime.
+    try std.testing.expectError(
+        error.InvalidTextureHandle,
+        renderer.replaceTexturePremultipliedSRGB(
+            std.testing.allocator,
+            .missing_texture,
+            .{ .width = 1, .height = 1, .pixels = &initial_texels },
+        ),
+    );
+    try std.testing.expectError(
+        error.InvalidTextureHandle,
+        renderer.replaceTexturePremultipliedSRGB(
+            std.testing.allocator,
+            @fromBackingInt(99),
+            .{ .width = 1, .height = 1, .pixels = &initial_texels },
+        ),
+    );
+}
+
+test "placeholder slot renders fallback, stays reloadable on failure, and fills cleanly" {
+    var renderer: Self = undefined;
+    try renderer.init(std.testing.allocator, .{
+        .common = .{ .draw_count_max = 8, .missing_texture_color = .magenta },
+        .width = 4,
+        .height = 4,
+    });
+    defer renderer.deinit(std.testing.allocator);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    // Failed load reserves a unique placeholder slot rather than returning `.missing_texture`.
+    const placeholder = renderer.reservePlaceholderSlot();
+    try std.testing.expect(placeholder != .missing_texture);
+    try std.testing.expectEqual(
+        @as(?Renderer.TextureSize, null),
+        renderer.textureSizePremultipliedSRGB(placeholder),
+    );
+
+    // Drawing a placeholder renders the fallback color with full UVs even with a source_rect.
+    {
+        const commands = renderer.beginDrawing2D(
+            .black,
+            .{ .meters_per_pixel = 1, .camera_x = 2, .camera_y = 2 },
+        );
+        commands.pushRect(0, 0, 4, 4, .{
+            .pivot_fraction_x = 0,
+            .pivot_fraction_y = 0,
+            .texture = placeholder,
+            .source_rect = .{ .x = 10, .y = 10, .width = 8, .height = 8 },
+            .filter = .nearest,
+        });
+        _ = renderer.endDrawing2D(arena.allocator(), commands);
+        const magenta = Color.magenta.toARGB();
+        for (renderer.back_buffer.pixels()) |pixel| {
+            try std.testing.expectEqual(magenta, pixel);
+        }
+    }
+
+    // A failed replacement leaves the slot as a placeholder; invalid handles fail at runtime.
+    const blue = Color.pure_blue.toARGB();
+    const blue_texels = [_]u32{ blue, blue };
+    try std.testing.expectError(
+        error.InvalidTexture,
+        renderer.replaceTexturePremultipliedSRGB(
+            std.testing.allocator,
+            placeholder,
+            .{ .width = 0, .height = 1, .pixels = &blue_texels },
+        ),
+    );
+    try std.testing.expectEqual(
+        @as(?Renderer.TextureSize, null),
+        renderer.textureSizePremultipliedSRGB(placeholder),
+    );
+    try std.testing.expectError(
+        error.InvalidTextureHandle,
+        renderer.reloadTexturePremultipliedSRGB(
+            std.testing.io,
+            std.testing.allocator,
+            arena.allocator(),
+            .missing_texture,
+            "assets/textures/unused.png",
+        ),
+    );
+    try std.testing.expectError(
+        error.InvalidTextureHandle,
+        renderer.reloadTexturePremultipliedSRGB(
+            std.testing.io,
+            std.testing.allocator,
+            arena.allocator(),
+            @fromBackingInt(99),
+            "assets/textures/unused.png",
+        ),
+    );
+
+    // Filling the placeholder promotes it to owned without freeing slot 0's missing bitmap.
+    try renderer.replaceTexturePremultipliedSRGB(
+        std.testing.allocator,
+        placeholder,
+        .{ .width = 2, .height = 1, .pixels = &blue_texels },
+    );
+    try std.testing.expectEqual(
+        Renderer.TextureSize{ .width = 2, .height = 1 },
+        renderer.textureSizePremultipliedSRGB(placeholder).?,
+    );
+    {
+        const commands = renderer.beginDrawing2D(
+            .black,
+            .{ .meters_per_pixel = 1, .camera_x = 2, .camera_y = 2 },
+        );
+        commands.pushRect(0, 0, 4, 4, .{
+            .pivot_fraction_x = 0,
+            .pivot_fraction_y = 0,
+            .texture = placeholder,
+            .filter = .nearest,
+        });
+        _ = renderer.endDrawing2D(arena.allocator(), commands);
+        for (renderer.back_buffer.pixels()) |pixel| {
+            try std.testing.expectEqual(blue, pixel);
+        }
+    }
+
+    // Reserve another placeholder and keep it unfilled through `deinit` to verify no double-free.
+    const unfilled_placeholder = renderer.reservePlaceholderSlot();
+    try std.testing.expect(unfilled_placeholder != .missing_texture);
+    try std.testing.expect(unfilled_placeholder != placeholder);
+
+    // Fill remaining slots, then verify reservation returns `.missing_texture` when table is full.
+    while (renderer.head < renderer.textures.len) {
+        const slot = renderer.reservePlaceholderSlot();
+        try std.testing.expect(slot != .missing_texture);
+    }
+    try std.testing.expectEqual(
+        Renderer.TexturePremultipliedSRGB.missing_texture,
+        renderer.reservePlaceholderSlot(),
     );
 }

@@ -43,6 +43,9 @@ pub const Config = Renderer.Scene3DConfig;
 const Self = @This();
 
 pub const frames_in_flight_max: u32 = 2;
+/// Built-in 1x1 fallback textures uploaded into `TextureTable` during `Scene3D.init`:
+/// `white_srgb`, `white_unorm`, and `flat_normal_unorm`.
+pub const builtin_texture_count: u32 = 3;
 pub const depth_format: vk.Format = .d32_sfloat;
 // TODO(specular-gi): If metallic specular GI or screen-space reflections are added later,
 // compress world normals to octahedral fp16 `(oct_n.xy, roughness, ao)` and switch target 2 to
@@ -58,18 +61,28 @@ pub const PassTimestamps = struct {
 };
 
 const mesh_shader_bytes align(@alignOf(u32)) = @embedFile("mesh_shader").*;
-const push_constant_size_max: u32 = 128;
 const glb_texture_dedup_max: u32 = 64;
+const unassigned_material_slot: u32 = std.math.maxInt(u32);
 
-// Scalar-layout match for `struct GPUInstance` in `assets/shaders/mesh.slang`.
+// Scalar-layout match for `struct GPUInstance` in `assets/shaders/mesh.slang` and `shadow.slang`.
 const GPUInstance = extern struct {
     transform: Transform,
+    material_index: u32,
+};
+
+// Scalar-layout match for `struct GPUMaterial` in `assets/shaders/mesh.slang`.
+const GPUMaterial = extern struct {
     base_color: [4]f32,
     emissive_factor: [3]f32 = .{ 0.0, 0.0, 0.0 },
     roughness: f32,
     metallic: f32,
     normal_scale: f32 = 0.0,
     occlusion_strength: f32 = 0.0,
+    base_color_texture_index: u32,
+    orm_texture_index: u32,
+    normal_texture_index: u32,
+    emissive_texture_index: u32,
+    _pad0: u32 = 0,
 };
 
 // 16-byte-aligned scalar-layout match for `struct FrameUniforms` in `mesh.slang` & `shadow.slang`.
@@ -96,15 +109,133 @@ const FrameUniforms = extern struct {
     gi_enabled: u32,
 };
 
-// Scalar-layout match for `struct MeshPushConstants` in `assets/shaders/mesh.slang`.
-const MeshPushConstants = extern struct {
-    first_instance: u32,
+const LocalBounds = struct {
+    center: Vec3 = Vec3.zero,
+    half_extents: Vec3 = Vec3.zero,
 };
 
 const MeshRange = struct {
     first_index: u32,
     index_count: u32,
     vertex_offset: i32,
+    bounds: LocalBounds = .{},
+};
+
+const InstanceVisibility = enum(u8) {
+    culled = 0,
+    shadow_only = 1,
+    both = 2,
+    camera_only = 3,
+};
+
+const FrustumPlane = struct {
+    normal: Vec3,
+    distance: f32,
+};
+
+/// Clip-space frustum extracted from a Vulkan `[0, 1]` depth view-projection matrix.
+/// Planes are ordered `[left, right, top, bottom, far, near]` so depth-clamped shadow frustums
+/// can drop the near plane cleanly by setting `plane_count = 5`.
+const Frustum = struct {
+    planes: [6]FrustumPlane,
+    plane_count: u32,
+
+    fn fromViewProjection(view_projection: Mat4, include_near_plane: bool) Frustum {
+        const row_x = matrixRow(view_projection, 0);
+        const row_y = matrixRow(view_projection, 1);
+        const row_z = matrixRow(view_projection, 2);
+        const row_w = matrixRow(view_projection, 3);
+        return .{
+            .planes = .{
+                normalizePlane(addRow(row_w, row_x)),
+                normalizePlane(subRow(row_w, row_x)),
+                normalizePlane(addRow(row_w, row_y)),
+                normalizePlane(subRow(row_w, row_y)),
+                normalizePlane(subRow(row_w, row_z)),
+                normalizePlane(row_z),
+            },
+            .plane_count = if (include_near_plane) 6 else 5,
+        };
+    }
+
+    fn intersectsOrientedBox(
+        self: *const Frustum,
+        world_center: Vec3,
+        axis_x: Vec3,
+        axis_y: Vec3,
+        axis_z: Vec3,
+    ) bool {
+        assert(self.plane_count == 5 or self.plane_count == 6);
+        for (self.planes[0..@as(usize, self.plane_count)]) |plane| {
+            const signed_distance = plane.normal.dot(world_center) + plane.distance;
+            const projected_radius =
+                @abs(plane.normal.dot(axis_x)) +
+                @abs(plane.normal.dot(axis_y)) +
+                @abs(plane.normal.dot(axis_z));
+            if (signed_distance + projected_radius < 0.0) return false;
+        }
+        return true;
+    }
+
+    fn matrixRow(matrix: Mat4, row: usize) [4]f32 {
+        assert(row < 4);
+        return .{
+            matrix.columns[0][row],
+            matrix.columns[1][row],
+            matrix.columns[2][row],
+            matrix.columns[3][row],
+        };
+    }
+
+    fn addRow(left: [4]f32, right: [4]f32) [4]f32 {
+        return .{
+            left[0] + right[0],
+            left[1] + right[1],
+            left[2] + right[2],
+            left[3] + right[3],
+        };
+    }
+
+    fn subRow(left: [4]f32, right: [4]f32) [4]f32 {
+        return .{
+            left[0] - right[0],
+            left[1] - right[1],
+            left[2] - right[2],
+            left[3] - right[3],
+        };
+    }
+
+    fn normalizePlane(raw: [4]f32) FrustumPlane {
+        const length_sq = raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2];
+        assert(std.math.isFinite(length_sq));
+        assert(std.math.isFinite(raw[3]));
+        if (length_sq <= 1e-20) {
+            return .{ .normal = Vec3.zero, .distance = 1.0 };
+        }
+        const inverse_length = 1.0 / @sqrt(length_sq);
+        return .{
+            .normal = Vec3.init(
+                raw[0] * inverse_length,
+                raw[1] * inverse_length,
+                raw[2] * inverse_length,
+            ),
+            .distance = raw[3] * inverse_length,
+        };
+    }
+};
+
+const ScaledBasis = struct {
+    axis_x: Vec3,
+    axis_y: Vec3,
+    axis_z: Vec3,
+
+    fn fromTransform(transform: Transform) ScaledBasis {
+        return .{
+            .axis_x = transform.rotation.rotateVector(Vec3.unit_x).scale(transform.scale.x),
+            .axis_y = transform.rotation.rotateVector(Vec3.unit_y).scale(transform.scale.y),
+            .axis_z = transform.rotation.rotateVector(Vec3.unit_z).scale(transform.scale.z),
+        };
+    }
 };
 
 const ModelPrimitive = struct {
@@ -117,16 +248,6 @@ const ModelRecord = struct {
     bounds: AABB3,
 };
 
-const DrawBatch = struct {
-    mesh: MeshRange,
-    first_instance: u32,
-    instance_count: u32,
-    base_color_view: vk.ImageView,
-    orm_view: vk.ImageView,
-    normal_view: vk.ImageView,
-    emissive_view: vk.ImageView,
-};
-
 const GLBTextureKey = struct {
     primary_image_index: ?u32,
     /// Non-null only for CPU-packed ORM textures combining separate metallic-roughness/occlusion.
@@ -137,13 +258,22 @@ const GLBTextureKey = struct {
 
 const FrameBuffers = struct {
     instance_buffer: HostBuffer = .{},
+    material_buffer: HostBuffer = .{},
+    indirect_buffer: HostBuffer = .{},
     uniform_buffer: HostBuffer = .{},
 
-    fn init(device: *const Device, instance_capacity: u32) HostBuffer.InitError!FrameBuffers {
+    fn init(
+        device: *const Device,
+        instance_capacity: u32,
+        material_capacity_total: u32,
+        mesh_capacity: u32,
+    ) HostBuffer.InitError!FrameBuffers {
         assert(instance_capacity > 0);
+        assert(material_capacity_total >= 2);
+        assert(mesh_capacity > 0);
+
         const instance_size_bytes: vk.DeviceSize =
             @as(vk.DeviceSize, instance_capacity) * @sizeOf(GPUInstance);
-
         var instance_buffer = try HostBuffer.init(
             device,
             instance_size_bytes,
@@ -151,6 +281,27 @@ const FrameBuffers = struct {
             .prefer_device_local,
         );
         errdefer instance_buffer.deinit(device);
+
+        const material_size_bytes: vk.DeviceSize =
+            @as(vk.DeviceSize, material_capacity_total) * @sizeOf(GPUMaterial);
+        var material_buffer = try HostBuffer.init(
+            device,
+            material_size_bytes,
+            .{ .storage_buffer = true },
+            .prefer_device_local,
+        );
+        errdefer material_buffer.deinit(device);
+
+        // First half stores main-pass indirect commands; second half stores shadow-pass commands.
+        const indirect_size_bytes: vk.DeviceSize =
+            @as(vk.DeviceSize, mesh_capacity) * 2 * @sizeOf(vk.DrawIndexedIndirectCommand);
+        var indirect_buffer = try HostBuffer.init(
+            device,
+            indirect_size_bytes,
+            .{ .indirect_buffer = true },
+            .prefer_device_local,
+        );
+        errdefer indirect_buffer.deinit(device);
 
         const uniform_buffer = try HostBuffer.init(
             device,
@@ -161,15 +312,21 @@ const FrameBuffers = struct {
 
         return .{
             .instance_buffer = instance_buffer,
+            .material_buffer = material_buffer,
+            .indirect_buffer = indirect_buffer,
             .uniform_buffer = uniform_buffer,
         };
     }
 
     fn deinit(self: *FrameBuffers, device: *const Device) void {
         assert(self.instance_buffer.handle != .null);
+        assert(self.material_buffer.handle != .null);
+        assert(self.indirect_buffer.handle != .null);
         assert(self.uniform_buffer.handle != .null);
 
         self.uniform_buffer.deinit(device);
+        self.indirect_buffer.deinit(device);
+        self.material_buffer.deinit(device);
         self.instance_buffer.deinit(device);
         self.* = .{};
     }
@@ -225,6 +382,12 @@ const MaterialSampler = struct {
     }
 };
 
+// TODO(depth-prepass): Benchmark a vertex-only camera depth prepass on Windows IMR GPUs once
+// larger levels or heavier fragment work (such as POM) land and `mesh_ns` becomes significant.
+// Multi-draw indirect makes it 1 extra `cmdDrawIndexedIndirect` over `main_commands` before
+// switching `MeshPipeline` to `depth_compare_op = .less_or_equal` and `depth_write_enable =
+// .false` (with shared `invariant` clip-position math). Skip on Apple Silicon TBDR unless
+// measured faster, since hardware HSR already eliminates opaque overdraw in-tile.
 const MeshPipeline = struct {
     descriptor_set_layout: vk.DescriptorSetLayout = .null,
     layout: vk.PipelineLayout = .null,
@@ -237,9 +400,14 @@ const MeshPipeline = struct {
         vk.DeviceWrapper.CreatePipelineLayoutError ||
         vk.DeviceWrapper.CreateGraphicsPipelinesError;
 
-    fn init(device: *const Device, color_format: vk.Format) InitError!MeshPipeline {
+    fn init(
+        device: *const Device,
+        color_format: vk.Format,
+        bindless_set_layout: vk.DescriptorSetLayout,
+    ) InitError!MeshPipeline {
         assert(device.surface != .null);
         assert(color_format != .undefined);
+        assert(bindless_set_layout != .null);
         assert(mesh_shader_bytes.len % @sizeOf(u32) == 0);
 
         const vk_device = device.vk_device;
@@ -266,13 +434,13 @@ const MeshPipeline = struct {
             },
             .{
                 .binding = 2,
-                .descriptor_type = .sampled_image,
+                .descriptor_type = .storage_buffer,
                 .descriptor_count = 1,
                 .stage_flags = .{ .fragment = true },
             },
             .{
                 .binding = 3,
-                .descriptor_type = .sampled_image,
+                .descriptor_type = .sampler,
                 .descriptor_count = 1,
                 .stage_flags = .{ .fragment = true },
             },
@@ -284,36 +452,18 @@ const MeshPipeline = struct {
             },
             .{
                 .binding = 5,
-                .descriptor_type = .sampled_image,
+                .descriptor_type = .sampler,
                 .descriptor_count = 1,
                 .stage_flags = .{ .fragment = true },
             },
             .{
                 .binding = 6,
-                .descriptor_type = .sampler,
+                .descriptor_type = .sampled_image,
                 .descriptor_count = 1,
                 .stage_flags = .{ .fragment = true },
             },
             .{
                 .binding = 7,
-                .descriptor_type = .sampled_image,
-                .descriptor_count = 1,
-                .stage_flags = .{ .fragment = true },
-            },
-            .{
-                .binding = 8,
-                .descriptor_type = .sampler,
-                .descriptor_count = 1,
-                .stage_flags = .{ .fragment = true },
-            },
-            .{
-                .binding = 9,
-                .descriptor_type = .sampled_image,
-                .descriptor_count = 1,
-                .stage_flags = .{ .fragment = true },
-            },
-            .{
-                .binding = 10,
                 .descriptor_type = .sampler,
                 .descriptor_count = 1,
                 .stage_flags = .{ .fragment = true },
@@ -327,17 +477,15 @@ const MeshPipeline = struct {
         errdefer vk_device.destroyDescriptorSetLayout(logical_device, descriptor_set_layout, null);
         assert(descriptor_set_layout != .null);
 
-        const set_layouts = [_]vk.DescriptorSetLayout{descriptor_set_layout};
-        const push_constant_ranges = [_]vk.PushConstantRange{.{
-            .stage_flags = .{ .vertex = true },
-            .offset = 0,
-            .size = @sizeOf(MeshPushConstants),
-        }};
+        const set_layouts = [_]vk.DescriptorSetLayout{
+            descriptor_set_layout,
+            bindless_set_layout,
+        };
         const layout = try vk_device.createPipelineLayout(logical_device, &.{
             .set_layout_count = set_layouts.len,
             .p_set_layouts = &set_layouts,
-            .push_constant_range_count = push_constant_ranges.len,
-            .p_push_constant_ranges = &push_constant_ranges,
+            .push_constant_range_count = 0,
+            .p_push_constant_ranges = null,
         }, null);
         errdefer vk_device.destroyPipelineLayout(logical_device, layout, null);
         assert(layout != .null);
@@ -538,14 +686,22 @@ const MeshPipeline = struct {
 comptime {
     assert(mesh_shader_bytes.len > 0);
     assert(mesh_shader_bytes.len % @sizeOf(u32) == 0);
-    assert(@sizeOf(GPUInstance) == 84);
+    assert(@sizeOf(GPUInstance) == 44);
     assert(@offsetOf(GPUInstance, "transform") == 0);
-    assert(@offsetOf(GPUInstance, "base_color") == 40);
-    assert(@offsetOf(GPUInstance, "emissive_factor") == 56);
-    assert(@offsetOf(GPUInstance, "roughness") == 68);
-    assert(@offsetOf(GPUInstance, "metallic") == 72);
-    assert(@offsetOf(GPUInstance, "normal_scale") == 76);
-    assert(@offsetOf(GPUInstance, "occlusion_strength") == 80);
+    assert(@offsetOf(GPUInstance, "material_index") == 40);
+    assert(@sizeOf(GPUMaterial) == 64);
+    assert(@offsetOf(GPUMaterial, "base_color") == 0);
+    assert(@offsetOf(GPUMaterial, "emissive_factor") == 16);
+    assert(@offsetOf(GPUMaterial, "roughness") == 28);
+    assert(@offsetOf(GPUMaterial, "metallic") == 32);
+    assert(@offsetOf(GPUMaterial, "normal_scale") == 36);
+    assert(@offsetOf(GPUMaterial, "occlusion_strength") == 40);
+    assert(@offsetOf(GPUMaterial, "base_color_texture_index") == 44);
+    assert(@offsetOf(GPUMaterial, "orm_texture_index") == 48);
+    assert(@offsetOf(GPUMaterial, "normal_texture_index") == 52);
+    assert(@offsetOf(GPUMaterial, "emissive_texture_index") == 56);
+    assert(@offsetOf(GPUMaterial, "_pad0") == 60);
+    assert(@sizeOf(vk.DrawIndexedIndirectCommand) == 20);
     assert(@sizeOf(FrameUniforms) == 240);
     assert(@offsetOf(FrameUniforms, "view_projection") == 0);
     assert(@offsetOf(FrameUniforms, "camera_position") == 64);
@@ -563,9 +719,6 @@ comptime {
     assert(@offsetOf(FrameUniforms, "shadow_filter_mode") == 228);
     assert(@offsetOf(FrameUniforms, "shadow_enabled") == 232);
     assert(@offsetOf(FrameUniforms, "gi_enabled") == 236);
-    assert(@sizeOf(MeshPushConstants) == 4);
-    assert(@sizeOf(MeshPushConstants) <= push_constant_size_max);
-    assert(@sizeOf(MeshPushConstants) % 4 == 0);
 }
 
 pipeline: MeshPipeline,
@@ -573,9 +726,9 @@ depth_image: GPUImage,
 normal_roughness_image: GPUImage,
 albedo_ao_image: GPUImage,
 material_sampler: MaterialSampler,
-white_srgb: GPUImage,
-white_unorm: GPUImage,
-flat_normal_unorm: GPUImage,
+white_srgb_slot: u32,
+white_unorm_slot: u32,
+flat_normal_slot: u32,
 brdf_lut: BrdfLut,
 // TODO(memory-lifetimes): Once real level loading/unloading arrives, split static vertex/index
 // mega-buffers and textures by lifetime (permanent resident vs. level-scoped arenas, or
@@ -598,14 +751,22 @@ model_primitives: []ModelPrimitive,
 model_primitive_count: u32,
 
 instance_capacity: u32,
+material_capacity_total: u32,
 command_buffer: CommandBuffer3D,
-scratch_batches: []DrawBatch,
-scratch_shadow_batches: []ShadowMap.ShadowBatch,
+mesh_shadow_only_counts: []u32,
+mesh_both_counts: []u32,
+mesh_camera_only_counts: []u32,
+mesh_shadow_only_cursors: []u32,
+mesh_both_cursors: []u32,
+mesh_camera_only_cursors: []u32,
+instance_visibility: []InstanceVisibility,
+model_primitive_material_slots: []u32,
 
 pub fn init(
     gpa: std.mem.Allocator,
     device: *const Device,
     transfer: *TransferContext,
+    textures: *TextureTable,
     color_format: vk.Format,
     extent: vk.Extent2D,
     config: Config,
@@ -619,12 +780,18 @@ pub fn init(
         config.mesh_capacity == 0 or
         config.model_capacity == 0 or
         config.model_primitive_capacity == 0 or
+        config.material_capacity < 2 or
         config.instance_capacity == 0)
     {
         return error.InvalidScene3DConfig;
     }
+    const material_capacity_total = std.math.add(
+        u32,
+        config.material_capacity,
+        config.model_primitive_capacity,
+    ) catch return error.InvalidScene3DConfig;
 
-    var pipeline = try MeshPipeline.init(device, color_format);
+    var pipeline = try MeshPipeline.init(device, color_format, textures.bindless_set_layout);
     errdefer pipeline.deinit(device);
 
     var depth_image = try createDepthImage(device, extent);
@@ -639,10 +806,13 @@ pub fn init(
     var material_sampler = try MaterialSampler.init(device);
     errdefer material_sampler.deinit(device);
 
+    const saved_texture_count = textures.count;
+    errdefer textures.rollbackToCount(device, saved_texture_count);
+
     const white_rgba = [_]u8{ 255, 255, 255, 255 };
     const flat_normal_rgba = [_]u8{ 128, 128, 255, 255 };
 
-    var white_srgb = try GPUImage.uploadFromBytes(
+    const white_srgb_slot = try textures.createSlotFromBytes(
         device,
         transfer,
         .{
@@ -654,9 +824,7 @@ pub fn init(
         },
         &white_rgba,
     );
-    errdefer white_srgb.deinit(device);
-
-    var white_unorm = try GPUImage.uploadFromBytes(
+    const white_unorm_slot = try textures.createSlotFromBytes(
         device,
         transfer,
         .{
@@ -668,9 +836,7 @@ pub fn init(
         },
         &white_rgba,
     );
-    errdefer white_unorm.deinit(device);
-
-    var flat_normal_unorm = try GPUImage.uploadFromBytes(
+    const flat_normal_slot = try textures.createSlotFromBytes(
         device,
         transfer,
         .{
@@ -682,7 +848,7 @@ pub fn init(
         },
         &flat_normal_rgba,
     );
-    errdefer flat_normal_unorm.deinit(device);
+    assert(textures.count - saved_texture_count == builtin_texture_count);
 
     var brdf_lut = try BrdfLut.init(device, transfer);
     errdefer brdf_lut.deinit(device);
@@ -715,7 +881,12 @@ pub fn init(
         }
     }
     for (&frame_buffers) |*slot| {
-        slot.* = try FrameBuffers.init(device, config.instance_capacity);
+        slot.* = try FrameBuffers.init(
+            device,
+            config.instance_capacity,
+            material_capacity_total,
+            config.mesh_capacity,
+        );
         frame_initialized_count += 1;
     }
 
@@ -737,14 +908,38 @@ pub fn init(
     const draw_commands = try gpa.alloc(DrawCommand3D, @as(usize, config.instance_capacity));
     errdefer gpa.free(draw_commands);
 
-    const scratch_batches = try gpa.alloc(DrawBatch, @as(usize, config.instance_capacity));
-    errdefer gpa.free(scratch_batches);
+    const materials = try gpa.alloc(Material, @as(usize, config.material_capacity));
+    errdefer gpa.free(materials);
 
-    const scratch_shadow_batches = try gpa.alloc(
-        ShadowMap.ShadowBatch,
+    const mesh_shadow_only_counts = try gpa.alloc(u32, @as(usize, config.mesh_capacity));
+    errdefer gpa.free(mesh_shadow_only_counts);
+
+    const mesh_both_counts = try gpa.alloc(u32, @as(usize, config.mesh_capacity));
+    errdefer gpa.free(mesh_both_counts);
+
+    const mesh_camera_only_counts = try gpa.alloc(u32, @as(usize, config.mesh_capacity));
+    errdefer gpa.free(mesh_camera_only_counts);
+
+    const mesh_shadow_only_cursors = try gpa.alloc(u32, @as(usize, config.mesh_capacity));
+    errdefer gpa.free(mesh_shadow_only_cursors);
+
+    const mesh_both_cursors = try gpa.alloc(u32, @as(usize, config.mesh_capacity));
+    errdefer gpa.free(mesh_both_cursors);
+
+    const mesh_camera_only_cursors = try gpa.alloc(u32, @as(usize, config.mesh_capacity));
+    errdefer gpa.free(mesh_camera_only_cursors);
+
+    const instance_visibility = try gpa.alloc(
+        InstanceVisibility,
         @as(usize, config.instance_capacity),
     );
-    errdefer gpa.free(scratch_shadow_batches);
+    errdefer gpa.free(instance_visibility);
+
+    const model_primitive_material_slots = try gpa.alloc(
+        u32,
+        @as(usize, config.model_primitive_capacity),
+    );
+    errdefer gpa.free(model_primitive_material_slots);
 
     depth_image.logSummary("3D depth buffer");
     normal_roughness_image.logSummary("3D G-Buffer normal/roughness");
@@ -752,6 +947,8 @@ pub fn init(
     vertex_buffer.logSummary("3D vertex mega-buffer");
     index_buffer.logSummary("3D index mega-buffer");
     frame_buffers[0].instance_buffer.logSummary("Per-frame 3D instance SSBO");
+    frame_buffers[0].material_buffer.logSummary("Per-frame 3D material SSBO");
+    frame_buffers[0].indirect_buffer.logSummary("Per-frame 3D indirect draw buffer");
     frame_buffers[0].uniform_buffer.logSummary("Per-frame 3D uniform UBO");
 
     return .{
@@ -760,9 +957,9 @@ pub fn init(
         .normal_roughness_image = normal_roughness_image,
         .albedo_ao_image = albedo_ao_image,
         .material_sampler = material_sampler,
-        .white_srgb = white_srgb,
-        .white_unorm = white_unorm,
-        .flat_normal_unorm = flat_normal_unorm,
+        .white_srgb_slot = white_srgb_slot,
+        .white_unorm_slot = white_unorm_slot,
+        .flat_normal_slot = flat_normal_slot,
         .brdf_lut = brdf_lut,
         .vertex_buffer = vertex_buffer,
         .index_buffer = index_buffer,
@@ -779,9 +976,19 @@ pub fn init(
         .model_primitives = model_primitives,
         .model_primitive_count = 0,
         .instance_capacity = config.instance_capacity,
-        .command_buffer = .{ .draws = draw_commands },
-        .scratch_batches = scratch_batches,
-        .scratch_shadow_batches = scratch_shadow_batches,
+        .material_capacity_total = material_capacity_total,
+        .command_buffer = .{
+            .draws = draw_commands,
+            .materials = materials,
+        },
+        .mesh_shadow_only_counts = mesh_shadow_only_counts,
+        .mesh_both_counts = mesh_both_counts,
+        .mesh_camera_only_counts = mesh_camera_only_counts,
+        .mesh_shadow_only_cursors = mesh_shadow_only_cursors,
+        .mesh_both_cursors = mesh_both_cursors,
+        .mesh_camera_only_cursors = mesh_camera_only_cursors,
+        .instance_visibility = instance_visibility,
+        .model_primitive_material_slots = model_primitive_material_slots,
     };
 }
 
@@ -791,8 +998,15 @@ pub fn deinit(self: *Self, gpa: std.mem.Allocator, device: *const Device) void {
     assert(self.normal_roughness_image.image != .null);
     assert(self.albedo_ao_image.image != .null);
 
-    gpa.free(self.scratch_shadow_batches);
-    gpa.free(self.scratch_batches);
+    gpa.free(self.model_primitive_material_slots);
+    gpa.free(self.instance_visibility);
+    gpa.free(self.mesh_camera_only_cursors);
+    gpa.free(self.mesh_both_cursors);
+    gpa.free(self.mesh_shadow_only_cursors);
+    gpa.free(self.mesh_camera_only_counts);
+    gpa.free(self.mesh_both_counts);
+    gpa.free(self.mesh_shadow_only_counts);
+    gpa.free(self.command_buffer.materials);
     gpa.free(self.command_buffer.draws);
     gpa.free(self.model_primitives);
     gpa.free(self.model_primitive_counts);
@@ -808,9 +1022,6 @@ pub fn deinit(self: *Self, gpa: std.mem.Allocator, device: *const Device) void {
     self.index_buffer.deinit(device);
     self.vertex_buffer.deinit(device);
     self.brdf_lut.deinit(device);
-    self.flat_normal_unorm.deinit(device);
-    self.white_unorm.deinit(device);
-    self.white_srgb.deinit(device);
     self.material_sampler.deinit(device);
     self.albedo_ao_image.deinit(device);
     self.normal_roughness_image.deinit(device);
@@ -978,6 +1189,7 @@ pub fn createMesh(
         .first_index = self.index_count,
         .index_count = index_count,
         .vertex_offset = @intCast(self.vertex_count),
+        .bounds = computeMeshLocalBounds(vertices),
     };
     self.vertex_count += vertex_count;
     self.index_count += index_count;
@@ -1507,17 +1719,87 @@ pub fn recordMeshPass(
     };
 
     const frame_instances = frame.instance_buffer.mappedSlice(GPUInstance, self.instance_capacity);
-    const batch_result = self.buildDrawBatches(
-        textures,
-        commands.drawSlice(),
-        frame_instances,
+    const frame_materials = frame.material_buffer.mappedSlice(
+        GPUMaterial,
+        self.material_capacity_total,
     );
-    assert(batch_result.instance_count == commands.instance_count);
-    assert(batch_result.batch_count <= batch_result.instance_count);
-    assert(batch_result.shadow_batch_count <= batch_result.instance_count);
-    const batches = self.scratch_batches[0..@as(usize, batch_result.batch_count)];
-    const shadow_batches =
-        self.scratch_shadow_batches[0..@as(usize, batch_result.shadow_batch_count)];
+    const mesh_capacity: u32 = @intCast(self.meshes.len);
+    const all_indirect_commands = frame.indirect_buffer.mappedSlice(
+        vk.DrawIndexedIndirectCommand,
+        mesh_capacity * 2,
+    );
+    const main_indirect_storage = all_indirect_commands[0..self.meshes.len];
+    const shadow_indirect_storage = all_indirect_commands[self.meshes.len .. self.meshes.len * 2];
+    const shadow_indirect_offset_bytes: vk.DeviceSize =
+        @as(vk.DeviceSize, self.meshes.len) * @sizeOf(vk.DrawIndexedIndirectCommand);
+
+    const user_materials = commands.materialSlice();
+    const camera_frustum = Frustum.fromViewProjection(view.view_projection, true);
+    const shadow_frustum: ?Frustum = if (effective_shadow.enabled)
+        // Skip the light near plane when depth clamping is active so tall casters closer to the
+        // sun than `half_depth_meters` keep casting shadows into the box.
+        Frustum.fromViewProjection(
+            light_frustum.view_projection,
+            !device.selected_device.supports_depth_clamp,
+        )
+    else
+        null;
+    const batch_result = buildIndirectBatches(
+        .{
+            .meshes = self.meshes[0..@as(usize, self.mesh_count)],
+            .models = self.models[0..@as(usize, self.model_count)],
+            .model_primitive_counts = self.model_primitive_counts[0..@as(usize, self.model_count)],
+            .model_primitives = self.model_primitives[0..@as(usize, self.model_primitive_count)],
+            .user_materials = user_materials,
+            .draws = commands.drawSlice(),
+            .camera_frustum = camera_frustum,
+            .shadow_frustum = shadow_frustum,
+        },
+        .{
+            .mesh_shadow_only_counts = self.mesh_shadow_only_counts[0..@as(usize, self.mesh_count)],
+            .mesh_both_counts = self.mesh_both_counts[0..@as(usize, self.mesh_count)],
+            .mesh_camera_only_counts = self.mesh_camera_only_counts[0..@as(usize, self.mesh_count)],
+            .mesh_shadow_only_cursors = self.mesh_shadow_only_cursors[0..@as(
+                usize,
+                self.mesh_count,
+            )],
+            .mesh_both_cursors = self.mesh_both_cursors[0..@as(usize, self.mesh_count)],
+            .mesh_camera_only_cursors = self.mesh_camera_only_cursors[0..@as(
+                usize,
+                self.mesh_count,
+            )],
+            .instance_visibility = self.instance_visibility,
+            .model_primitive_material_slots = self.model_primitive_material_slots[0..@as(
+                usize,
+                self.model_primitive_count,
+            )],
+        },
+        .{
+            .frame_instances = frame_instances,
+            .main_commands = main_indirect_storage,
+            .shadow_commands = shadow_indirect_storage,
+        },
+    );
+    assert(batch_result.emitted_instance_count <= commands.instance_count);
+    assert(batch_result.camera_instance_count <= batch_result.emitted_instance_count);
+    assert(batch_result.main_command_count <= self.mesh_count);
+    assert(batch_result.shadow_command_count <= self.mesh_count);
+    assert(batch_result.gpu_material_count <= self.material_capacity_total);
+
+    for (user_materials, 0..) |material, material_usize| {
+        frame_materials[material_usize] = self.packGPUMaterial(textures, material);
+    }
+    for (self.model_primitives[0..@as(usize, self.model_primitive_count)], 0..) |primitive, index| {
+        const gpu_slot = self.model_primitive_material_slots[index];
+        if (gpu_slot == unassigned_material_slot) continue;
+        assert(gpu_slot >= user_materials.len);
+        assert(gpu_slot < batch_result.gpu_material_count);
+        frame_materials[@as(usize, gpu_slot)] = self.packGPUMaterial(textures, primitive.material);
+    }
+
+    const main_commands = main_indirect_storage[0..@as(usize, batch_result.main_command_count)];
+    const shadow_commands =
+        shadow_indirect_storage[0..@as(usize, batch_result.shadow_command_count)];
 
     const shadow_draw_call_count = shadow_map.recordShadowPass(
         device,
@@ -1526,7 +1808,9 @@ pub fn recordMeshPass(
         &self.index_buffer,
         &frame.instance_buffer,
         &frame.uniform_buffer,
-        shadow_batches,
+        &frame.indirect_buffer,
+        shadow_indirect_offset_bytes,
+        shadow_commands,
         effective_shadow,
     );
 
@@ -1649,7 +1933,11 @@ pub fn recordMeshPass(
         .p_depth_attachment = &depth_attachment,
     });
 
-    if (batches.len > 0) {
+    var draw_call_count: u32 = 0;
+    if (main_commands.len > 0) {
+        const bindless_set = textures.bindless_sets[@as(usize, frame_index)];
+        assert(bindless_set != .null);
+
         const viewport = vk.Viewport{
             .x = 0.0,
             .y = 0.0,
@@ -1676,6 +1964,11 @@ pub fn recordMeshPass(
             .offset = 0,
             .range = frame.uniform_buffer.size_bytes,
         }};
+        const material_buffer_infos = [_]vk.DescriptorBufferInfo{.{
+            .buffer = frame.material_buffer.handle,
+            .offset = 0,
+            .range = frame.material_buffer.size_bytes,
+        }};
         const sampler_infos = [_]vk.DescriptorImageInfo{.{
             .sampler = self.material_sampler.handle,
             .image_view = .null,
@@ -1701,7 +1994,6 @@ pub fn recordMeshPass(
             .image_view = .null,
             .image_layout = .undefined,
         }};
-        // Push frame-wide descriptors (bindings 0, 1, 6..10) once; per-batch calls update 2..5.
         vk_device.cmdPushDescriptorSet(command_buffer, .graphics, self.pipeline.layout, 0, &.{
             .{
                 .dst_set = .null,
@@ -1721,7 +2013,15 @@ pub fn recordMeshPass(
             },
             .{
                 .dst_set = .null,
-                .dst_binding = 6,
+                .dst_binding = 2,
+                .dst_array_element = 0,
+                .descriptor_count = 1,
+                .descriptor_type = .storage_buffer,
+                .p_buffer_info = &material_buffer_infos,
+            },
+            .{
+                .dst_set = .null,
+                .dst_binding = 3,
                 .dst_array_element = 0,
                 .descriptor_count = 1,
                 .descriptor_type = .sampler,
@@ -1729,7 +2029,7 @@ pub fn recordMeshPass(
             },
             .{
                 .dst_set = .null,
-                .dst_binding = 7,
+                .dst_binding = 4,
                 .dst_array_element = 0,
                 .descriptor_count = 1,
                 .descriptor_type = .sampled_image,
@@ -1737,7 +2037,7 @@ pub fn recordMeshPass(
             },
             .{
                 .dst_set = .null,
-                .dst_binding = 8,
+                .dst_binding = 5,
                 .dst_array_element = 0,
                 .descriptor_count = 1,
                 .descriptor_type = .sampler,
@@ -1745,7 +2045,7 @@ pub fn recordMeshPass(
             },
             .{
                 .dst_set = .null,
-                .dst_binding = 9,
+                .dst_binding = 6,
                 .dst_array_element = 0,
                 .descriptor_count = 1,
                 .descriptor_type = .sampled_image,
@@ -1753,13 +2053,21 @@ pub fn recordMeshPass(
             },
             .{
                 .dst_set = .null,
-                .dst_binding = 10,
+                .dst_binding = 7,
                 .dst_array_element = 0,
                 .descriptor_count = 1,
                 .descriptor_type = .sampler,
                 .p_image_info = &brdf_lut_sampler_infos,
             },
         });
+        vk_device.cmdBindDescriptorSets(
+            command_buffer,
+            .graphics,
+            self.pipeline.layout,
+            1,
+            &.{bindless_set},
+            null,
+        );
 
         vk_device.cmdBindVertexBuffers(
             command_buffer,
@@ -1769,90 +2077,38 @@ pub fn recordMeshPass(
         );
         vk_device.cmdBindIndexBuffer(command_buffer, self.index_buffer.handle, 0, .uint32);
 
-        for (batches) |batch| {
-            assert(batch.mesh.index_count > 0);
-            assert(batch.mesh.first_index <= self.index_count);
-            assert(batch.mesh.index_count <= self.index_count - batch.mesh.first_index);
-            assert(batch.mesh.vertex_offset >= 0);
-            assert(@as(u32, @intCast(batch.mesh.vertex_offset)) < self.vertex_count);
-            assert(batch.instance_count > 0);
-            assert(batch.first_instance <= batch_result.instance_count);
-            assert(batch.instance_count <= batch_result.instance_count - batch.first_instance);
-
-            const base_color_infos = [_]vk.DescriptorImageInfo{.{
-                .sampler = .null,
-                .image_view = batch.base_color_view,
-                .image_layout = .shader_read_only_optimal,
-            }};
-            const orm_infos = [_]vk.DescriptorImageInfo{.{
-                .sampler = .null,
-                .image_view = batch.orm_view,
-                .image_layout = .shader_read_only_optimal,
-            }};
-            const normal_infos = [_]vk.DescriptorImageInfo{.{
-                .sampler = .null,
-                .image_view = batch.normal_view,
-                .image_layout = .shader_read_only_optimal,
-            }};
-            const emissive_infos = [_]vk.DescriptorImageInfo{.{
-                .sampler = .null,
-                .image_view = batch.emissive_view,
-                .image_layout = .shader_read_only_optimal,
-            }};
-            vk_device.cmdPushDescriptorSet(command_buffer, .graphics, self.pipeline.layout, 0, &.{
-                .{
-                    .dst_set = .null,
-                    .dst_binding = 2,
-                    .dst_array_element = 0,
-                    .descriptor_count = 1,
-                    .descriptor_type = .sampled_image,
-                    .p_image_info = &base_color_infos,
-                },
-                .{
-                    .dst_set = .null,
-                    .dst_binding = 3,
-                    .dst_array_element = 0,
-                    .descriptor_count = 1,
-                    .descriptor_type = .sampled_image,
-                    .p_image_info = &orm_infos,
-                },
-                .{
-                    .dst_set = .null,
-                    .dst_binding = 4,
-                    .dst_array_element = 0,
-                    .descriptor_count = 1,
-                    .descriptor_type = .sampled_image,
-                    .p_image_info = &normal_infos,
-                },
-                .{
-                    .dst_set = .null,
-                    .dst_binding = 5,
-                    .dst_array_element = 0,
-                    .descriptor_count = 1,
-                    .descriptor_type = .sampled_image,
-                    .p_image_info = &emissive_infos,
-                },
-            });
-
-            const push_constants: MeshPushConstants = .{
-                .first_instance = batch.first_instance,
-            };
-            vk_device.cmdPushConstants(
+        const can_multi_draw = device.selected_device.supports_multi_draw_indirect and
+            main_commands.len <= device.selected_device.max_draw_indirect_count;
+        if (can_multi_draw) {
+            vk_device.cmdDrawIndexedIndirect(
                 command_buffer,
-                self.pipeline.layout,
-                .{ .vertex = true },
+                frame.indirect_buffer.handle,
                 0,
-                @sizeOf(MeshPushConstants),
-                &push_constants,
+                @intCast(main_commands.len),
+                @sizeOf(vk.DrawIndexedIndirectCommand),
             );
-            vk_device.cmdDrawIndexed(
-                command_buffer,
-                batch.mesh.index_count,
-                batch.instance_count,
-                batch.mesh.first_index,
-                batch.mesh.vertex_offset,
-                0,
-            );
+            draw_call_count = 1;
+        } else {
+            for (main_commands) |command| {
+                assert(command.index_count > 0);
+                assert(command.first_index <= self.index_count);
+                assert(command.index_count <= self.index_count - command.first_index);
+                assert(command.vertex_offset >= 0);
+                assert(@as(u32, @intCast(command.vertex_offset)) < self.vertex_count);
+                assert(command.instance_count > 0);
+                assert(command.first_instance <= batch_result.emitted_instance_count);
+                assert(command.instance_count <=
+                    batch_result.emitted_instance_count - command.first_instance);
+                vk_device.cmdDrawIndexed(
+                    command_buffer,
+                    command.index_count,
+                    command.instance_count,
+                    command.first_index,
+                    command.vertex_offset,
+                    command.first_instance,
+                );
+            }
+            draw_call_count = @intCast(main_commands.len);
         }
     }
 
@@ -1884,210 +2140,443 @@ pub fn recordMeshPass(
     });
 
     return .{
-        .instance_count = batch_result.instance_count,
-        .draw_call_count = batch_result.batch_count,
+        .instance_count = batch_result.camera_instance_count,
+        .draw_call_count = draw_call_count,
+        .indirect_batch_count = batch_result.main_command_count,
         .shadow_draw_call_count = shadow_draw_call_count,
+        .shadow_indirect_batch_count = if (effective_shadow.enabled)
+            batch_result.shadow_command_count
+        else
+            0,
     };
 }
 
-const BatchBuildResult = struct {
-    instance_count: u32,
-    batch_count: u32,
-    shadow_batch_count: u32,
+const IndirectBatchInput = struct {
+    meshes: []const MeshRange,
+    models: []const ModelRecord,
+    model_primitive_counts: []const u32,
+    model_primitives: []const ModelPrimitive,
+    user_materials: []const Material,
+    draws: []const DrawCommand3D,
+    camera_frustum: Frustum,
+    shadow_frustum: ?Frustum,
 };
 
-fn buildDrawBatches(
-    self: *Self,
-    textures: *const TextureTable,
-    draws: []const DrawCommand3D,
-    frame_instances: []GPUInstance,
-) BatchBuildResult {
-    assert(frame_instances.len == self.instance_capacity);
-    assert(self.scratch_batches.len == self.instance_capacity);
-    assert(self.scratch_shadow_batches.len == self.instance_capacity);
+const IndirectBatchScratch = struct {
+    mesh_shadow_only_counts: []u32,
+    mesh_both_counts: []u32,
+    mesh_camera_only_counts: []u32,
+    mesh_shadow_only_cursors: []u32,
+    mesh_both_cursors: []u32,
+    mesh_camera_only_cursors: []u32,
+    instance_visibility: []InstanceVisibility,
+    model_primitive_material_slots: []u32,
+};
 
-    var result: BatchBuildResult = .{
-        .instance_count = 0,
-        .batch_count = 0,
-        .shadow_batch_count = 0,
+const IndirectBatchOutput = struct {
+    frame_instances: []GPUInstance,
+    main_commands: []vk.DrawIndexedIndirectCommand,
+    shadow_commands: []vk.DrawIndexedIndirectCommand,
+};
+
+const IndirectBatchResult = struct {
+    emitted_instance_count: u32,
+    camera_instance_count: u32,
+    main_command_count: u32,
+    shadow_command_count: u32,
+    gpu_material_count: u32,
+};
+
+fn computeMeshLocalBounds(vertices: []const Vertex3D) LocalBounds {
+    assert(vertices.len > 0);
+    var min_point = Vec3.init(
+        vertices[0].position[0],
+        vertices[0].position[1],
+        vertices[0].position[2],
+    );
+    var max_point = min_point;
+    for (vertices) |vertex| {
+        const position = vertex.position;
+        assert(std.math.isFinite(position[0]));
+        assert(std.math.isFinite(position[1]));
+        assert(std.math.isFinite(position[2]));
+        min_point.x = @min(min_point.x, position[0]);
+        min_point.y = @min(min_point.y, position[1]);
+        min_point.z = @min(min_point.z, position[2]);
+        max_point.x = @max(max_point.x, position[0]);
+        max_point.y = @max(max_point.y, position[1]);
+        max_point.z = @max(max_point.z, position[2]);
+    }
+    return .{
+        .center = min_point.add(max_point).scale(0.5),
+        .half_extents = max_point.sub(min_point).scale(0.5),
     };
-    for (draws) |draw| {
+}
+
+fn classifyInstanceVisibility(
+    transform: Transform,
+    basis: ScaledBasis,
+    bounds: LocalBounds,
+    cast_shadows: bool,
+    camera_frustum: *const Frustum,
+    shadow_frustum: ?*const Frustum,
+) InstanceVisibility {
+    const world_center = transform.position
+        .add(basis.axis_x.scale(bounds.center.x))
+        .add(basis.axis_y.scale(bounds.center.y))
+        .add(basis.axis_z.scale(bounds.center.z));
+    const axis_x = basis.axis_x.scale(bounds.half_extents.x);
+    const axis_y = basis.axis_y.scale(bounds.half_extents.y);
+    const axis_z = basis.axis_z.scale(bounds.half_extents.z);
+
+    const in_camera = camera_frustum.intersectsOrientedBox(world_center, axis_x, axis_y, axis_z);
+    const in_shadow = if (cast_shadows)
+        if (shadow_frustum) |frustum|
+            frustum.intersectsOrientedBox(world_center, axis_x, axis_y, axis_z)
+        else
+            false
+    else
+        false;
+
+    if (in_camera and in_shadow) return .both;
+    if (in_camera) return .camera_only;
+    if (in_shadow) return .shadow_only;
+    return .culled;
+}
+
+/// Two-pass O(N + M) counting-sort batcher with camera + shadow frustum culling.
+/// Partitions each mesh's surviving instances into `[shadow_only | both | camera_only]` so main
+/// commands cover `[both | camera_only]` and shadow commands cover `[shadow_only | both]` over
+/// one contiguous `frame_instances` buffer with zero duplication and zero heap allocations.
+fn buildIndirectBatches(
+    input: IndirectBatchInput,
+    scratch: IndirectBatchScratch,
+    output: IndirectBatchOutput,
+) IndirectBatchResult {
+    const mesh_count = input.meshes.len;
+    assert(input.models.len == input.model_primitive_counts.len);
+    assert(input.user_materials.len >= 1);
+    assert(scratch.mesh_shadow_only_counts.len == mesh_count);
+    assert(scratch.mesh_both_counts.len == mesh_count);
+    assert(scratch.mesh_camera_only_counts.len == mesh_count);
+    assert(scratch.mesh_shadow_only_cursors.len == mesh_count);
+    assert(scratch.mesh_both_cursors.len == mesh_count);
+    assert(scratch.mesh_camera_only_cursors.len == mesh_count);
+    assert(scratch.instance_visibility.len >= output.frame_instances.len);
+    assert(scratch.model_primitive_material_slots.len == input.model_primitives.len);
+    assert(output.main_commands.len >= mesh_count);
+    assert(output.shadow_commands.len >= mesh_count);
+
+    @memset(scratch.mesh_shadow_only_counts, 0);
+    @memset(scratch.mesh_both_counts, 0);
+    @memset(scratch.mesh_camera_only_counts, 0);
+    @memset(scratch.model_primitive_material_slots, unassigned_material_slot);
+
+    const shadow_frustum_ptr: ?*const Frustum = if (input.shadow_frustum) |*frustum|
+        frustum
+    else
+        null;
+
+    var expanded_index: usize = 0;
+    var emitted_instance_count: u32 = 0;
+    var camera_instance_count: u32 = 0;
+    var gpu_material_count: u32 = @intCast(input.user_materials.len);
+
+    // Pass 1: cull each instance against camera + shadow frustums, cache its 3-way bucket, and
+    // deduplicate active `.glb` primitive material slots.
+    for (input.draws) |draw| {
         switch (draw) {
             .mesh => |entry| {
-                self.appendMeshInstance(
-                    textures,
-                    entry.mesh,
+                const mesh_usize: usize = @intCast(@backingInt(entry.mesh));
+                const material_usize: usize = @intCast(entry.material_index);
+                assert(mesh_usize < mesh_count);
+                assert(material_usize < input.user_materials.len);
+                assert(expanded_index < scratch.instance_visibility.len);
+
+                const basis = ScaledBasis.fromTransform(entry.transform);
+                const visibility = classifyInstanceVisibility(
                     entry.transform,
-                    entry.material,
-                    frame_instances,
-                    &result,
+                    basis,
+                    input.meshes[mesh_usize].bounds,
+                    input.user_materials[material_usize].cast_shadows,
+                    &input.camera_frustum,
+                    shadow_frustum_ptr,
                 );
+                scratch.instance_visibility[expanded_index] = visibility;
+                expanded_index += 1;
+
+                switch (visibility) {
+                    .culled => {},
+                    .shadow_only => {
+                        scratch.mesh_shadow_only_counts[mesh_usize] += 1;
+                        emitted_instance_count += 1;
+                    },
+                    .both => {
+                        scratch.mesh_both_counts[mesh_usize] += 1;
+                        emitted_instance_count += 1;
+                        camera_instance_count += 1;
+                    },
+                    .camera_only => {
+                        scratch.mesh_camera_only_counts[mesh_usize] += 1;
+                        emitted_instance_count += 1;
+                        camera_instance_count += 1;
+                    },
+                }
             },
             .model => |entry| {
-                const model_index: u32 = @backingInt(entry.model);
-                assert(model_index < self.model_count);
-                const record = self.models[@as(usize, model_index)];
-                const primitive_count = self.model_primitive_counts[@as(usize, model_index)];
+                const model_usize: usize = @intCast(@backingInt(entry.model));
+                assert(model_usize < input.models.len);
+                const record = input.models[model_usize];
+                const primitive_count = input.model_primitive_counts[model_usize];
                 assert(primitive_count > 0);
                 const primitive_start: usize = @intCast(record.first_primitive);
                 const primitive_len: usize = @intCast(primitive_count);
-                assert(primitive_start + primitive_len <= self.model_primitive_count);
-                const primitives = self.model_primitives[primitive_start..][0..primitive_len];
-                for (primitives) |primitive| {
-                    self.appendMeshInstance(
-                        textures,
-                        primitive.mesh,
+                assert(primitive_start + primitive_len <= input.model_primitives.len);
+
+                const basis = ScaledBasis.fromTransform(entry.transform);
+                for (primitive_start..primitive_start + primitive_len) |primitive_usize| {
+                    const primitive = input.model_primitives[primitive_usize];
+                    const mesh_usize: usize = @intCast(@backingInt(primitive.mesh));
+                    assert(mesh_usize < mesh_count);
+                    assert(expanded_index < scratch.instance_visibility.len);
+
+                    const visibility = classifyInstanceVisibility(
                         entry.transform,
-                        primitive.material,
-                        frame_instances,
-                        &result,
+                        basis,
+                        input.meshes[mesh_usize].bounds,
+                        primitive.material.cast_shadows,
+                        &input.camera_frustum,
+                        shadow_frustum_ptr,
                     );
+                    scratch.instance_visibility[expanded_index] = visibility;
+                    expanded_index += 1;
+
+                    if (visibility == .culled) continue;
+                    if (scratch.model_primitive_material_slots[primitive_usize] ==
+                        unassigned_material_slot)
+                    {
+                        scratch.model_primitive_material_slots[primitive_usize] =
+                            gpu_material_count;
+                        gpu_material_count += 1;
+                    }
+                    switch (visibility) {
+                        .culled => unreachable,
+                        .shadow_only => {
+                            scratch.mesh_shadow_only_counts[mesh_usize] += 1;
+                            emitted_instance_count += 1;
+                        },
+                        .both => {
+                            scratch.mesh_both_counts[mesh_usize] += 1;
+                            emitted_instance_count += 1;
+                            camera_instance_count += 1;
+                        },
+                        .camera_only => {
+                            scratch.mesh_camera_only_counts[mesh_usize] += 1;
+                            emitted_instance_count += 1;
+                            camera_instance_count += 1;
+                        },
+                    }
                 }
             },
         }
     }
-    return result;
+    assert(emitted_instance_count <= output.frame_instances.len);
+
+    // Prefix sum: lay out contiguous per-mesh buckets `[shadow_only | both | camera_only]` and
+    // emit main-pass (`both + camera_only`) and shadow-pass (`shadow_only + both`) commands.
+    var running_instance_offset: u32 = 0;
+    var main_command_count: u32 = 0;
+    var shadow_command_count: u32 = 0;
+    for (0..mesh_count) |mesh_usize| {
+        const shadow_only = scratch.mesh_shadow_only_counts[mesh_usize];
+        const both = scratch.mesh_both_counts[mesh_usize];
+        const camera_only = scratch.mesh_camera_only_counts[mesh_usize];
+        const total = shadow_only + both + camera_only;
+        if (total == 0) continue;
+
+        scratch.mesh_shadow_only_cursors[mesh_usize] = running_instance_offset;
+        scratch.mesh_both_cursors[mesh_usize] = running_instance_offset + shadow_only;
+        scratch.mesh_camera_only_cursors[mesh_usize] = running_instance_offset + shadow_only + both;
+
+        const mesh_range = input.meshes[mesh_usize];
+        assert(mesh_range.index_count > 0);
+        assert(mesh_range.vertex_offset >= 0);
+
+        const camera_count = both + camera_only;
+        if (camera_count > 0) {
+            output.main_commands[@as(usize, main_command_count)] = .{
+                .index_count = mesh_range.index_count,
+                .instance_count = camera_count,
+                .first_index = mesh_range.first_index,
+                .vertex_offset = mesh_range.vertex_offset,
+                .first_instance = running_instance_offset + shadow_only,
+            };
+            main_command_count += 1;
+        }
+
+        const shadow_count = shadow_only + both;
+        if (shadow_count > 0) {
+            output.shadow_commands[@as(usize, shadow_command_count)] = .{
+                .index_count = mesh_range.index_count,
+                .instance_count = shadow_count,
+                .first_index = mesh_range.first_index,
+                .vertex_offset = mesh_range.vertex_offset,
+                .first_instance = running_instance_offset,
+            };
+            shadow_command_count += 1;
+        }
+        running_instance_offset += total;
+    }
+    assert(running_instance_offset == emitted_instance_count);
+
+    // Pass 2: scatter surviving instances directly into their cached sub-bucket.
+    var scatter_index: usize = 0;
+    for (input.draws) |draw| {
+        switch (draw) {
+            .mesh => |entry| {
+                const visibility = scratch.instance_visibility[scatter_index];
+                scatter_index += 1;
+                if (visibility == .culled) continue;
+
+                const mesh_usize: usize = @intCast(@backingInt(entry.mesh));
+                const cursor = switch (visibility) {
+                    .culled => unreachable,
+                    .shadow_only => &scratch.mesh_shadow_only_cursors[mesh_usize],
+                    .both => &scratch.mesh_both_cursors[mesh_usize],
+                    .camera_only => &scratch.mesh_camera_only_cursors[mesh_usize],
+                };
+                const slot = cursor.*;
+                cursor.* += 1;
+                output.frame_instances[@as(usize, slot)] = .{
+                    .transform = entry.transform,
+                    .material_index = entry.material_index,
+                };
+            },
+            .model => |entry| {
+                const model_usize: usize = @intCast(@backingInt(entry.model));
+                const record = input.models[model_usize];
+                const primitive_count = input.model_primitive_counts[model_usize];
+                const primitive_start: usize = @intCast(record.first_primitive);
+                const primitive_len: usize = @intCast(primitive_count);
+                for (primitive_start..primitive_start + primitive_len) |primitive_usize| {
+                    const visibility = scratch.instance_visibility[scatter_index];
+                    scatter_index += 1;
+                    if (visibility == .culled) continue;
+
+                    const primitive = input.model_primitives[primitive_usize];
+                    const mesh_usize: usize = @intCast(@backingInt(primitive.mesh));
+                    const material_index = scratch.model_primitive_material_slots[primitive_usize];
+                    assert(material_index < gpu_material_count);
+                    const cursor = switch (visibility) {
+                        .culled => unreachable,
+                        .shadow_only => &scratch.mesh_shadow_only_cursors[mesh_usize],
+                        .both => &scratch.mesh_both_cursors[mesh_usize],
+                        .camera_only => &scratch.mesh_camera_only_cursors[mesh_usize],
+                    };
+                    const slot = cursor.*;
+                    cursor.* += 1;
+                    output.frame_instances[@as(usize, slot)] = .{
+                        .transform = entry.transform,
+                        .material_index = material_index,
+                    };
+                }
+            },
+        }
+    }
+    assert(scatter_index == expanded_index);
+
+    var verify_offset: u32 = 0;
+    for (0..mesh_count) |mesh_usize| {
+        const shadow_only = scratch.mesh_shadow_only_counts[mesh_usize];
+        const both = scratch.mesh_both_counts[mesh_usize];
+        const camera_only = scratch.mesh_camera_only_counts[mesh_usize];
+        const total = shadow_only + both + camera_only;
+        if (total == 0) continue;
+        assert(scratch.mesh_shadow_only_cursors[mesh_usize] == verify_offset + shadow_only);
+        assert(scratch.mesh_both_cursors[mesh_usize] == verify_offset + shadow_only + both);
+        assert(scratch.mesh_camera_only_cursors[mesh_usize] == verify_offset + total);
+        verify_offset += total;
+    }
+    assert(verify_offset == emitted_instance_count);
+
+    return .{
+        .emitted_instance_count = emitted_instance_count,
+        .camera_instance_count = camera_instance_count,
+        .main_command_count = main_command_count,
+        .shadow_command_count = shadow_command_count,
+        .gpu_material_count = gpu_material_count,
+    };
 }
 
-fn appendMeshInstance(
-    self: *Self,
+fn packGPUMaterial(
+    self: *const Self,
     textures: *const TextureTable,
-    mesh: MeshHandle,
-    transform: Transform,
     material: Material,
-    frame_instances: []GPUInstance,
-    result: *BatchBuildResult,
-) void {
-    const mesh_index: u32 = @backingInt(mesh);
-    assert(mesh_index < self.mesh_count);
-    assert(result.instance_count < self.instance_capacity);
-
-    const mesh_range = self.meshes[@as(usize, mesh_index)];
-    const instance_index = result.instance_count;
-    frame_instances[@as(usize, instance_index)] = .{
-        .transform = transform,
+) GPUMaterial {
+    const base_color_slot = resolveSRGBTextureSlot(
+        textures,
+        material.base_color_texture,
+        self.white_srgb_slot,
+    );
+    const orm_slot = resolveLinearTextureSlot(
+        textures,
+        material.orm_texture,
+        self.white_unorm_slot,
+    );
+    const normal_slot = resolveLinearTextureSlot(
+        textures,
+        material.normal_texture,
+        self.flat_normal_slot,
+    );
+    // Omitted `emissive_texture` binds `white_srgb_slot` so untextured `emissive_factor` works.
+    const emissive_slot = resolveSRGBTextureSlot(
+        textures,
+        material.emissive_texture,
+        self.white_srgb_slot,
+    );
+    return .{
         .base_color = material.base_color,
         .emissive_factor = material.emissive_factor,
         .roughness = material.roughness,
         .metallic = material.metallic,
         .normal_scale = material.normal_scale,
         .occlusion_strength = material.occlusion_strength,
+        .base_color_texture_index = base_color_slot,
+        .orm_texture_index = orm_slot,
+        .normal_texture_index = normal_slot,
+        .emissive_texture_index = emissive_slot,
     };
-    result.instance_count += 1;
-
-    // Coalesce consecutive shadow-casting instances that share the same mesh range, ignoring
-    // material texture splits while preserving contiguity in `frame_instances`.
-    if (material.cast_shadows) {
-        var coalesced_shadow = false;
-        if (result.shadow_batch_count > 0) {
-            const previous_shadow =
-                &self.scratch_shadow_batches[@as(usize, result.shadow_batch_count - 1)];
-            const same_mesh = previous_shadow.first_index == mesh_range.first_index and
-                previous_shadow.index_count == mesh_range.index_count and
-                previous_shadow.vertex_offset == mesh_range.vertex_offset;
-            const contiguous =
-                previous_shadow.first_instance + previous_shadow.instance_count == instance_index;
-            if (same_mesh and contiguous) {
-                previous_shadow.instance_count += 1;
-                coalesced_shadow = true;
-            }
-        }
-        if (!coalesced_shadow) {
-            assert(result.shadow_batch_count < self.scratch_shadow_batches.len);
-            self.scratch_shadow_batches[@as(usize, result.shadow_batch_count)] = .{
-                .first_index = mesh_range.first_index,
-                .index_count = mesh_range.index_count,
-                .vertex_offset = mesh_range.vertex_offset,
-                .first_instance = instance_index,
-                .instance_count = 1,
-            };
-            result.shadow_batch_count += 1;
-        }
-    }
-
-    const base_color_view = resolveSRGBTextureView(
-        textures,
-        material.base_color_texture,
-        self.white_srgb.view,
-    );
-    const orm_view = resolveLinearTextureView(
-        textures,
-        material.orm_texture,
-        self.white_unorm.view,
-    );
-    const normal_view = resolveLinearTextureView(
-        textures,
-        material.normal_texture,
-        self.flat_normal_unorm.view,
-    );
-    // Omitted `emissive_texture` binds `white_srgb` so untextured `emissive_factor` works as-is.
-    const emissive_view = resolveSRGBTextureView(
-        textures,
-        material.emissive_texture,
-        self.white_srgb.view,
-    );
-
-    // Coalesce consecutive instances that share the same mesh and bound material maps.
-    // TODO(bindless-textures): Replace per-batch push descriptors (bindings 2..5) with a bindless
-    // sampled-image descriptor array and store texture slot indices on `GPUInstance`, so instances
-    // with different textures coalesce into one batch (and pair with multi-draw indirect later).
-    if (result.batch_count > 0) {
-        const previous = &self.scratch_batches[@as(usize, result.batch_count - 1)];
-        const same_mesh = previous.mesh.first_index == mesh_range.first_index and
-            previous.mesh.index_count == mesh_range.index_count and
-            previous.mesh.vertex_offset == mesh_range.vertex_offset;
-        const same_textures = previous.base_color_view == base_color_view and
-            previous.orm_view == orm_view and
-            previous.normal_view == normal_view and
-            previous.emissive_view == emissive_view;
-        if (same_mesh and same_textures) {
-            previous.instance_count += 1;
-            return;
-        }
-    }
-
-    assert(result.batch_count < self.scratch_batches.len);
-    self.scratch_batches[@as(usize, result.batch_count)] = .{
-        .mesh = mesh_range,
-        .first_instance = instance_index,
-        .instance_count = 1,
-        .base_color_view = base_color_view,
-        .orm_view = orm_view,
-        .normal_view = normal_view,
-        .emissive_view = emissive_view,
-    };
-    result.batch_count += 1;
 }
 
-/// Resolves an optional 3D sRGB texture. Omitted (`null`) binds `neutral_fallback`; an explicit
-/// `.missing_texture` or out-of-range handle resolves to the table's magenta slot so missing
-/// albedo stays visibly flagged.
-fn resolveSRGBTextureView(
+/// Resolves an optional 3D sRGB texture to its bindless slot index. Omitted (`null`) selects
+/// `neutral_fallback_slot`; an explicit `.missing_texture` or out-of-range handle resolves to
+/// slot 0 (magenta) so missing albedo stays visibly flagged.
+fn resolveSRGBTextureSlot(
     textures: *const TextureTable,
     texture: ?TextureSRGB,
-    neutral_fallback: vk.ImageView,
-) vk.ImageView {
-    assert(neutral_fallback != .null);
-    const handle = texture orelse return neutral_fallback;
+    neutral_fallback_slot: u32,
+) u32 {
+    assert(neutral_fallback_slot < textures.count);
+    const handle = texture orelse return neutral_fallback_slot;
     const resolved = textures.resolveSRGB(handle);
-    assert(resolved.texture.view != .null);
-    return resolved.texture.view;
+    assert(resolved.slot_index < textures.count);
+    return resolved.slot_index;
 }
 
-/// Resolves an optional 3D linear data texture (ORM / normal). Omitted, `.missing_texture`, or
-/// stale/out-of-range handles fall back to `neutral_fallback` (`white_unorm` /
-/// `flat_normal_unorm`) so magenta sRGB is never sampled as linear math data.
-fn resolveLinearTextureView(
+/// Resolves an optional 3D linear data texture (ORM / normal) to its bindless slot index.
+/// Omitted, `.missing_texture`, or stale/out-of-range handles fall back to
+/// `neutral_fallback_slot` so magenta sRGB is never sampled as linear math data.
+fn resolveLinearTextureSlot(
     textures: *const TextureTable,
     texture: ?TextureLinear,
-    neutral_fallback: vk.ImageView,
-) vk.ImageView {
-    assert(neutral_fallback != .null);
-    const handle = texture orelse return neutral_fallback;
+    neutral_fallback_slot: u32,
+) u32 {
+    assert(neutral_fallback_slot < textures.count);
+    const handle = texture orelse return neutral_fallback_slot;
     const resolved = textures.resolveLinear(handle);
-    if (resolved.is_fallback) return neutral_fallback;
-    assert(resolved.texture.view != .null);
-    return resolved.texture.view;
+    if (resolved.is_fallback) return neutral_fallback_slot;
+    assert(resolved.slot_index < textures.count);
+    return resolved.slot_index;
 }
 
 fn createDepthImage(device: *const Device, extent: vk.Extent2D) GPUImage.InitError!GPUImage {
@@ -2642,4 +3131,330 @@ fn synthesizeSmoothNormals(vertices: []Vertex3D, indices: []const u32) void {
             };
         }
     }
+}
+
+test "buildIndirectBatches groups by mesh, prefixes shadows, and deduplicates model materials" {
+    const unit_bounds: LocalBounds = .{
+        .center = Vec3.zero,
+        .half_extents = Vec3.splat(0.5),
+    };
+    const meshes = [_]MeshRange{
+        .{ .first_index = 0, .index_count = 36, .vertex_offset = 0, .bounds = unit_bounds },
+        .{ .first_index = 36, .index_count = 12, .vertex_offset = 24, .bounds = unit_bounds },
+        .{ .first_index = 48, .index_count = 18, .vertex_offset = 32, .bounds = unit_bounds },
+    };
+    const model_primitives = [_]ModelPrimitive{
+        .{
+            .mesh = @fromBackingInt(0),
+            .material = .{ .base_color = .{ 1.0, 0.2, 0.2, 1.0 }, .cast_shadows = true },
+        },
+        .{
+            .mesh = @fromBackingInt(2),
+            .material = .{ .base_color = .{ 0.2, 0.2, 1.0, 1.0 }, .cast_shadows = false },
+        },
+    };
+    const models = [_]ModelRecord{
+        .{ .first_primitive = 0, .bounds = .{ .min = Vec3.zero, .max = Vec3.one } },
+    };
+    const model_primitive_counts = [_]u32{2};
+    const user_materials = [_]Material{
+        .{ .cast_shadows = true }, // Slot 0: .default.
+        .{ .cast_shadows = false }, // Slot 1: non-shadow emitter.
+        .{ .cast_shadows = true }, // Slot 2: shadow caster.
+    };
+
+    const transform_a = Transform.init(
+        Vec3.init(1.0, 0.0, 0.0),
+        math.Quaternion.identity,
+        Vec3.one,
+    );
+    const transform_b = Transform.init(
+        Vec3.init(2.0, 0.0, 0.0),
+        math.Quaternion.identity,
+        Vec3.one,
+    );
+    const draws = [_]DrawCommand3D{
+        .{ .mesh = .{
+            .mesh = @fromBackingInt(2),
+            .transform = transform_a,
+            .material_index = 1,
+        } },
+        .{ .mesh = .{
+            .mesh = @fromBackingInt(0),
+            .transform = transform_a,
+            .material_index = 1,
+        } },
+        .{ .model = .{ .model = @fromBackingInt(0), .transform = transform_a } },
+        .{ .mesh = .{
+            .mesh = @fromBackingInt(0),
+            .transform = transform_b,
+            .material_index = 2,
+        } },
+        .{ .mesh = .{
+            .mesh = @fromBackingInt(2),
+            .transform = transform_b,
+            .material_index = 0,
+        } },
+        .{ .model = .{ .model = @fromBackingInt(0), .transform = transform_b } },
+    };
+
+    const wide_projection = Mat4.orthographicVulkan(-20.0, 20.0, -20.0, 20.0, -20.0, 20.0);
+    const wide_frustum = Frustum.fromViewProjection(wide_projection, true);
+
+    var mesh_shadow_only_counts: [3]u32 = undefined;
+    var mesh_both_counts: [3]u32 = undefined;
+    var mesh_camera_only_counts: [3]u32 = undefined;
+    var mesh_shadow_only_cursors: [3]u32 = undefined;
+    var mesh_both_cursors: [3]u32 = undefined;
+    var mesh_camera_only_cursors: [3]u32 = undefined;
+    var instance_visibility: [8]InstanceVisibility = undefined;
+    var model_primitive_material_slots: [2]u32 = undefined;
+    var frame_instances: [8]GPUInstance = undefined;
+    var main_commands: [3]vk.DrawIndexedIndirectCommand = undefined;
+    var shadow_commands: [3]vk.DrawIndexedIndirectCommand = undefined;
+
+    const result = buildIndirectBatches(
+        .{
+            .meshes = &meshes,
+            .models = &models,
+            .model_primitive_counts = &model_primitive_counts,
+            .model_primitives = &model_primitives,
+            .user_materials = &user_materials,
+            .draws = &draws,
+            .camera_frustum = wide_frustum,
+            .shadow_frustum = wide_frustum,
+        },
+        .{
+            .mesh_shadow_only_counts = &mesh_shadow_only_counts,
+            .mesh_both_counts = &mesh_both_counts,
+            .mesh_camera_only_counts = &mesh_camera_only_counts,
+            .mesh_shadow_only_cursors = &mesh_shadow_only_cursors,
+            .mesh_both_cursors = &mesh_both_cursors,
+            .mesh_camera_only_cursors = &mesh_camera_only_cursors,
+            .instance_visibility = &instance_visibility,
+            .model_primitive_material_slots = &model_primitive_material_slots,
+        },
+        .{
+            .frame_instances = &frame_instances,
+            .main_commands = &main_commands,
+            .shadow_commands = &shadow_commands,
+        },
+    );
+
+    try std.testing.expectEqual(@as(u32, 8), result.emitted_instance_count);
+    try std.testing.expectEqual(@as(u32, 8), result.camera_instance_count);
+    try std.testing.expectEqual(@as(u32, 2), result.main_command_count);
+    try std.testing.expectEqual(@as(u32, 2), result.shadow_command_count);
+    try std.testing.expectEqual(@as(u32, 5), result.gpu_material_count);
+    try std.testing.expectEqual(@as(u32, 3), model_primitive_material_slots[0]);
+    try std.testing.expectEqual(@as(u32, 4), model_primitive_material_slots[1]);
+
+    // Mesh 0: 3 shadow casters (slots 0..3), 1 non-shadow (slot 3).
+    try std.testing.expectEqual(@as(u32, 0), main_commands[0].first_instance);
+    try std.testing.expectEqual(@as(u32, 4), main_commands[0].instance_count);
+    try std.testing.expectEqual(@as(u32, 36), main_commands[0].index_count);
+    try std.testing.expectEqual(@as(u32, 0), shadow_commands[0].first_instance);
+    try std.testing.expectEqual(@as(u32, 3), shadow_commands[0].instance_count);
+    try std.testing.expectEqual(@as(u32, 3), frame_instances[0].material_index);
+    try std.testing.expectEqual(@as(u32, 2), frame_instances[1].material_index);
+    try std.testing.expectEqual(@as(u32, 3), frame_instances[2].material_index);
+    try std.testing.expectEqual(@as(u32, 1), frame_instances[3].material_index);
+
+    // Mesh 2: 1 shadow caster (slot 4), 3 non-shadow (slots 5..8).
+    try std.testing.expectEqual(@as(u32, 4), main_commands[1].first_instance);
+    try std.testing.expectEqual(@as(u32, 4), main_commands[1].instance_count);
+    try std.testing.expectEqual(@as(u32, 18), main_commands[1].index_count);
+    try std.testing.expectEqual(@as(u32, 4), shadow_commands[1].first_instance);
+    try std.testing.expectEqual(@as(u32, 1), shadow_commands[1].instance_count);
+    try std.testing.expectEqual(@as(u32, 0), frame_instances[4].material_index);
+    try std.testing.expectEqual(@as(u32, 1), frame_instances[5].material_index);
+    try std.testing.expectEqual(@as(u32, 4), frame_instances[6].material_index);
+    try std.testing.expectEqual(@as(u32, 4), frame_instances[7].material_index);
+}
+
+test "buildIndirectBatches 3-way frustum culling splits shadow_only, both, and camera_only" {
+    const bounds = computeMeshLocalBounds(&.{
+        .{
+            .position = .{ -0.5, -0.5, -0.5 },
+            .normal = .{ 0, 1, 0 },
+            .uv = .{ 0, 0 },
+            .tangent = .{ 0, 0, 0, 1 },
+        },
+        .{
+            .position = .{ 0.5, 0.5, 0.5 },
+            .normal = .{ 0, 1, 0 },
+            .uv = .{ 1, 1 },
+            .tangent = .{ 0, 0, 0, 1 },
+        },
+    });
+    try std.testing.expectEqual(Vec3.zero, bounds.center);
+    try std.testing.expectEqual(Vec3.splat(0.5), bounds.half_extents);
+
+    const meshes = [_]MeshRange{
+        .{ .first_index = 0, .index_count = 36, .vertex_offset = 0, .bounds = bounds },
+    };
+    const user_materials = [_]Material{
+        .{ .cast_shadows = true }, // Slot 0: shadow_only (material tag 0).
+        .{ .cast_shadows = true }, // Slot 1: both (material tag 1).
+        .{ .cast_shadows = true }, // Slot 2: camera_only (material tag 2).
+        .{ .cast_shadows = true }, // Slot 3: culled (material tag 3).
+        .{ .cast_shadows = true }, // Slot 4: behind shadow near plane (depth-clamped).
+    };
+
+    // Camera covers x in [-5, 5], z in [-5, 5].
+    // Shadow covers x in [-15, 0], z in [-5, 5], with near plane dropped (depth clamp active).
+    const camera_frustum = Frustum.fromViewProjection(
+        Mat4.orthographicVulkan(-5.0, 5.0, -5.0, 5.0, -5.0, 5.0),
+        true,
+    );
+    const shadow_frustum_clamped = Frustum.fromViewProjection(
+        Mat4.orthographicVulkan(-15.0, 0.0, -5.0, 5.0, -5.0, 5.0),
+        false,
+    );
+    const shadow_frustum_strict = Frustum.fromViewProjection(
+        Mat4.orthographicVulkan(-15.0, 0.0, -5.0, 5.0, -5.0, 5.0),
+        true,
+    );
+
+    // Caster at z = +12 sits in front of `clip_near = -5` (`-clip_near = +5`):
+    // kept by depth-clamped shadow frustum, culled by strict 6-plane frustum.
+    const behind_near_transform = Transform.init(
+        Vec3.init(-8.0, 0.0, 12.0),
+        math.Quaternion.identity,
+        Vec3.one,
+    );
+    const behind_near_basis = ScaledBasis.fromTransform(behind_near_transform);
+    try std.testing.expectEqual(
+        InstanceVisibility.shadow_only,
+        classifyInstanceVisibility(
+            behind_near_transform,
+            behind_near_basis,
+            bounds,
+            true,
+            &camera_frustum,
+            &shadow_frustum_clamped,
+        ),
+    );
+    try std.testing.expectEqual(
+        InstanceVisibility.culled,
+        classifyInstanceVisibility(
+            behind_near_transform,
+            behind_near_basis,
+            bounds,
+            true,
+            &camera_frustum,
+            &shadow_frustum_strict,
+        ),
+    );
+
+    const draws = [_]DrawCommand3D{
+        .{
+            .mesh = .{
+                .mesh = @fromBackingInt(0),
+                .transform = Transform.init(
+                    Vec3.init(3.0, 0.0, 0.0),
+                    math.Quaternion.identity,
+                    Vec3.one,
+                ),
+                .material_index = 2, // camera_only
+            },
+        },
+        .{
+            .mesh = .{
+                .mesh = @fromBackingInt(0),
+                .transform = Transform.init(
+                    Vec3.init(20.0, 0.0, 0.0),
+                    math.Quaternion.identity,
+                    Vec3.one,
+                ),
+                .material_index = 3, // culled
+            },
+        },
+        .{
+            .mesh = .{
+                .mesh = @fromBackingInt(0),
+                .transform = Transform.init(
+                    Vec3.init(-2.0, 0.0, 0.0),
+                    math.Quaternion.identity,
+                    Vec3.one,
+                ),
+                .material_index = 1, // both
+            },
+        },
+        .{
+            .mesh = .{
+                .mesh = @fromBackingInt(0),
+                .transform = Transform.init(
+                    Vec3.init(-10.0, 0.0, 0.0),
+                    math.Quaternion.identity,
+                    Vec3.one,
+                ),
+                .material_index = 0, // shadow_only
+            },
+        },
+        .{
+            .mesh = .{
+                .mesh = @fromBackingInt(0),
+                .transform = behind_near_transform,
+                .material_index = 4, // shadow_only (depth-clamped past near plane)
+            },
+        },
+    };
+
+    var mesh_shadow_only_counts: [1]u32 = undefined;
+    var mesh_both_counts: [1]u32 = undefined;
+    var mesh_camera_only_counts: [1]u32 = undefined;
+    var mesh_shadow_only_cursors: [1]u32 = undefined;
+    var mesh_both_cursors: [1]u32 = undefined;
+    var mesh_camera_only_cursors: [1]u32 = undefined;
+    var instance_visibility: [5]InstanceVisibility = undefined;
+    var frame_instances: [5]GPUInstance = undefined;
+    var main_commands: [1]vk.DrawIndexedIndirectCommand = undefined;
+    var shadow_commands: [1]vk.DrawIndexedIndirectCommand = undefined;
+
+    const result = buildIndirectBatches(
+        .{
+            .meshes = &meshes,
+            .models = &.{},
+            .model_primitive_counts = &.{},
+            .model_primitives = &.{},
+            .user_materials = &user_materials,
+            .draws = &draws,
+            .camera_frustum = camera_frustum,
+            .shadow_frustum = shadow_frustum_clamped,
+        },
+        .{
+            .mesh_shadow_only_counts = &mesh_shadow_only_counts,
+            .mesh_both_counts = &mesh_both_counts,
+            .mesh_camera_only_counts = &mesh_camera_only_counts,
+            .mesh_shadow_only_cursors = &mesh_shadow_only_cursors,
+            .mesh_both_cursors = &mesh_both_cursors,
+            .mesh_camera_only_cursors = &mesh_camera_only_cursors,
+            .instance_visibility = &instance_visibility,
+            .model_primitive_material_slots = &.{},
+        },
+        .{
+            .frame_instances = &frame_instances,
+            .main_commands = &main_commands,
+            .shadow_commands = &shadow_commands,
+        },
+    );
+
+    // 4 emitted ([shadow_only: 0, 4 | both: 1 | camera_only: 2]); culled instance (3) dropped.
+    try std.testing.expectEqual(@as(u32, 4), result.emitted_instance_count);
+    try std.testing.expectEqual(@as(u32, 2), result.camera_instance_count);
+    try std.testing.expectEqual(@as(u32, 1), result.main_command_count);
+    try std.testing.expectEqual(@as(u32, 1), result.shadow_command_count);
+
+    // Shadow command covers `[shadow_only | both]` -> slots 0..3.
+    try std.testing.expectEqual(@as(u32, 0), shadow_commands[0].first_instance);
+    try std.testing.expectEqual(@as(u32, 3), shadow_commands[0].instance_count);
+    // Main command covers `[both | camera_only]` -> slots 2..4.
+    try std.testing.expectEqual(@as(u32, 2), main_commands[0].first_instance);
+    try std.testing.expectEqual(@as(u32, 2), main_commands[0].instance_count);
+
+    try std.testing.expectEqual(@as(u32, 0), frame_instances[0].material_index);
+    try std.testing.expectEqual(@as(u32, 4), frame_instances[1].material_index);
+    try std.testing.expectEqual(@as(u32, 1), frame_instances[2].material_index);
+    try std.testing.expectEqual(@as(u32, 2), frame_instances[3].material_index);
 }

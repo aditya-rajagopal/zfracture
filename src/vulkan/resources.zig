@@ -1105,17 +1105,124 @@ pub const QuadSamplers = struct {
     }
 };
 
-pub const TextureTable = struct {
-    /// Internal 1x1 opaque white texture so solid 2D quads share the textured fragment path.
-    white_texture: GPUImage = .{},
-    /// Preallocated handle slots shared across 2D and 3D textures: slot 0 is `.missing_texture`.
-    slots: []GPUImage = &.{},
+/// Fixed-capacity deferred destruction ring for replaced `GPUImage`s so hot-swapping textures
+/// never destroys an image still referenced by an in-flight GPU frame.
+pub const RetiredImages = struct {
+    entries: [capacity]Entry = @splat(.{}),
     count: u32 = 0,
 
+    pub const capacity: u32 = 64;
+
+    pub const Entry = struct {
+        image: GPUImage = .{},
+        retire_after_frame: u64 = 0,
+    };
+
+    pub fn isEntryReady(retire_after_frame: u64, completed_frame_count: u64) bool {
+        return completed_frame_count >= retire_after_frame;
+    }
+
+    pub fn push(
+        self: *RetiredImages,
+        device: *const Device,
+        image: GPUImage,
+        retire_after_frame: u64,
+    ) void {
+        assert(image.image != .null);
+        assert(self.count <= capacity);
+
+        if (self.count == capacity) {
+            // Single-frame burst exceeded the deferred ring; drain GPU work so we never leak.
+            device.waitIdle();
+            self.flushAll(device);
+        }
+        assert(self.count < capacity);
+
+        self.entries[@as(usize, self.count)] = .{
+            .image = image,
+            .retire_after_frame = retire_after_frame,
+        };
+        self.count += 1;
+    }
+
+    pub fn reclaimReady(
+        self: *RetiredImages,
+        device: *const Device,
+        completed_frame_count: u64,
+    ) void {
+        assert(self.count <= capacity);
+
+        var write_index: u32 = 0;
+        var read_index: u32 = 0;
+        while (read_index < self.count) : (read_index += 1) {
+            var entry = self.entries[@as(usize, read_index)];
+            if (isEntryReady(entry.retire_after_frame, completed_frame_count)) {
+                entry.image.deinit(device);
+            } else {
+                self.entries[@as(usize, write_index)] = entry;
+                write_index += 1;
+            }
+        }
+        var clear_index = write_index;
+        while (clear_index < self.count) : (clear_index += 1) {
+            self.entries[@as(usize, clear_index)] = .{};
+        }
+        self.count = write_index;
+    }
+
+    pub fn flushAll(self: *RetiredImages, device: *const Device) void {
+        assert(self.count <= capacity);
+
+        while (self.count > 0) {
+            self.count -= 1;
+            self.entries[@as(usize, self.count)].image.deinit(device);
+            self.entries[@as(usize, self.count)] = .{};
+        }
+        assert(self.count == 0);
+    }
+};
+
+pub const TextureTable = struct {
+    /// Preallocated handle slots shared across 2D and 3D textures:
+    /// slot 0 = `.missing_texture`, slot 1 = built-in 1x1 white (for 2D solid quads),
+    /// followed by optional 3D fallback slots and user textures.
+    slots: []Slot = &.{},
+    slot_generations: []u64 = &.{},
+    synced_generations: [frames_in_flight_max][]u64 = @splat(&.{}),
+    table_generation: u64 = 0,
+    frame_synced_generations: [frames_in_flight_max]u64 = @splat(0),
+    dirty_high_water: u32 = 0,
+    scratch_image_infos: []vk.DescriptorImageInfo = &.{},
+    scratch_descriptor_writes: []vk.WriteDescriptorSet = &.{},
+    retired: RetiredImages = .{},
+    bindless_set_layout: vk.DescriptorSetLayout = .null,
+    bindless_pool: vk.DescriptorPool = .null,
+    bindless_sets: [frames_in_flight_max]vk.DescriptorSet = @splat(.null),
+    count: u32 = 0,
+    immutable_slot_count: u32 = 0,
+
+    pub const frames_in_flight_max: u32 = 2;
     pub const default_slot_capacity: u32 = 128;
+    pub const missing_slot_index: u32 = 0;
+    pub const white_slot_index: u32 = 1;
+
+    pub const SlotState = enum(u8) {
+        empty,
+        owned,
+        placeholder,
+    };
+
+    pub const Slot = struct {
+        image: GPUImage = .{},
+        state: SlotState = .empty,
+        intended_format: vk.Format = .undefined,
+    };
+
+    pub const ReplaceError = error{InvalidTextureHandle} || GPUImage.UploadError;
 
     pub const Resolved = struct {
         texture: *const GPUImage,
+        slot_index: u32,
         is_fallback: bool,
     };
 
@@ -1126,47 +1233,152 @@ pub const TextureTable = struct {
         slot_capacity: u32,
         missing_texture_color: Color,
     ) !TextureTable {
-        assert(slot_capacity >= 1);
+        assert(slot_capacity >= 2);
+        if (slot_capacity > device.selected_device.max_bindless_sampled_images) {
+            return error.TextureTableExceedsDeviceLimit;
+        }
 
-        const slots = try gpa.alloc(GPUImage, @as(usize, slot_capacity));
+        const slot_count_usize: usize = @intCast(slot_capacity);
+        const slots = try gpa.alloc(Slot, slot_count_usize);
         errdefer gpa.free(slots);
         @memset(slots, .{});
 
-        var table: TextureTable = .{ .slots = slots };
+        const slot_generations = try gpa.alloc(u64, slot_count_usize);
+        errdefer gpa.free(slot_generations);
+        @memset(slot_generations, 0);
 
-        const white_pixels = [_]u32{0xFFFF_FFFF};
-        table.white_texture = try GPUImage.uploadFromBytes(
-            device,
-            transfer,
-            .{
-                .width = 1,
-                .height = 1,
-                .format = .b8g8r8a8_srgb,
-                .generate_mipmaps = false,
-                .label = "builtin:white_1x1",
-            },
-            std.mem.sliceAsBytes(&white_pixels),
-        );
-        errdefer table.white_texture.deinit(device);
+        var synced_generations: [frames_in_flight_max][]u64 = @splat(&.{});
+        var synced_initialized: u32 = 0;
+        errdefer {
+            var index = synced_initialized;
+            while (index > 0) {
+                index -= 1;
+                gpa.free(synced_generations[@as(usize, index)]);
+            }
+        }
+        while (synced_initialized < frames_in_flight_max) : (synced_initialized += 1) {
+            const slice = try gpa.alloc(u64, slot_count_usize);
+            @memset(slice, 0);
+            synced_generations[@as(usize, synced_initialized)] = slice;
+        }
+
+        const scratch_image_infos = try gpa.alloc(vk.DescriptorImageInfo, slot_count_usize);
+        errdefer gpa.free(scratch_image_infos);
+
+        const scratch_descriptor_writes = try gpa.alloc(vk.WriteDescriptorSet, slot_count_usize);
+        errdefer gpa.free(scratch_descriptor_writes);
+
+        const vk_device = device.vk_device;
+        const logical_device = device.logical_device;
+
+        const binding_flags = [_]vk.DescriptorBindingFlags{.{
+            .update_after_bind = true,
+            .partially_bound = true,
+        }};
+        const binding_flags_info = vk.DescriptorSetLayoutBindingFlagsCreateInfo{
+            .binding_count = binding_flags.len,
+            .p_binding_flags = &binding_flags,
+        };
+        const bindings = [_]vk.DescriptorSetLayoutBinding{.{
+            .binding = 0,
+            .descriptor_type = .sampled_image,
+            .descriptor_count = slot_capacity,
+            .stage_flags = .{ .fragment = true },
+        }};
+        const bindless_set_layout = try vk_device.createDescriptorSetLayout(logical_device, &.{
+            .p_next = &binding_flags_info,
+            .flags = .{ .update_after_bind_pool = true },
+            .binding_count = bindings.len,
+            .p_bindings = &bindings,
+        }, null);
+        errdefer vk_device.destroyDescriptorSetLayout(logical_device, bindless_set_layout, null);
+        assert(bindless_set_layout != .null);
+
+        const pool_sizes = [_]vk.DescriptorPoolSize{.{
+            .type = .sampled_image,
+            .descriptor_count = slot_capacity * frames_in_flight_max,
+        }};
+        const bindless_pool = try vk_device.createDescriptorPool(logical_device, &.{
+            .flags = .{ .update_after_bind = true },
+            .max_sets = frames_in_flight_max,
+            .pool_size_count = pool_sizes.len,
+            .p_pool_sizes = &pool_sizes,
+        }, null);
+        errdefer vk_device.destroyDescriptorPool(logical_device, bindless_pool, null);
+        assert(bindless_pool != .null);
+
+        const set_layouts: [frames_in_flight_max]vk.DescriptorSetLayout =
+            @splat(bindless_set_layout);
+        var bindless_sets: [frames_in_flight_max]vk.DescriptorSet = @splat(.null);
+        try vk_device.allocateDescriptorSets(logical_device, &.{
+            .descriptor_pool = bindless_pool,
+            .descriptor_set_count = frames_in_flight_max,
+            .p_set_layouts = &set_layouts,
+        }, &bindless_sets);
+        for (bindless_sets) |set| assert(set != .null);
 
         const missing_pixels = [_]u32{missing_texture_color.toARGB()};
-        table.slots[0] = try GPUImage.uploadFromBytes(
-            device,
-            transfer,
-            .{
-                .width = 1,
-                .height = 1,
-                .format = .b8g8r8a8_srgb,
-                .generate_mipmaps = false,
-                .label = "builtin:missing_1x1",
-            },
-            std.mem.sliceAsBytes(&missing_pixels),
-        );
-        table.count = 1;
+        slots[missing_slot_index] = .{
+            .image = try GPUImage.uploadFromBytes(
+                device,
+                transfer,
+                .{
+                    .width = 1,
+                    .height = 1,
+                    .format = .b8g8r8a8_srgb,
+                    .generate_mipmaps = false,
+                    .label = "builtin:missing_1x1",
+                },
+                std.mem.sliceAsBytes(&missing_pixels),
+            ),
+            .state = .owned,
+            .intended_format = .b8g8r8a8_srgb,
+        };
+        errdefer slots[missing_slot_index].image.deinit(device);
+        slot_generations[missing_slot_index] = 1;
 
-        assert(table.count == 1);
-        assert(table.white_texture.view != .null);
-        assert(table.slots[0].view != .null);
+        const white_pixels = [_]u32{0xFFFF_FFFF};
+        slots[white_slot_index] = .{
+            .image = try GPUImage.uploadFromBytes(
+                device,
+                transfer,
+                .{
+                    .width = 1,
+                    .height = 1,
+                    .format = .b8g8r8a8_srgb,
+                    .generate_mipmaps = false,
+                    .label = "builtin:white_1x1",
+                },
+                std.mem.sliceAsBytes(&white_pixels),
+            ),
+            .state = .owned,
+            .intended_format = .b8g8r8a8_srgb,
+        };
+        errdefer slots[white_slot_index].image.deinit(device);
+        slot_generations[white_slot_index] = 1;
+
+        var table: TextureTable = .{
+            .slots = slots,
+            .slot_generations = slot_generations,
+            .synced_generations = synced_generations,
+            .table_generation = 1,
+            .frame_synced_generations = @splat(0),
+            .dirty_high_water = 2,
+            .scratch_image_infos = scratch_image_infos,
+            .scratch_descriptor_writes = scratch_descriptor_writes,
+            .bindless_set_layout = bindless_set_layout,
+            .bindless_pool = bindless_pool,
+            .bindless_sets = bindless_sets,
+            .count = 2,
+            .immutable_slot_count = 2,
+        };
+        for (0..frames_in_flight_max) |frame_usize| {
+            table.syncFrameDescriptors(device, @intCast(frame_usize));
+        }
+
+        assert(table.count == 2);
+        assert(table.slots[missing_slot_index].image.view != .null);
+        assert(table.slots[white_slot_index].image.view != .null);
         return table;
     }
 
@@ -1175,21 +1387,139 @@ pub const TextureTable = struct {
         gpa: std.mem.Allocator,
         device: *const Device,
     ) void {
-        assert(self.count >= 1);
+        assert(self.count >= 2);
         assert(self.count <= self.slots.len);
-        assert(self.white_texture.view != .null);
+        assert(self.bindless_pool != .null);
+        assert(self.bindless_set_layout != .null);
+
+        self.retired.flushAll(device);
+
+        const vk_device = device.vk_device;
+        const logical_device = device.logical_device;
+        vk_device.destroyDescriptorPool(logical_device, self.bindless_pool, null);
+        vk_device.destroyDescriptorSetLayout(logical_device, self.bindless_set_layout, null);
 
         var slot_index: u32 = self.count;
         while (slot_index > 0) {
             slot_index -= 1;
-            self.slots[@as(usize, slot_index)].deinit(device);
+            const slot = &self.slots[@as(usize, slot_index)];
+            switch (slot.state) {
+                .owned => slot.image.deinit(device),
+                .placeholder => assert(slot.image.image == .null),
+                .empty => unreachable,
+            }
         }
+        gpa.free(self.scratch_descriptor_writes);
+        gpa.free(self.scratch_image_infos);
+        var frame_index: u32 = frames_in_flight_max;
+        while (frame_index > 0) {
+            frame_index -= 1;
+            gpa.free(self.synced_generations[@as(usize, frame_index)]);
+        }
+        gpa.free(self.slot_generations);
         gpa.free(self.slots);
-        self.white_texture.deinit(device);
         self.* = .{};
 
         assert(self.count == 0);
-        assert(self.white_texture.view == .null);
+        assert(self.bindless_pool == .null);
+        assert(self.bindless_set_layout == .null);
+    }
+
+    pub fn hasCapacity(self: *const TextureTable) bool {
+        assert(self.count <= self.slots.len);
+        return self.count < self.slots.len;
+    }
+
+    pub fn markCurrentSlotsImmutable(self: *TextureTable) void {
+        assert(self.count >= self.immutable_slot_count);
+        assert(self.count <= self.slots.len);
+        self.immutable_slot_count = self.count;
+    }
+
+    pub fn missingTexture(self: *const TextureTable) *const GPUImage {
+        assert(self.count > missing_slot_index);
+        assert(self.slots[missing_slot_index].state == .owned);
+        assert(self.slots[missing_slot_index].image.view != .null);
+        return &self.slots[missing_slot_index].image;
+    }
+
+    pub fn whiteTexture(self: *const TextureTable) *const GPUImage {
+        assert(self.count > white_slot_index);
+        assert(self.slots[white_slot_index].state == .owned);
+        assert(self.slots[white_slot_index].image.view != .null);
+        return &self.slots[white_slot_index].image;
+    }
+
+    /// Flushes any newly created, replaced, or rolled-back texture slots into `frame_index`'s
+    /// bindless Set 1 descriptor set. Caller must only invoke this after `frame_index`'s
+    /// `in_flight_fence` has signaled so no in-flight GPU work can race on overwritten slots.
+    pub fn syncFrameDescriptors(
+        self: *TextureTable,
+        device: *const Device,
+        frame_index: u32,
+    ) void {
+        assert(frame_index < frames_in_flight_max);
+        assert(self.count >= 2);
+        assert(self.count <= self.slots.len);
+        assert(self.dirty_high_water <= self.slots.len);
+        const frame_usize: usize = @intCast(frame_index);
+        if (self.frame_synced_generations[frame_usize] == self.table_generation) {
+            return;
+        }
+        const descriptor_set = self.bindless_sets[frame_usize];
+        assert(descriptor_set != .null);
+
+        const synced = self.synced_generations[frame_usize];
+        const fallback_view = self.slots[missing_slot_index].image.view;
+        assert(fallback_view != .null);
+
+        var write_count: usize = 0;
+        for (0..@as(usize, self.dirty_high_water)) |slot_usize| {
+            const current_generation = self.slot_generations[slot_usize];
+            if (current_generation == synced[slot_usize]) continue;
+
+            const view = if (slot_usize < @as(usize, self.count) and
+                self.slots[slot_usize].state == .owned)
+                self.slots[slot_usize].image.view
+            else
+                fallback_view;
+            assert(view != .null);
+
+            self.scratch_image_infos[write_count] = .{
+                .sampler = .null,
+                .image_view = view,
+                .image_layout = .shader_read_only_optimal,
+            };
+            self.scratch_descriptor_writes[write_count] = .{
+                .dst_set = descriptor_set,
+                .dst_binding = 0,
+                .dst_array_element = @intCast(slot_usize),
+                .descriptor_count = 1,
+                .descriptor_type = .sampled_image,
+                .p_image_info = self.scratch_image_infos[write_count..].ptr,
+                .p_buffer_info = undefined,
+                .p_texel_buffer_view = undefined,
+            };
+            synced[slot_usize] = current_generation;
+            write_count += 1;
+        }
+
+        if (write_count > 0) {
+            device.vk_device.updateDescriptorSets(
+                device.logical_device,
+                self.scratch_descriptor_writes[0..write_count],
+                null,
+            );
+        }
+        self.frame_synced_generations[frame_usize] = self.table_generation;
+    }
+
+    pub fn reclaimRetired(
+        self: *TextureTable,
+        device: *const Device,
+        completed_frame_count: u64,
+    ) void {
+        self.retired.reclaimReady(device, completed_frame_count);
     }
 
     /// Destroys any slots uploaded above `saved_count`, restoring the table high-water mark on
@@ -1199,13 +1529,32 @@ pub const TextureTable = struct {
         device: *const Device,
         saved_count: u32,
     ) void {
-        assert(saved_count >= 1);
+        assert(saved_count >= self.immutable_slot_count);
         assert(saved_count <= self.count);
         assert(self.count <= self.slots.len);
 
         while (self.count > saved_count) {
             self.count -= 1;
-            self.slots[@as(usize, self.count)].deinit(device);
+            const slot_usize: usize = @intCast(self.count);
+            const slot = &self.slots[slot_usize];
+            switch (slot.state) {
+                .owned => slot.image.deinit(device),
+                .placeholder => assert(slot.image.image == .null),
+                .empty => unreachable,
+            }
+            slot.* = .{};
+            var ever_synced = false;
+            for (0..frames_in_flight_max) |frame_usize| {
+                if (self.synced_generations[frame_usize][slot_usize] != 0) {
+                    ever_synced = true;
+                }
+            }
+            if (ever_synced) {
+                self.slot_generations[slot_usize] += 1;
+                self.table_generation += 1;
+            } else {
+                self.slot_generations[slot_usize] = 0;
+            }
         }
     }
 
@@ -1216,21 +1565,119 @@ pub const TextureTable = struct {
         config: GPUImage.UploadConfig,
         pixel_bytes: []const u8,
     ) !u32 {
-        assert(self.count >= 1);
+        assert(self.count >= 2);
         assert(self.count <= self.slots.len);
+        assert(config.format != .undefined);
         if (self.count >= self.slots.len) return error.TextureTableFull;
 
         const slot_index = self.count;
-        self.slots[@as(usize, slot_index)] = try GPUImage.uploadFromBytes(
+        const slot_usize: usize = @intCast(slot_index);
+        assert(self.slots[slot_usize].state == .empty);
+        const uploaded = try GPUImage.uploadFromBytes(
             device,
             transfer,
             config,
             pixel_bytes,
         );
+        self.slots[slot_usize] = .{
+            .image = uploaded,
+            .state = .owned,
+            .intended_format = config.format,
+        };
+        self.slot_generations[slot_usize] += 1;
         self.count += 1;
+        self.dirty_high_water = @max(self.dirty_high_water, self.count);
+        self.table_generation += 1;
 
-        assert(slot_index > 0);
+        assert(slot_index >= 2);
         return slot_index;
+    }
+
+    /// Reserves a unique user slot in `.placeholder` state when a texture load fails so the caller
+    /// keeps a reloadable handle that displays the fallback texture until a later reload succeeds.
+    /// Returns `null` only when the table has no free slots left.
+    pub fn reservePlaceholderSlot(self: *TextureTable, format: vk.Format) ?u32 {
+        assert(self.count >= 2);
+        assert(self.count <= self.slots.len);
+        assert(format != .undefined);
+        if (self.count >= self.slots.len) return null;
+
+        const slot_index = self.count;
+        const slot_usize: usize = @intCast(slot_index);
+        assert(self.slots[slot_usize].state == .empty);
+        self.slots[slot_usize] = .{
+            .image = .{},
+            .state = .placeholder,
+            .intended_format = format,
+        };
+        self.slot_generations[slot_usize] += 1;
+        self.count += 1;
+        self.dirty_high_water = @max(self.dirty_high_water, self.count);
+        self.table_generation += 1;
+
+        assert(slot_index >= 2);
+        return slot_index;
+    }
+
+    /// Runtime validation for hot-swap/reload targets: rejects `.missing_texture`, immutable
+    /// built-in slots, out-of-range handles, and format mismatches.
+    pub fn validateMutableSlot(
+        self: *const TextureTable,
+        slot_index: u32,
+        expected_format: vk.Format,
+    ) error{InvalidTextureHandle}!void {
+        assert(self.count >= 2);
+        assert(self.count <= self.slots.len);
+        assert(expected_format != .undefined);
+        if (slot_index < self.immutable_slot_count or slot_index >= self.count) {
+            return error.InvalidTextureHandle;
+        }
+        const slot = &self.slots[@as(usize, slot_index)];
+        assert(slot.state == .owned or slot.state == .placeholder);
+        if (slot.intended_format != expected_format) {
+            return error.InvalidTextureHandle;
+        }
+    }
+
+    /// Atomically replaces an existing owned or placeholder user slot with a newly uploaded image.
+    /// Owned slots retire their previous `GPUImage` for deferred destruction after
+    /// `retire_after_frame`; placeholder slots transition to `.owned` without retiring slot 0.
+    pub fn replaceSlotFromBytes(
+        self: *TextureTable,
+        device: *const Device,
+        transfer: *TransferContext,
+        slot_index: u32,
+        config: GPUImage.UploadConfig,
+        pixel_bytes: []const u8,
+        retire_after_frame: u64,
+    ) ReplaceError!void {
+        try self.validateMutableSlot(slot_index, config.format);
+        const slot_usize: usize = @intCast(slot_index);
+
+        const replacement = try GPUImage.uploadFromBytes(
+            device,
+            transfer,
+            config,
+            pixel_bytes,
+        );
+        const slot = &self.slots[slot_usize];
+        switch (slot.state) {
+            .owned => {
+                const previous = slot.image;
+                slot.image = replacement;
+                self.slot_generations[slot_usize] += 1;
+                self.table_generation += 1;
+                self.retired.push(device, previous, retire_after_frame);
+            },
+            .placeholder => {
+                assert(slot.image.image == .null);
+                slot.image = replacement;
+                slot.state = .owned;
+                self.slot_generations[slot_usize] += 1;
+                self.table_generation += 1;
+            },
+            .empty => unreachable,
+        }
     }
 
     pub fn createPremultipliedSRGBFromPixels(
@@ -1257,6 +1704,33 @@ pub const TextureTable = struct {
         const handle: Renderer.TexturePremultipliedSRGB = @fromBackingInt(slot_index);
         assert(handle != .missing_texture);
         return handle;
+    }
+
+    pub fn replacePremultipliedSRGBFromPixels(
+        self: *TextureTable,
+        device: *const Device,
+        transfer: *TransferContext,
+        handle: Renderer.TexturePremultipliedSRGB,
+        width: u32,
+        height: u32,
+        pixels: []const u32,
+        label: []const u8,
+        retire_after_frame: u64,
+    ) ReplaceError!void {
+        try self.replaceSlotFromBytes(
+            device,
+            transfer,
+            @backingInt(handle),
+            .{
+                .width = width,
+                .height = height,
+                .format = .b8g8r8a8_srgb,
+                .generate_mipmaps = false,
+                .label = label,
+            },
+            std.mem.sliceAsBytes(pixels),
+            retire_after_frame,
+        );
     }
 
     pub fn createSRGBFromRGBA(
@@ -1286,6 +1760,34 @@ pub const TextureTable = struct {
         return handle;
     }
 
+    pub fn replaceSRGBFromRGBA(
+        self: *TextureTable,
+        device: *const Device,
+        transfer: *TransferContext,
+        handle: Renderer.TextureSRGB,
+        width: u32,
+        height: u32,
+        rgba_bytes: []const u8,
+        label: []const u8,
+        options: Renderer.TextureUploadOptions,
+        retire_after_frame: u64,
+    ) ReplaceError!void {
+        try self.replaceSlotFromBytes(
+            device,
+            transfer,
+            @backingInt(handle),
+            .{
+                .width = width,
+                .height = height,
+                .format = .r8g8b8a8_srgb,
+                .generate_mipmaps = options.generate_mipmaps,
+                .label = label,
+            },
+            rgba_bytes,
+            retire_after_frame,
+        );
+    }
+
     pub fn createLinearFromRGBA(
         self: *TextureTable,
         device: *const Device,
@@ -1313,19 +1815,61 @@ pub const TextureTable = struct {
         return handle;
     }
 
+    pub fn replaceLinearFromRGBA(
+        self: *TextureTable,
+        device: *const Device,
+        transfer: *TransferContext,
+        handle: Renderer.TextureLinear,
+        width: u32,
+        height: u32,
+        rgba_bytes: []const u8,
+        label: []const u8,
+        options: Renderer.TextureUploadOptions,
+        retire_after_frame: u64,
+    ) ReplaceError!void {
+        try self.replaceSlotFromBytes(
+            device,
+            transfer,
+            @backingInt(handle),
+            .{
+                .width = width,
+                .height = height,
+                .format = .r8g8b8a8_unorm,
+                .generate_mipmaps = options.generate_mipmaps,
+                .label = label,
+            },
+            rgba_bytes,
+            retire_after_frame,
+        );
+    }
+
     pub fn resolveSlot(self: *const TextureTable, slot_index: u32) Resolved {
-        assert(self.count >= 1);
+        assert(self.count >= 2);
         assert(self.count <= self.slots.len);
 
-        if (slot_index == 0 or slot_index >= self.count) {
+        if (slot_index == missing_slot_index or slot_index >= self.count) {
             return .{
-                .texture = &self.slots[0],
+                .texture = &self.slots[missing_slot_index].image,
+                .slot_index = missing_slot_index,
                 .is_fallback = true,
             };
         }
-        return .{
-            .texture = &self.slots[@as(usize, slot_index)],
-            .is_fallback = false,
+        const slot = &self.slots[@as(usize, slot_index)];
+        return switch (slot.state) {
+            .owned => blk: {
+                assert(slot.image.view != .null);
+                break :blk .{
+                    .texture = &slot.image,
+                    .slot_index = slot_index,
+                    .is_fallback = false,
+                };
+            },
+            .placeholder => .{
+                .texture = &self.slots[missing_slot_index].image,
+                .slot_index = missing_slot_index,
+                .is_fallback = true,
+            },
+            .empty => unreachable,
         };
     }
 
@@ -1333,26 +1877,120 @@ pub const TextureTable = struct {
         self: *const TextureTable,
         handle: Renderer.TexturePremultipliedSRGB,
     ) Resolved {
-        const resolved = self.resolveSlot(@backingInt(handle));
-        if (!resolved.is_fallback) {
-            assert(resolved.texture.format == .b8g8r8a8_srgb);
+        const slot_index: u32 = @backingInt(handle);
+        const resolved = self.resolveSlot(slot_index);
+        if (slot_index != missing_slot_index and slot_index < self.count) {
+            assert(self.slots[@as(usize, slot_index)].intended_format == .b8g8r8a8_srgb);
         }
         return resolved;
     }
 
     pub fn resolveSRGB(self: *const TextureTable, handle: Renderer.TextureSRGB) Resolved {
-        const resolved = self.resolveSlot(@backingInt(handle));
-        if (!resolved.is_fallback) {
-            assert(resolved.texture.format == .r8g8b8a8_srgb);
+        const slot_index: u32 = @backingInt(handle);
+        const resolved = self.resolveSlot(slot_index);
+        if (slot_index != missing_slot_index and slot_index < self.count) {
+            assert(self.slots[@as(usize, slot_index)].intended_format == .r8g8b8a8_srgb);
         }
         return resolved;
     }
 
     pub fn resolveLinear(self: *const TextureTable, handle: Renderer.TextureLinear) Resolved {
-        const resolved = self.resolveSlot(@backingInt(handle));
-        if (!resolved.is_fallback) {
-            assert(resolved.texture.format == .r8g8b8a8_unorm);
+        const slot_index: u32 = @backingInt(handle);
+        const resolved = self.resolveSlot(slot_index);
+        if (slot_index != missing_slot_index and slot_index < self.count) {
+            assert(self.slots[@as(usize, slot_index)].intended_format == .r8g8b8a8_unorm);
         }
         return resolved;
     }
 };
+
+test "TextureTable placeholder reservation resolves as fallback and validates mutable slots" {
+    var slots: [4]TextureTable.Slot = @splat(.{});
+    var slot_generations: [4]u64 = @splat(0);
+    slots[TextureTable.missing_slot_index] = .{
+        .image = .{
+            .view = @fromBackingInt(@intCast(1)),
+            .width = 1,
+            .height = 1,
+            .format = .b8g8r8a8_srgb,
+        },
+        .state = .owned,
+        .intended_format = .b8g8r8a8_srgb,
+    };
+    slots[TextureTable.white_slot_index] = .{
+        .image = .{
+            .view = @fromBackingInt(@intCast(2)),
+            .width = 1,
+            .height = 1,
+            .format = .b8g8r8a8_srgb,
+        },
+        .state = .owned,
+        .intended_format = .b8g8r8a8_srgb,
+    };
+    var table: TextureTable = .{
+        .slots = &slots,
+        .slot_generations = &slot_generations,
+        .table_generation = 1,
+        .frame_synced_generations = .{ 1, 1 },
+        .dirty_high_water = 2,
+        .count = 2,
+        .immutable_slot_count = 2,
+    };
+
+    // Unchanged table returns immediately from `syncFrameDescriptors` without touching Vulkan.
+    table.syncFrameDescriptors(undefined, 0);
+    table.syncFrameDescriptors(undefined, 1);
+
+    const srgb_slot = table.reservePlaceholderSlot(.r8g8b8a8_srgb).?;
+    try std.testing.expectEqual(@as(u32, 2), srgb_slot);
+    try std.testing.expectEqual(TextureTable.SlotState.placeholder, table.slots[2].state);
+    try std.testing.expectEqual(vk.Format.r8g8b8a8_srgb, table.slots[2].intended_format);
+    try std.testing.expectEqual(@as(u64, 1), table.slot_generations[2]);
+    try std.testing.expectEqual(@as(u64, 2), table.table_generation);
+    try std.testing.expectEqual(@as(u32, 3), table.dirty_high_water);
+
+    const resolved_srgb = table.resolveSRGB(@fromBackingInt(srgb_slot));
+    try std.testing.expect(resolved_srgb.is_fallback);
+    try std.testing.expectEqual(TextureTable.missing_slot_index, resolved_srgb.slot_index);
+
+    const linear_slot = table.reservePlaceholderSlot(.r8g8b8a8_unorm).?;
+    try std.testing.expectEqual(@as(u32, 3), linear_slot);
+    try std.testing.expectEqual(@as(u64, 3), table.table_generation);
+    try std.testing.expectEqual(@as(u32, 4), table.dirty_high_water);
+    const resolved_linear = table.resolveLinear(@fromBackingInt(linear_slot));
+    try std.testing.expect(resolved_linear.is_fallback);
+    try std.testing.expectEqual(TextureTable.missing_slot_index, resolved_linear.slot_index);
+
+    // Table is now full: reserving another placeholder returns null.
+    try std.testing.expectEqual(@as(?u32, null), table.reservePlaceholderSlot(.r8g8b8a8_srgb));
+
+    // Mutable validation rejects missing, immutable, out-of-range, and wrong-format handles.
+    try std.testing.expectError(
+        error.InvalidTextureHandle,
+        table.validateMutableSlot(TextureTable.missing_slot_index, .b8g8r8a8_srgb),
+    );
+    try std.testing.expectError(
+        error.InvalidTextureHandle,
+        table.validateMutableSlot(TextureTable.white_slot_index, .b8g8r8a8_srgb),
+    );
+    try std.testing.expectError(
+        error.InvalidTextureHandle,
+        table.validateMutableSlot(99, .r8g8b8a8_srgb),
+    );
+    try std.testing.expectError(
+        error.InvalidTextureHandle,
+        table.validateMutableSlot(srgb_slot, .r8g8b8a8_unorm),
+    );
+    try table.validateMutableSlot(srgb_slot, .r8g8b8a8_srgb);
+    try table.validateMutableSlot(linear_slot, .r8g8b8a8_unorm);
+}
+
+test "RetiredImages.isEntryReady gates reclamation on completed frame count" {
+    try std.testing.expect(!RetiredImages.isEntryReady(2, 0));
+    try std.testing.expect(!RetiredImages.isEntryReady(2, 1));
+    try std.testing.expect(RetiredImages.isEntryReady(2, 2));
+    try std.testing.expect(RetiredImages.isEntryReady(2, 3));
+    try std.testing.expect(RetiredImages.isEntryReady(0, 0));
+    try std.testing.expect(!RetiredImages.isEntryReady(100, 99));
+    try std.testing.expect(RetiredImages.isEntryReady(100, 100));
+}

@@ -40,6 +40,9 @@ pub const SelectedDevice = struct {
     supports_device_local_host_visible: bool,
     supports_sampler_anisotropy: bool,
     supports_depth_clamp: bool,
+    supports_multi_draw_indirect: bool,
+    max_bindless_sampled_images: u32,
+    max_draw_indirect_count: u32,
     swapchain_maintenance_1: SwapchainMaintenanceVariant,
     properties: vk.PhysicalDeviceProperties,
     driver_properties: vk.PhysicalDeviceDriverProperties,
@@ -50,6 +53,7 @@ const Vulkan14FeatureSupport = struct {
     swapchain_maintenance_1: SwapchainMaintenanceVariant,
     sampler_anisotropy: bool,
     depth_clamp: bool,
+    multi_draw_indirect: bool,
 };
 
 const SurfaceMaintenanceSupport = struct {
@@ -216,6 +220,11 @@ pub fn init(config: InitConfig) !Device {
     };
     var features_12: vk.PhysicalDeviceVulkan12Features = .{
         .p_next = &features_13,
+        .descriptor_indexing = .true,
+        .shader_sampled_image_array_non_uniform_indexing = .true,
+        .descriptor_binding_sampled_image_update_after_bind = .true,
+        .descriptor_binding_partially_bound = .true,
+        .runtime_descriptor_array = .true,
         .scalar_block_layout = .true,
     };
     // Slang lowers HLSL `SV_VertexID` / `SV_InstanceID` using SPIR-V `BaseVertex` / `BaseInstance`
@@ -224,9 +233,15 @@ pub fn init(config: InitConfig) !Device {
         .p_next = &features_12,
         .shader_draw_parameters = .true,
     };
+    const multi_draw_indirect_flag: vk.Bool32 = if (selected_device.supports_multi_draw_indirect)
+        .true
+    else
+        .false;
     var features_2: vk.PhysicalDeviceFeatures2 = .{
         .p_next = &features_11,
         .features = .{
+            .multi_draw_indirect = multi_draw_indirect_flag,
+            .draw_indirect_first_instance = multi_draw_indirect_flag,
             .sampler_anisotropy = if (selected_device.supports_sampler_anisotropy)
                 .true
             else
@@ -399,18 +414,23 @@ fn evaluatePhysicalDevice(
 ) !?SelectedDevice {
     assert(surface != .null);
 
-    var driver_properties: vk.PhysicalDeviceDriverProperties = .{
-        .driver_id = undefined,
-        .driver_name = undefined,
-        .driver_info = undefined,
-        .conformance_version = undefined,
-    };
+    // Query `PhysicalDeviceVulkan12Properties` (which supersedes `PhysicalDeviceDriverProperties`)
+    // to retrieve driver info and update-after-bind sampled-image limits in one `p_next` chain.
+    var properties_12: vk.PhysicalDeviceVulkan12Properties = undefined;
+    properties_12.s_type = .physical_device_vulkan_1_2_properties;
+    properties_12.p_next = null;
     var properties2: vk.PhysicalDeviceProperties2 = .{
-        .p_next = &driver_properties,
+        .p_next = &properties_12,
         .properties = undefined,
     };
     vk_instance.getPhysicalDeviceProperties2(physical_device, &properties2);
 
+    const driver_properties: vk.PhysicalDeviceDriverProperties = .{
+        .driver_id = properties_12.driver_id,
+        .driver_name = properties_12.driver_name,
+        .driver_info = properties_12.driver_info,
+        .conformance_version = properties_12.conformance_version,
+    };
     const properties = properties2.properties;
     const device_name = std.mem.sliceTo(&properties.device_name, 0);
     const driver_name = std.mem.sliceTo(&driver_properties.driver_name, 0);
@@ -465,6 +485,25 @@ fn evaluatePhysicalDevice(
         return null;
     }
 
+    const max_bindless_per_pool = @divFloor(
+        properties_12.max_update_after_bind_descriptors_in_all_pools,
+        2,
+    );
+    const max_bindless_sampled_images = @min(
+        properties_12.max_per_stage_descriptor_update_after_bind_sampled_images,
+        @min(
+            properties_12.max_descriptor_set_update_after_bind_sampled_images,
+            max_bindless_per_pool,
+        ),
+    );
+    if (max_bindless_sampled_images < 128) {
+        std.log.info(
+            "    Skipped: bindless sampled-image limit ({d}) below 128",
+            .{max_bindless_sampled_images},
+        );
+        return null;
+    }
+
     const supports_device_local_host_visible = supportsDeviceLocalHostVisibleMemory(
         vk_instance,
         physical_device,
@@ -485,6 +524,12 @@ fn evaluatePhysicalDevice(
         .supports_device_local_host_visible = supports_device_local_host_visible,
         .supports_sampler_anisotropy = feature_support.sampler_anisotropy,
         .supports_depth_clamp = feature_support.depth_clamp,
+        .supports_multi_draw_indirect = feature_support.multi_draw_indirect,
+        .max_bindless_sampled_images = max_bindless_sampled_images,
+        .max_draw_indirect_count = if (feature_support.multi_draw_indirect)
+            properties.limits.max_draw_indirect_count
+        else
+            0,
         .swapchain_maintenance_1 = feature_support.swapchain_maintenance_1,
         .properties = properties,
         .driver_properties = driver_properties,
@@ -511,34 +556,45 @@ fn queryVulkan14Features(
     vk_instance.getPhysicalDeviceFeatures2(physical_device, &features2);
 
     const has_shader_draw_parameters = features_11.shader_draw_parameters == .true;
+    const has_descriptor_indexing = features_12.descriptor_indexing == .true and
+        features_12.shader_sampled_image_array_non_uniform_indexing == .true and
+        features_12.descriptor_binding_sampled_image_update_after_bind == .true and
+        features_12.descriptor_binding_partially_bound == .true and
+        features_12.runtime_descriptor_array == .true;
     const has_scalar_block_layout = features_12.scalar_block_layout == .true;
     const has_dynamic_rendering = features_13.dynamic_rendering == .true;
     const has_synchronization_2 = features_13.synchronization_2 == .true;
     const has_push_descriptor = features_14.push_descriptor == .true;
     const has_sampler_anisotropy = features2.features.sampler_anisotropy == .true;
     const has_depth_clamp = features2.features.depth_clamp == .true;
+    const has_multi_draw_indirect = features2.features.multi_draw_indirect == .true and
+        features2.features.draw_indirect_first_instance == .true;
     const active_maintenance: SwapchainMaintenanceVariant = if (extension_maintenance != .none and
         features_swapchain_maintenance_1.swapchain_maintenance_1 == .true)
         extension_maintenance
     else
         .none;
     std.log.debug(
-        "    Vulkan 1.4 features: shader_draw_parameters={}, scalar_block_layout={}, " ++
-            "dynamic_rendering={}, synchronization_2={}, push_descriptor={}, " ++
-            "sampler_anisotropy={}, depth_clamp={}, swapchain_maintenance1={t}",
+        "    Vulkan 1.4 features: shader_draw_parameters={}, descriptor_indexing={}, " ++
+            "scalar_block_layout={}, dynamic_rendering={}, synchronization_2={}, " ++
+            "push_descriptor={}, sampler_anisotropy={}, depth_clamp={}, " ++
+            "multi_draw_indirect={}, swapchain_maintenance1={t}",
         .{
             has_shader_draw_parameters,
+            has_descriptor_indexing,
             has_scalar_block_layout,
             has_dynamic_rendering,
             has_synchronization_2,
             has_push_descriptor,
             has_sampler_anisotropy,
             has_depth_clamp,
+            has_multi_draw_indirect,
             active_maintenance,
         },
     );
 
     if (!(has_shader_draw_parameters and
+        has_descriptor_indexing and
         has_scalar_block_layout and
         has_dynamic_rendering and
         has_synchronization_2 and
@@ -550,6 +606,7 @@ fn queryVulkan14Features(
         .swapchain_maintenance_1 = active_maintenance,
         .sampler_anisotropy = has_sampler_anisotropy,
         .depth_clamp = has_depth_clamp,
+        .multi_draw_indirect = has_multi_draw_indirect,
     };
 }
 
@@ -796,13 +853,17 @@ fn logSelectedDevice(selected: SelectedDevice) void {
     );
     std.log.info(
         "    Memory: device_local_host_visible={}, swapchain_maintenance1={t}, " ++
-            "sampler_anisotropy={} (max={d:.1}x), depth_clamp={}",
+            "sampler_anisotropy={} (max={d:.1}x), depth_clamp={}, " ++
+            "bindless_images_max={d}, multi_draw_indirect={} (max={d})",
         .{
             selected.supports_device_local_host_visible,
             selected.swapchain_maintenance_1,
             selected.supports_sampler_anisotropy,
             selected.properties.limits.max_sampler_anisotropy,
             selected.supports_depth_clamp,
+            selected.max_bindless_sampled_images,
+            selected.supports_multi_draw_indirect,
+            selected.max_draw_indirect_count,
         },
     );
 }

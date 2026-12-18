@@ -13,6 +13,10 @@ struct GpuQuad {
     float uv_min_y;
     float uv_max_x;
     float uv_max_y;
+    float inv_texture_width;
+    float inv_texture_height;
+    uint texture_index;
+    uint sampler_index;
 };
 
 struct QuadPushConstants {
@@ -23,9 +27,6 @@ struct QuadPushConstants {
     float viewport_center_y;
     float framebuffer_width;
     float framebuffer_height;
-    uint first_quad;
-    float inv_texture_width;
-    float inv_texture_height;
 };
 
 [[vk::push_constant]]
@@ -35,16 +36,21 @@ QuadPushConstants push;
 StructuredBuffer<GpuQuad> quads;
 
 [[vk::binding(1, 0)]]
-Texture2D quad_texture;
+SamplerState nearest_sampler;
 
 [[vk::binding(2, 0)]]
-SamplerState quad_sampler;
+SamplerState linear_sampler;
+
+[[vk::binding(0, 1)]]
+Texture2D<float4> bindless_textures[];
 
 struct VertexOutput {
     float4 position : SV_Position;
     float4 color : COLOR0;
     float2 uv : TEXCOORD0;
     nointerpolation float4 uv_clamp : TEXCOORD1;
+    nointerpolation uint texture_index : TEXCOORD2;
+    nointerpolation uint sampler_index : TEXCOORD3;
 };
 
 static const float2 quad_corners[6] = {
@@ -57,9 +63,13 @@ static const float2 quad_corners[6] = {
 };
 
 [shader("vertex")]
-VertexOutput vertexMain(uint vertex_index : SV_VertexID, uint instance_index : SV_InstanceID) {
-    // Slang lowers SV_InstanceID to zero-based per draw call, so index explicitly via first_quad.
-    GpuQuad quad = quads[push.first_quad + instance_index];
+VertexOutput vertexMain(
+    uint vertex_index : SV_VertexID,
+    uint instance_index : SV_VulkanInstanceID
+) {
+    // SV_VulkanInstanceID reads BuiltIn InstanceIndex (`first_instance + instance`), matching
+    // `vkCmdDraw`'s `batch_start` directly without a push constant offset.
+    GpuQuad quad = quads[instance_index];
     float2 corner = quad_corners[vertex_index];
 
     float2 right = float2(quad.right_x, quad.right_y);
@@ -76,7 +86,7 @@ VertexOutput vertexMain(uint vertex_index : SV_VertexID, uint instance_index : S
     float2 uv_max = float2(quad.uv_max_x, quad.uv_max_y);
     float2 uv_low = min(uv_min, uv_max);
     float2 uv_high = max(uv_min, uv_max);
-    float2 half_texel = 0.5 * float2(push.inv_texture_width, push.inv_texture_height);
+    float2 half_texel = 0.5 * float2(quad.inv_texture_width, quad.inv_texture_height);
     // Clamp samples to half a texel inside the source rect so bilinear filtering never bleeds
     // neighboring atlas cells; max() guards against 1-ULP inversion on 1-texel regions.
     float2 clamp_min = uv_low + half_texel;
@@ -87,11 +97,19 @@ VertexOutput vertexMain(uint vertex_index : SV_VertexID, uint instance_index : S
     output.color = float4(quad.color_r, quad.color_g, quad.color_b, quad.color_a);
     output.uv = lerp(uv_min, uv_max, corner);
     output.uv_clamp = float4(clamp_min, clamp_max);
+    output.texture_index = quad.texture_index;
+    output.sampler_index = quad.sampler_index;
     return output;
 }
 
 [shader("fragment")]
 float4 fragmentMain(VertexOutput input) : SV_Target {
     float2 clamped_uv = clamp(input.uv, input.uv_clamp.xy, input.uv_clamp.zw);
-    return quad_texture.Sample(quad_sampler, clamped_uv) * input.color;
+    // 2D textures have a single mip level (`mip_levels = 1`), so explicit LOD 0 avoids
+    // implicit-derivative divergence when adjacent quads in one draw use different textures.
+    Texture2D<float4> texture = bindless_textures[NonUniformResourceIndex(input.texture_index)];
+    float4 texel = input.sampler_index == 0
+        ? texture.SampleLevel(nearest_sampler, clamped_uv, 0.0)
+        : texture.SampleLevel(linear_sampler, clamped_uv, 0.0);
+    return texel * input.color;
 }

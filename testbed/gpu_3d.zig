@@ -68,11 +68,15 @@ pub fn main(init: std.process.Init) !void {
         "Controls: ESDF ground pan, Scroll zoom, C ARPG/Orbit (Orbit: LMB orbit, RMB pan), " ++
             "R reset camera, N sun on/off, L sun orbit, V debug view, ,/. Hi-Z mip, " ++
             "G GI on/off, P GI probe spacing, H shadows, T AgX look, B bloom, [/] exposure EV, " ++
-            "Space pause, Alt+Enter fullscreen, Esc quit",
+            "K hot-swap floor texture, Space pause, Alt+Enter fullscreen, Esc quit",
         .{},
     );
     platform.setCursorHidden(false);
     platform.showWindow();
+
+    var reload_scratch_arena = std.heap.ArenaAllocator.init(gpa);
+    defer reload_scratch_arena.deinit();
+    var floor_texture_swapped = false;
 
     var scene_camera = SceneCamera.init();
     const minimized_poll_duration: std.Io.Duration = .fromNanoseconds(
@@ -179,6 +183,27 @@ pub fn main(init: std.process.Init) !void {
         if (action.reset_camera) {
             scene_camera.reset();
             std.log.info("Camera reset ({s})", .{scene_camera.modeLabel()});
+        }
+        if (action.swap_floor_texture) {
+            const next_swapped = !floor_texture_swapped;
+            const next_path: []const u8 = if (next_swapped)
+                "assets/textures/paving2.png"
+            else
+                "assets/textures/cobblestone.png";
+            defer _ = reload_scratch_arena.reset(.retain_capacity);
+            if (renderer.reloadTextureSRGB(
+                io,
+                gpa,
+                reload_scratch_arena.allocator(),
+                assets.cobblestone_srgb,
+                next_path,
+                .{},
+            )) {
+                floor_texture_swapped = next_swapped;
+                std.log.info("Hot-swapped floor texture -> {s}", .{next_path});
+            } else |err| {
+                std.log.err("Failed to hot-swap floor texture to {s}: {t}", .{ next_path, err });
+            }
         }
         if (!animation_paused) {
             elapsed_seconds += delta_time_seconds;
@@ -303,14 +328,16 @@ pub fn main(init: std.process.Init) !void {
         }
         if (report.dropped_quad_count > 0 or
             report.dropped_text_byte_count > 0 or
-            report.dropped_instance_count > 0)
+            report.dropped_instance_count > 0 or
+            report.dropped_material_count > 0)
         {
             std.log.warn(
-                "Frame capacity exceeded (quads={d}, text_bytes={d}, instances={d})",
+                "Frame capacity exceeded (quads={d}, text_bytes={d}, instances={d}, materials={d})",
                 .{
                     report.dropped_quad_count,
                     report.dropped_text_byte_count,
                     report.dropped_instance_count,
+                    report.dropped_material_count,
                 },
             );
         }
@@ -442,16 +469,23 @@ fn recordDungeonScene(
     assert(elapsed_seconds >= 0.0);
 
     // --- 1. Tiled room floors (top surface sits cleanly at y = 0.0) ---
+    const courtyard_floor_material = command_buffer.pushMaterial(.{
+        .base_color = .{ 1.0, 1.0, 1.0, 1.0 },
+        .roughness = 0.85,
+        .metallic = 0.0,
+        .base_color_texture = assets.cobblestone_srgb,
+    });
     command_buffer.pushMesh(
         assets.courtyard_floor,
         Transform.init(Vec3.init(0.0, -0.2, 0.0), Quaternion.identity, Vec3.init(14.0, 0.4, 12.0)),
-        .{
-            .base_color = .{ 1.0, 1.0, 1.0, 1.0 },
-            .roughness = 0.85,
-            .metallic = 0.0,
-            .base_color_texture = assets.cobblestone_srgb,
-        },
+        courtyard_floor_material,
     );
+    const shrine_floor_material = command_buffer.pushMaterial(.{
+        .base_color = .{ 0.72, 0.70, 0.76, 1.0 },
+        .roughness = 0.84,
+        .metallic = 0.0,
+        .base_color_texture = assets.cobblestone_srgb,
+    });
     command_buffer.pushMesh(
         assets.shrine_floor,
         Transform.init(
@@ -459,13 +493,14 @@ fn recordDungeonScene(
             Quaternion.identity,
             Vec3.init(14.0, 0.4, 9.0),
         ),
-        .{
-            .base_color = .{ 0.72, 0.70, 0.76, 1.0 },
-            .roughness = 0.84,
-            .metallic = 0.0,
-            .base_color_texture = assets.cobblestone_srgb,
-        },
+        shrine_floor_material,
     );
+    const west_floor_material = command_buffer.pushMaterial(.{
+        .base_color = .{ 0.76, 0.80, 0.88, 1.0 },
+        .roughness = 0.82,
+        .metallic = 0.0,
+        .base_color_texture = assets.paving_srgb,
+    });
     command_buffer.pushMesh(
         assets.wing_floor,
         Transform.init(
@@ -473,13 +508,14 @@ fn recordDungeonScene(
             Quaternion.identity,
             Vec3.init(10.0, 0.4, 12.0),
         ),
-        .{
-            .base_color = .{ 0.76, 0.80, 0.88, 1.0 },
-            .roughness = 0.82,
-            .metallic = 0.0,
-            .base_color_texture = assets.paving_srgb,
-        },
+        west_floor_material,
     );
+    const east_floor_material = command_buffer.pushMaterial(.{
+        .base_color = .{ 0.78, 0.84, 0.76, 1.0 },
+        .roughness = 0.82,
+        .metallic = 0.0,
+        .base_color_texture = assets.paving_srgb,
+    });
     command_buffer.pushMesh(
         assets.wing_floor,
         Transform.init(
@@ -487,12 +523,7 @@ fn recordDungeonScene(
             Quaternion.identity,
             Vec3.init(10.0, 0.4, 12.0),
         ),
-        .{
-            .base_color = .{ 0.78, 0.84, 0.76, 1.0 },
-            .roughness = 0.82,
-            .metallic = 0.0,
-            .base_color_texture = assets.paving_srgb,
-        },
+        east_floor_material,
     );
 
     // --- 2. Matte stone dungeon walls, doorway dividers, and low south parapets ---
@@ -531,11 +562,11 @@ fn recordDungeonScene(
         // Interior divider in East Chamber (isolates north green vs. south magenta emitters).
         WallSegment.init(13.4, 0.0, 6.2, 2.3, 0.5),
     };
-    const wall_material: Renderer.Material = .{
+    const wall_material = command_buffer.pushMaterial(.{
         .base_color = .{ 0.44, 0.42, 0.40, 1.0 },
         .roughness = 0.90,
         .metallic = 0.0,
-    };
+    });
     for (dungeon_walls) |wall| {
         command_buffer.pushMesh(
             assets.cube,
@@ -583,16 +614,16 @@ fn recordDungeonScene(
         .{ .x = -3.8, .z = -10.4, .width = 0.82, .height = 2.90 },
         .{ .x = 3.8, .z = -10.4, .width = 0.82, .height = 2.90 },
     };
-    const pillar_material: Renderer.Material = .{
+    const pillar_material = command_buffer.pushMaterial(.{
         .base_color = .{ 0.56, 0.54, 0.51, 1.0 },
         .roughness = 0.82,
         .metallic = 0.0,
-    };
-    const plinth_material: Renderer.Material = .{
+    });
+    const plinth_material = command_buffer.pushMaterial(.{
         .base_color = .{ 0.34, 0.33, 0.32, 1.0 },
         .roughness = 0.88,
         .metallic = 0.0,
-    };
+    });
     for (pillars) |pillar| {
         command_buffer.pushMesh(
             assets.cube,
@@ -638,11 +669,11 @@ fn recordDungeonScene(
         ),
         plinth_material,
     );
-    const receiver_material: Renderer.Material = .{
+    const receiver_material = command_buffer.pushMaterial(.{
         .base_color = .{ 0.78, 0.77, 0.75, 1.0 },
         .roughness = 0.88,
         .metallic = 0.0,
-    };
+    });
     command_buffer.pushMesh(
         assets.cube,
         Transform.init(
@@ -731,27 +762,29 @@ fn recordDungeonScene(
             rotation,
             Vec3.splat(emitter.size),
         );
-        command_buffer.pushMesh(mesh, emitter_transform, .{
+        const emitter_material = command_buffer.pushMaterial(.{
             .base_color = .{ 0.08, 0.08, 0.08, 1.0 },
             .emissive_factor = emitter.emissive,
             .roughness = 0.35,
             .metallic = 0.0,
             .cast_shadows = false,
         });
+        command_buffer.pushMesh(mesh, emitter_transform, emitter_material);
     }
 
     // --- 5. Central courtyard PBR showcase (spinning cube, orbiting metals, GLB models) ---
     const central_rotation = Quaternion.rotateY(elapsed_seconds * 0.7).mul(
         Quaternion.rotateX(elapsed_seconds * 0.45),
     );
+    const central_cube_material = command_buffer.pushMaterial(.{
+        .base_color = .{ 0.72, 0.16, 0.14, 1.0 },
+        .roughness = 0.25,
+        .metallic = 0.0,
+    });
     command_buffer.pushMesh(
         assets.cube,
         Transform.init(Vec3.init(0.0, 1.45, 0.0), central_rotation, Vec3.splat(1.15)),
-        .{
-            .base_color = .{ 0.72, 0.16, 0.14, 1.0 },
-            .roughness = 0.25,
-            .metallic = 0.0,
-        },
+        central_cube_material,
     );
 
     const orbit_base_angle = elapsed_seconds * 1.15;
@@ -767,15 +800,16 @@ fn recordDungeonScene(
     const satellite_cube_rotation = Quaternion.rotateZ(elapsed_seconds * 1.4).mul(
         Quaternion.rotateY(-elapsed_seconds * 0.9),
     );
+    const satellite_cube_material = command_buffer.pushMaterial(.{
+        .base_color = .{ 1.0, 1.0, 1.0, 1.0 },
+        .roughness = 0.65,
+        .metallic = 0.0,
+        .base_color_texture = assets.paving_srgb,
+    });
     command_buffer.pushMesh(
         assets.cube,
         Transform.init(satellite_cube_position, satellite_cube_rotation, Vec3.splat(0.68)),
-        .{
-            .base_color = .{ 1.0, 1.0, 1.0, 1.0 },
-            .roughness = 0.65,
-            .metallic = 0.0,
-            .base_color_texture = assets.paving_srgb,
-        },
+        satellite_cube_material,
     );
 
     const pyramid_first_angle = orbit_base_angle + third_turn;
@@ -800,15 +834,21 @@ fn recordDungeonScene(
         Quaternion.rotateY(elapsed_seconds * 1.5),
     );
 
+    const gold_pyramid_material = command_buffer.pushMaterial(.{
+        .base_color = .{ 0.95, 0.72, 0.28, 1.0 },
+        .roughness = 0.28,
+        .metallic = 1.0,
+    });
     command_buffer.pushMesh(
         assets.pyramid,
         Transform.init(pyramid_first_position, pyramid_first_rotation, Vec3.splat(0.85)),
-        .{
-            .base_color = .{ 0.95, 0.72, 0.28, 1.0 },
-            .roughness = 0.28,
-            .metallic = 1.0,
-        },
+        gold_pyramid_material,
     );
+    const silver_pyramid_material = command_buffer.pushMaterial(.{
+        .base_color = .{ 0.86, 0.89, 0.94, 1.0 },
+        .roughness = 0.18,
+        .metallic = 1.0,
+    });
     command_buffer.pushMesh(
         assets.pyramid,
         Transform.init(
@@ -816,11 +856,7 @@ fn recordDungeonScene(
             pyramid_second_rotation,
             Vec3.init(1.4, 0.55, 0.95),
         ),
-        .{
-            .base_color = .{ 0.86, 0.89, 0.94, 1.0 },
-            .roughness = 0.18,
-            .metallic = 1.0,
-        },
+        silver_pyramid_material,
     );
 
     const avocado_transform = Transform.init(
@@ -910,7 +946,7 @@ fn recordHudOverlay(
             "Sun[N]: {s} | Orbit[L]: {s} | Shadow[H]: {s}\n" ++
             "GI[G]: {s} | Probe[P]: {s}\n" ++
             "Look[T]: {s} | Bloom[B]: {s} | EV[[/]]: {s}{d:.2} | Anim[Spc]: {s}\n" ++
-            "3D: {d} inst / {d} draws (shadow: {d})",
+            "3D: {d} inst / {d} draws ({d} batches) | shadow: {d} ({d})",
         .{
             timing_line,
             camera_mode_label,
@@ -928,7 +964,9 @@ fn recordHudOverlay(
             if (animation_paused) "paused" else "run",
             stats_3d.instance_count,
             stats_3d.draw_call_count,
+            stats_3d.indirect_batch_count,
             stats_3d.shadow_draw_call_count,
+            stats_3d.shadow_indirect_batch_count,
         },
     ) catch return;
 
@@ -1117,6 +1155,7 @@ const SceneInput = struct {
         toggle_bloom: bool = false,
         exposure_ev_steps: i32 = 0,
         reset_camera: bool = false,
+        swap_floor_texture: bool = false,
         scroll_steps: i32 = 0,
         orbit_delta_x: i32 = 0,
         orbit_delta_y: i32 = 0,
@@ -1197,6 +1236,9 @@ const SceneInput = struct {
                         },
                         .r => {
                             if (event == .key_pressed) action.reset_camera = true;
+                        },
+                        .k => {
+                            if (event == .key_pressed) action.swap_floor_texture = true;
                         },
                         else => {},
                     }

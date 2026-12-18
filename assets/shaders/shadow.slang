@@ -8,12 +8,7 @@ struct Transform {
 
 struct GPUInstance {
     Transform transform;
-    float4 base_color;
-    float3 emissive_factor;
-    float roughness;
-    float metallic;
-    float normal_scale;
-    float occlusion_strength;
+    uint material_index;
 };
 
 struct FrameUniforms {
@@ -39,13 +34,6 @@ struct FrameUniforms {
     uint gi_enabled;
 };
 
-struct MeshPushConstants {
-    uint first_instance;
-};
-
-[[vk::push_constant]]
-MeshPushConstants push;
-
 [[vk::binding(0, 0)]]
 StructuredBuffer<GPUInstance> instances;
 
@@ -62,8 +50,12 @@ float3 rotateByQuaternion(float4 rotation, float3 vector) {
 }
 
 [shader("vertex")]
-float4 vertexMain(ShadowVertexInput input, uint instance_index : SV_InstanceID) : SV_Position {
-    GPUInstance instance = instances[push.first_instance + instance_index];
+float4 vertexMain(
+    ShadowVertexInput input,
+    uint instance_index : SV_VulkanInstanceID
+) : SV_Position {
+    // SV_VulkanInstanceID reads BuiltIn InstanceIndex directly for multi-draw indirect.
+    GPUInstance instance = instances[instance_index];
     float3 scaled_position = input.position * instance.transform.scale;
     float3 world_position =
         rotateByQuaternion(instance.transform.rotation, scaled_position) +

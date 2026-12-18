@@ -40,26 +40,12 @@ pub const ResizeError =
     vk.DeviceWrapper.DeviceWaitIdleError ||
     GPUImage.InitError;
 
-pub const ShadowBatch = struct {
-    first_index: u32,
-    index_count: u32,
-    vertex_offset: i32,
-    first_instance: u32,
-    instance_count: u32,
-};
-
 pub const LightFrustum = struct {
     view_projection: Mat4,
     texel_world_size: f32,
 };
 
-// Scalar-layout match for `struct MeshPushConstants` in `assets/shaders/shadow.slang`.
-const ShadowPushConstants = extern struct {
-    first_instance: u32,
-};
-
 const shadow_shader_bytes align(@alignOf(u32)) = @embedFile("shadow_shader").*;
-const push_constant_size_max: u32 = 128;
 
 const ShadowSampler = struct {
     handle: vk.Sampler = .null,
@@ -163,16 +149,11 @@ const ShadowPipeline = struct {
         assert(descriptor_set_layout != .null);
 
         const set_layouts = [_]vk.DescriptorSetLayout{descriptor_set_layout};
-        const push_constant_ranges = [_]vk.PushConstantRange{.{
-            .stage_flags = .{ .vertex = true },
-            .offset = 0,
-            .size = @sizeOf(ShadowPushConstants),
-        }};
         const layout = try vk_device.createPipelineLayout(logical_device, &.{
             .set_layout_count = set_layouts.len,
             .p_set_layouts = &set_layouts,
-            .push_constant_range_count = push_constant_ranges.len,
-            .p_push_constant_ranges = &push_constant_ranges,
+            .push_constant_range_count = 0,
+            .p_push_constant_ranges = null,
         }, null);
         errdefer vk_device.destroyPipelineLayout(logical_device, layout, null);
         assert(layout != .null);
@@ -323,9 +304,6 @@ const ShadowPipeline = struct {
 comptime {
     assert(shadow_shader_bytes.len > 0);
     assert(shadow_shader_bytes.len % @sizeOf(u32) == 0);
-    assert(@sizeOf(ShadowPushConstants) == 4);
-    assert(@sizeOf(ShadowPushConstants) <= push_constant_size_max);
-    assert(@sizeOf(ShadowPushConstants) % 4 == 0);
 }
 
 pub fn init(device: *const Device) InitError!Self {
@@ -439,7 +417,8 @@ pub fn matchesResolution(self: *const Self, resolution: ShadowResolution) bool {
 }
 
 /// Records the depth-only shadow pass (or transitions the current target when disabled) and
-/// leaves `self.depth_image` in `.shader_read_only_optimal`.
+/// leaves `self.depth_image` in `.shader_read_only_optimal`. Returns the number of Vulkan draw
+/// calls issued (`1` under multi-draw indirect, or `commands.len` under fallback).
 pub fn recordShadowPass(
     self: *const Self,
     device: *const Device,
@@ -448,7 +427,9 @@ pub fn recordShadowPass(
     index_buffer: *const DeviceBuffer,
     instance_buffer: *const HostBuffer,
     uniform_buffer: *const HostBuffer,
-    batches: []const ShadowBatch,
+    indirect_buffer: *const HostBuffer,
+    indirect_offset_bytes: vk.DeviceSize,
+    commands: []const vk.DrawIndexedIndirectCommand,
     shadow: Shadow3D,
 ) u32 {
     assert(self.depth_image.image != .null);
@@ -461,6 +442,11 @@ pub fn recordShadowPass(
     assert(index_buffer.handle != .null);
     assert(instance_buffer.handle != .null);
     assert(uniform_buffer.handle != .null);
+    assert(indirect_buffer.handle != .null);
+    assert(indirect_offset_bytes <= indirect_buffer.size_bytes);
+    const commands_size_bytes: vk.DeviceSize =
+        @as(vk.DeviceSize, commands.len) * @sizeOf(vk.DrawIndexedIndirectCommand);
+    assert(commands_size_bytes <= indirect_buffer.size_bytes - indirect_offset_bytes);
 
     const vk_device = device.vk_device;
 
@@ -539,7 +525,8 @@ pub fn recordShadowPass(
         .p_depth_attachment = &depth_attachment,
     });
 
-    if (batches.len > 0) {
+    var draw_call_count: u32 = 0;
+    if (commands.len > 0) {
         const viewport = vk.Viewport{
             .x = 0.0,
             .y = 0.0,
@@ -594,30 +581,32 @@ pub fn recordShadowPass(
         vk_device.cmdBindVertexBuffers(command_buffer, 0, &.{vertex_buffer.handle}, &.{0});
         vk_device.cmdBindIndexBuffer(command_buffer, index_buffer.handle, 0, .uint32);
 
-        for (batches) |batch| {
-            assert(batch.index_count > 0);
-            assert(batch.instance_count > 0);
-            assert(batch.vertex_offset >= 0);
-
-            const push_constants: ShadowPushConstants = .{
-                .first_instance = batch.first_instance,
-            };
-            vk_device.cmdPushConstants(
+        const can_multi_draw = device.selected_device.supports_multi_draw_indirect and
+            commands.len <= device.selected_device.max_draw_indirect_count;
+        if (can_multi_draw) {
+            vk_device.cmdDrawIndexedIndirect(
                 command_buffer,
-                self.pipeline.layout,
-                .{ .vertex = true },
-                0,
-                @sizeOf(ShadowPushConstants),
-                &push_constants,
+                indirect_buffer.handle,
+                indirect_offset_bytes,
+                @intCast(commands.len),
+                @sizeOf(vk.DrawIndexedIndirectCommand),
             );
-            vk_device.cmdDrawIndexed(
-                command_buffer,
-                batch.index_count,
-                batch.instance_count,
-                batch.first_index,
-                batch.vertex_offset,
-                0,
-            );
+            draw_call_count = 1;
+        } else {
+            for (commands) |command| {
+                assert(command.index_count > 0);
+                assert(command.instance_count > 0);
+                assert(command.vertex_offset >= 0);
+                vk_device.cmdDrawIndexed(
+                    command_buffer,
+                    command.index_count,
+                    command.instance_count,
+                    command.first_index,
+                    command.vertex_offset,
+                    command.first_instance,
+                );
+            }
+            draw_call_count = @intCast(commands.len);
         }
     }
 
@@ -641,7 +630,7 @@ pub fn recordShadowPass(
         .p_image_memory_barriers = &post_shadow_barriers,
     });
 
-    return @intCast(batches.len);
+    return draw_call_count;
 }
 
 fn createShadowImage(device: *const Device, resolution: u32) GPUImage.InitError!GPUImage {

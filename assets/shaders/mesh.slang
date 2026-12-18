@@ -8,12 +8,21 @@ struct Transform {
 
 struct GPUInstance {
     Transform transform;
+    uint material_index;
+};
+
+struct GPUMaterial {
     float4 base_color; // Linear RGBA.
     float3 emissive_factor; // Linear HDR RGB radiance multiplier (unbounded >= 0).
     float roughness;
     float metallic;
     float normal_scale; // 0.0 disables normal perturbation; glTF normalTexture.scale otherwise.
     float occlusion_strength; // 0.0 disables ORM.r ambient occlusion; [0, 1] otherwise.
+    uint base_color_texture_index;
+    uint orm_texture_index;
+    uint normal_texture_index;
+    uint emissive_texture_index;
+    uint _pad0;
 };
 
 struct FrameUniforms {
@@ -40,13 +49,6 @@ struct FrameUniforms {
     uint gi_enabled; // When non-zero, omit hemispheric diffuse (replaced by Radiance Cascades).
 };
 
-struct MeshPushConstants {
-    uint first_instance;
-};
-
-[[vk::push_constant]]
-MeshPushConstants push;
-
 [[vk::binding(0, 0)]]
 StructuredBuffer<GPUInstance> instances;
 
@@ -54,31 +56,25 @@ StructuredBuffer<GPUInstance> instances;
 ConstantBuffer<FrameUniforms> frame;
 
 [[vk::binding(2, 0)]]
-Texture2D<float4> base_color_texture;
+StructuredBuffer<GPUMaterial> materials;
 
 [[vk::binding(3, 0)]]
-Texture2D<float4> orm_texture;
-
-[[vk::binding(4, 0)]]
-Texture2D<float4> normal_texture;
-
-[[vk::binding(5, 0)]]
-Texture2D<float4> emissive_texture;
-
-[[vk::binding(6, 0)]]
 SamplerState material_sampler;
 
-[[vk::binding(7, 0)]]
+[[vk::binding(4, 0)]]
 Texture2D<float> shadow_map;
 
-[[vk::binding(8, 0)]]
+[[vk::binding(5, 0)]]
 SamplerComparisonState shadow_sampler;
 
-[[vk::binding(9, 0)]]
+[[vk::binding(6, 0)]]
 Texture2D<float4> brdf_lut;
 
-[[vk::binding(10, 0)]]
+[[vk::binding(7, 0)]]
 SamplerState brdf_lut_sampler;
+
+[[vk::binding(0, 1)]]
+Texture2D<float4> bindless_textures[];
 
 struct VertexInput {
     [[vk::location(0)]] float3 position;
@@ -94,10 +90,7 @@ struct VertexOutput {
     float3 world_normal : NORMAL0;
     float4 world_tangent : TANGENT0;
     float2 uv : TEXCOORD0;
-    float4 base_color : COLOR0;
-    nointerpolation float3 emissive_factor : TEXCOORD1;
-    // x = roughness, y = metallic, z = normal_scale, w = occlusion_strength.
-    nointerpolation float4 material_params : TEXCOORD2;
+    nointerpolation uint material_index : TEXCOORD1;
 };
 
 float3 rotateByQuaternion(float4 rotation, float3 vector) {
@@ -283,9 +276,10 @@ ShadowSample evaluateShadow(
 }
 
 [shader("vertex")]
-VertexOutput vertexMain(VertexInput input, uint instance_index : SV_InstanceID) {
-    // Slang lowers SV_InstanceID to zero-based per draw call, so offset by first_instance.
-    GPUInstance instance = instances[push.first_instance + instance_index];
+VertexOutput vertexMain(VertexInput input, uint instance_index : SV_VulkanInstanceID) {
+    // SV_VulkanInstanceID reads BuiltIn InstanceIndex (`firstInstance + instance`) directly,
+    // allowing multi-draw indirect to index into `instances` with zero push constants.
+    GPUInstance instance = instances[instance_index];
     float3 scaled_position = input.position * instance.transform.scale;
     float3 world_position =
         rotateByQuaternion(instance.transform.rotation, scaled_position) +
@@ -313,14 +307,7 @@ VertexOutput vertexMain(VertexInput input, uint instance_index : SV_InstanceID) 
     output.world_normal = world_normal;
     output.world_tangent = float4(world_tangent, input.tangent.w);
     output.uv = input.uv;
-    output.base_color = instance.base_color;
-    output.emissive_factor = instance.emissive_factor;
-    output.material_params = float4(
-        instance.roughness,
-        instance.metallic,
-        instance.normal_scale,
-        instance.occlusion_strength
-    );
+    output.material_index = instance.material_index;
     return output;
 }
 
@@ -343,14 +330,20 @@ FragmentOutput makeDebugOutput(float4 color) {
 
 [shader("fragment")]
 FragmentOutput fragmentMain(VertexOutput input) {
+    // TODO(pom): Once heightmaps are authored (`Renderer.Material`), raymarch `view_dir` in
+    // tangent space (`SampleGrad` with precomputed `ddx(uv)`/`ddy(uv)`) to offset `input.uv`
+    // before sampling normal/baseColor/ORM/emissive on flat ARPG floors (keep early-Z intact).
+    GPUMaterial material = materials[input.material_index];
     // Re-normalize after rasterizer interpolation, then apply tangent-space normal mapping.
     // When `normal_scale == 0.0` (no normal map), `tangent_normal` reduces to (0, 0, +1) -> N.
     float3 geometric_normal = normalize(input.world_normal);
     float3 normal = geometric_normal;
-    float normal_scale = input.material_params.z;
+    float normal_scale = material.normal_scale;
     // Sample unconditionally so texture derivatives stay well-defined across the 2x2 pixel quad,
     // then perturb only when `normal_scale != 0.0` and the interpolated tangent is non-degenerate.
-    float3 map_sample = normal_texture.Sample(material_sampler, input.uv).rgb * 2.0 - 1.0;
+    float3 map_sample = bindless_textures[
+        NonUniformResourceIndex(material.normal_texture_index)
+    ].Sample(material_sampler, input.uv).rgb * 2.0 - 1.0;
     float3 orthogonal_tangent = input.world_tangent.xyz -
         geometric_normal * dot(geometric_normal, input.world_tangent.xyz);
     float tangent_length_sq = dot(orthogonal_tangent, orthogonal_tangent);
@@ -385,7 +378,7 @@ FragmentOutput fragmentMain(VertexOutput input) {
         int2 cell = int2(floor(input.uv * 4.0));
         float checker = float((cell.x + cell.y) & 1);
         float uv_shade = lerp(0.55, 1.0, checker);
-        return makeDebugOutput(float4(input.base_color.rgb * uv_shade, input.base_color.a));
+        return makeDebugOutput(float4(material.base_color.rgb * uv_shade, material.base_color.a));
     }
 
     if (frame.debug_view == 3) {
@@ -410,13 +403,19 @@ FragmentOutput fragmentMain(VertexOutput input) {
 
     // glTF 2.0 metallic-roughness + packed ORM: base_color and emissive are hardware sRGB-decoded;
     // ORM is linear UNORM with R = ambient occlusion, G = roughness, B = metallic.
-    float4 base_color_sample = base_color_texture.Sample(material_sampler, input.uv);
-    float4 orm_sample = orm_texture.Sample(material_sampler, input.uv);
-    float3 emissive_sample = emissive_texture.Sample(material_sampler, input.uv).rgb;
-    float3 albedo = input.base_color.rgb * base_color_sample.rgb;
-    float roughness = clamp(input.material_params.x * orm_sample.g, 0.04, 1.0);
-    float metallic = saturate(input.material_params.y * orm_sample.b);
-    float occlusion = lerp(1.0, orm_sample.r, input.material_params.w);
+    float4 base_color_sample = bindless_textures[
+        NonUniformResourceIndex(material.base_color_texture_index)
+    ].Sample(material_sampler, input.uv);
+    float4 orm_sample = bindless_textures[
+        NonUniformResourceIndex(material.orm_texture_index)
+    ].Sample(material_sampler, input.uv);
+    float3 emissive_sample = bindless_textures[
+        NonUniformResourceIndex(material.emissive_texture_index)
+    ].Sample(material_sampler, input.uv).rgb;
+    float3 albedo = material.base_color.rgb * base_color_sample.rgb;
+    float roughness = clamp(material.roughness * orm_sample.g, 0.04, 1.0);
+    float metallic = saturate(material.metallic * orm_sample.b);
+    float occlusion = lerp(1.0, orm_sample.r, material.occlusion_strength);
 
     float3 view_dir = normalize(frame.camera_position - input.world_position);
     // `frame.to_light` is normalized once per frame on the CPU.
@@ -479,14 +478,14 @@ FragmentOutput fragmentMain(VertexOutput input) {
     float3 indirect_specular = indirect_specular_weight * env_specular;
     // Ambient occlusion attenuates indirect ambient only, never direct light or self-emission.
     float3 indirect = (indirect_diffuse + indirect_specular) * occlusion;
-    float3 emissive = input.emissive_factor * emissive_sample;
+    float3 emissive = material.emissive_factor * emissive_sample;
 
     // Output scene-referred linear HDR radiance into `r16g16b16a16_sfloat` for post-processing,
     // alongside world-space `(normal.xyz, roughness)` and `(indirect_diffuse_albedo.rgb, ao)`.
     FragmentOutput output;
     output.hdr = float4(
         direct + indirect + emissive,
-        input.base_color.a * base_color_sample.a
+        material.base_color.a * base_color_sample.a
     );
     output.normal_roughness = float4(normal, roughness);
     output.albedo_ao = float4(indirect_diffuse_albedo, occlusion);

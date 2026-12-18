@@ -85,6 +85,10 @@ const GpuQuad = extern struct {
     uv_min_y: f32,
     uv_max_x: f32,
     uv_max_y: f32,
+    inv_texture_width: f32,
+    inv_texture_height: f32,
+    texture_index: u32,
+    sampler_index: u32,
 };
 
 // Scalar-layout match for `struct QuadPushConstants` in `assets/shaders/quad.slang`.
@@ -96,18 +100,20 @@ const QuadPushConstants = extern struct {
     viewport_center_y: f32,
     framebuffer_width: f32,
     framebuffer_height: f32,
-    first_quad: u32,
-    inv_texture_width: f32,
-    inv_texture_height: f32,
 };
 
 comptime {
     assert(quad_shader_bytes.len > 0);
     assert(quad_shader_bytes.len % @sizeOf(u32) == 0);
-    assert(@sizeOf(GpuQuad) == 56);
-    assert(@sizeOf(QuadPushConstants) == 40);
+    assert(@sizeOf(GpuQuad) == 72);
+    assert(@offsetOf(GpuQuad, "inv_texture_width") == 56);
+    assert(@offsetOf(GpuQuad, "inv_texture_height") == 60);
+    assert(@offsetOf(GpuQuad, "texture_index") == 64);
+    assert(@offsetOf(GpuQuad, "sampler_index") == 68);
+    assert(@sizeOf(QuadPushConstants) == 28);
     assert(@sizeOf(QuadPushConstants) <= push_constant_size_max);
     assert(RetiredSwapchains.retire_delay_frames >= FrameSync.count_max + 2);
+    assert(FrameSync.count_max == TextureTable.frames_in_flight_max);
     assert(FrameSync.count_max == Scene3D.frames_in_flight_max);
     assert(FrameSync.count_max == RadianceCascades.frames_in_flight_max);
     Renderer.assertBackendApi(Self);
@@ -156,13 +162,6 @@ pub fn init(self: *Self, gpa: std.mem.Allocator, config: Config) !void {
     var swapchain = try Swapchain.init(device.vk_instance, device.vk_device, swapchain_config);
     errdefer swapchain.deinit(device.vk_device, device.logical_device);
 
-    var quad_pipeline = try QuadPipeline.init(
-        device.vk_device,
-        device.logical_device,
-        swapchain.surface_format.format,
-    );
-    errdefer quad_pipeline.deinit(device.vk_device, device.logical_device);
-
     var frames = try FrameSync.initAll(&device, quad_buffer_size_bytes);
     errdefer FrameSync.deinitAll(&device, &frames);
 
@@ -170,7 +169,11 @@ pub fn init(self: *Self, gpa: std.mem.Allocator, config: Config) !void {
     errdefer samplers.deinit(&device);
 
     const extra_texture_slots: u32 = if (config.scene_3d) |scene_config|
-        scene_config.texture_capacity
+        std.math.add(
+            u32,
+            Scene3D.builtin_texture_count,
+            scene_config.texture_capacity,
+        ) catch return error.InvalidScene3DConfig
     else
         0;
     const texture_slot_capacity = std.math.add(
@@ -188,16 +191,27 @@ pub fn init(self: *Self, gpa: std.mem.Allocator, config: Config) !void {
     );
     errdefer textures.deinit(gpa, &device);
 
+    var quad_pipeline = try QuadPipeline.init(
+        device.vk_device,
+        device.logical_device,
+        swapchain.surface_format.format,
+        textures.bindless_set_layout,
+    );
+    errdefer quad_pipeline.deinit(device.vk_device, device.logical_device);
+
     var pipeline_3d: ?Pipeline3D = if (config.scene_3d) |scene_config| blk: {
         var scene = try Scene3D.init(
             gpa,
             &device,
             &transfer,
+            &textures,
             PostProcess.hdr_format,
             swapchain.extent,
             scene_config,
         );
         errdefer scene.deinit(gpa, &device);
+        // Protect built-in 3D fallback slots uploaded during `Scene3D.init` from hot-swap writes.
+        textures.markCurrentSlotsImmutable();
 
         var shadow_map = try ShadowMap.init(&device);
         errdefer shadow_map.deinit(&device);
@@ -283,10 +297,10 @@ pub fn deinit(self: *Self, gpa: std.mem.Allocator) void {
         pipeline.shadow_map.deinit(&self.device);
         pipeline.scene.deinit(gpa, &self.device);
     }
+    self.quad_pipeline.deinit(self.device.vk_device, self.device.logical_device);
     self.textures.deinit(gpa, &self.device);
     self.samplers.deinit(&self.device);
     FrameSync.deinitAll(&self.device, &self.frames);
-    self.quad_pipeline.deinit(self.device.vk_device, self.device.logical_device);
     self.swapchain.deinit(self.device.vk_device, self.device.logical_device);
     self.retired_swapchains.deinit(self.device.vk_device, self.device.logical_device);
     self.transfer.deinit(&self.device);
@@ -351,14 +365,7 @@ pub fn createTexturePremultipliedSRGB(
     bitmap: Bitmap,
 ) !Renderer.TexturePremultipliedSRGB {
     _ = gpa;
-    if (bitmap.width == 0 or bitmap.height == 0 or
-        bitmap.width > GPUImage.dimension_max or bitmap.height > GPUImage.dimension_max)
-    {
-        return error.InvalidTexture;
-    }
-    const pixel_count: usize = @as(usize, bitmap.width) * bitmap.height;
-    if (bitmap.pixels.len < pixel_count) return error.InvalidTexture;
-
+    const pixel_count = try validateBitmapInput(bitmap);
     return self.textures.createPremultipliedSRGBFromPixels(
         &self.device,
         &self.transfer,
@@ -377,17 +384,19 @@ pub fn loadTexturePremultipliedSRGB(
     file_path: []const u8,
 ) Renderer.TexturePremultipliedSRGB {
     assert(file_path.len > 0);
-    var bitmap = Bitmap.loadFromFile(io, gpa, arena, file_path) orelse return .missing_texture;
-    defer bitmap.deinit(gpa);
-
-    if (bitmap.width == 0 or bitmap.height == 0 or
-        bitmap.width > GPUImage.dimension_max or bitmap.height > GPUImage.dimension_max)
-    {
-        std.log.err("Invalid texture dimensions for {s}", .{file_path});
+    if (!self.textures.hasCapacity()) {
+        std.log.err("Texture table full while loading {s}", .{file_path});
         return .missing_texture;
     }
-    const pixel_count: usize = @as(usize, bitmap.width) * bitmap.height;
-    assert(bitmap.pixels.len >= pixel_count);
+    var bitmap = Bitmap.loadFromFile(io, gpa, arena, file_path) orelse {
+        return self.reservePlaceholderPremultipliedSRGB();
+    };
+    defer bitmap.deinit(gpa);
+
+    const pixel_count = validateBitmapInput(bitmap) catch {
+        std.log.err("Invalid texture dimensions for {s}", .{file_path});
+        return self.reservePlaceholderPremultipliedSRGB();
+    };
 
     return self.textures.createPremultipliedSRGBFromPixels(
         &self.device,
@@ -398,8 +407,76 @@ pub fn loadTexturePremultipliedSRGB(
         file_path,
     ) catch |err| {
         std.log.err("Failed to upload texture {s}: {t}", .{ file_path, err });
-        return .missing_texture;
+        if (err == error.TextureTableFull) return .missing_texture;
+        return self.reservePlaceholderPremultipliedSRGB();
     };
+}
+
+fn reservePlaceholderPremultipliedSRGB(self: *Self) Renderer.TexturePremultipliedSRGB {
+    const slot_index = self.textures.reservePlaceholderSlot(.b8g8r8a8_srgb) orelse
+        return .missing_texture;
+    return @fromBackingInt(slot_index);
+}
+
+pub fn replaceTexturePremultipliedSRGB(
+    self: *Self,
+    gpa: std.mem.Allocator,
+    handle: Renderer.TexturePremultipliedSRGB,
+    bitmap: Bitmap,
+) !void {
+    _ = gpa;
+    try self.textures.validateMutableSlot(@backingInt(handle), .b8g8r8a8_srgb);
+    const pixel_count = try validateBitmapInput(bitmap);
+    const retire_after_frame = self.completed_frame_count + FrameSync.count_max;
+    try self.textures.replacePremultipliedSRGBFromPixels(
+        &self.device,
+        &self.transfer,
+        handle,
+        bitmap.width,
+        bitmap.height,
+        bitmap.pixels[0..pixel_count],
+        "bitmap:replace",
+        retire_after_frame,
+    );
+}
+
+pub fn reloadTexturePremultipliedSRGB(
+    self: *Self,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    handle: Renderer.TexturePremultipliedSRGB,
+    file_path: []const u8,
+) !void {
+    assert(file_path.len > 0);
+    try self.textures.validateMutableSlot(@backingInt(handle), .b8g8r8a8_srgb);
+    var bitmap = Bitmap.loadFromFile(io, gpa, arena, file_path) orelse
+        return error.TextureLoadFailed;
+    defer bitmap.deinit(gpa);
+
+    const pixel_count = try validateBitmapInput(bitmap);
+    const retire_after_frame = self.completed_frame_count + FrameSync.count_max;
+    try self.textures.replacePremultipliedSRGBFromPixels(
+        &self.device,
+        &self.transfer,
+        handle,
+        bitmap.width,
+        bitmap.height,
+        bitmap.pixels[0..pixel_count],
+        file_path,
+        retire_after_frame,
+    );
+}
+
+fn validateBitmapInput(bitmap: Bitmap) error{InvalidTexture}!usize {
+    if (bitmap.width == 0 or bitmap.height == 0 or
+        bitmap.width > GPUImage.dimension_max or bitmap.height > GPUImage.dimension_max)
+    {
+        return error.InvalidTexture;
+    }
+    const pixel_count: usize = @as(usize, bitmap.width) * bitmap.height;
+    if (bitmap.pixels.len < pixel_count) return error.InvalidTexture;
+    return pixel_count;
 }
 
 pub fn createMesh(
@@ -475,20 +552,15 @@ pub fn loadTextureSRGB(
     file_path: []const u8,
     options: Renderer.TextureUploadOptions,
 ) Renderer.TextureSRGB {
-    const slot_index = self.loadPNGTextureSlot(
+    const slot_index = self.loadPNGTextureOrPlaceholder(
         io,
         gpa,
         scratch_arena,
         file_path,
         .r8g8b8a8_srgb,
         options,
-    ) catch |err| {
-        std.log.err("Failed to load texture {s}: {t}", .{ file_path, err });
-        return .missing_texture;
-    };
-    const handle: Renderer.TextureSRGB = @fromBackingInt(slot_index);
-    assert(handle != .missing_texture);
-    return handle;
+    );
+    return @fromBackingInt(slot_index);
 }
 
 pub fn loadTextureLinear(
@@ -499,23 +571,18 @@ pub fn loadTextureLinear(
     file_path: []const u8,
     options: Renderer.TextureUploadOptions,
 ) Renderer.TextureLinear {
-    const slot_index = self.loadPNGTextureSlot(
+    const slot_index = self.loadPNGTextureOrPlaceholder(
         io,
         gpa,
         scratch_arena,
         file_path,
         .r8g8b8a8_unorm,
         options,
-    ) catch |err| {
-        std.log.err("Failed to load texture {s}: {t}", .{ file_path, err });
-        return .missing_texture;
-    };
-    const handle: Renderer.TextureLinear = @fromBackingInt(slot_index);
-    assert(handle != .missing_texture);
-    return handle;
+    );
+    return @fromBackingInt(slot_index);
 }
 
-fn loadPNGTextureSlot(
+fn loadPNGTextureOrPlaceholder(
     self: *Self,
     io: std.Io,
     gpa: std.mem.Allocator,
@@ -523,9 +590,146 @@ fn loadPNGTextureSlot(
     file_path: []const u8,
     format: vk.Format,
     options: Renderer.TextureUploadOptions,
-) !u32 {
+) u32 {
     assert(file_path.len > 0);
     assert(format == .r8g8b8a8_srgb or format == .r8g8b8a8_unorm);
+    if (!self.textures.hasCapacity()) {
+        std.log.err("Texture table full while loading {s}", .{file_path});
+        return TextureTable.missing_slot_index;
+    }
+    return self.loadPNGTextureSlot(
+        io,
+        gpa,
+        scratch_arena,
+        file_path,
+        format,
+        options,
+    ) catch |err| {
+        std.log.err("Failed to load texture {s}: {t}", .{ file_path, err });
+        if (err == error.TextureTableFull) return TextureTable.missing_slot_index;
+        return self.textures.reservePlaceholderSlot(format) orelse TextureTable.missing_slot_index;
+    };
+}
+
+pub fn replaceTextureSRGB(
+    self: *Self,
+    handle: Renderer.TextureSRGB,
+    width: u32,
+    height: u32,
+    rgba_bytes: []const u8,
+    label: []const u8,
+    options: Renderer.TextureUploadOptions,
+) !void {
+    assert(label.len > 0);
+    try self.textures.validateMutableSlot(@backingInt(handle), .r8g8b8a8_srgb);
+    try validateRGBATextureInput(width, height, rgba_bytes);
+    const retire_after_frame = self.completed_frame_count + FrameSync.count_max;
+    try self.textures.replaceSRGBFromRGBA(
+        &self.device,
+        &self.transfer,
+        handle,
+        width,
+        height,
+        rgba_bytes,
+        label,
+        options,
+        retire_after_frame,
+    );
+}
+
+pub fn replaceTextureLinear(
+    self: *Self,
+    handle: Renderer.TextureLinear,
+    width: u32,
+    height: u32,
+    rgba_bytes: []const u8,
+    label: []const u8,
+    options: Renderer.TextureUploadOptions,
+) !void {
+    assert(label.len > 0);
+    try self.textures.validateMutableSlot(@backingInt(handle), .r8g8b8a8_unorm);
+    try validateRGBATextureInput(width, height, rgba_bytes);
+    const retire_after_frame = self.completed_frame_count + FrameSync.count_max;
+    try self.textures.replaceLinearFromRGBA(
+        &self.device,
+        &self.transfer,
+        handle,
+        width,
+        height,
+        rgba_bytes,
+        label,
+        options,
+        retire_after_frame,
+    );
+}
+
+pub fn reloadTextureSRGB(
+    self: *Self,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    scratch_arena: std.mem.Allocator,
+    handle: Renderer.TextureSRGB,
+    file_path: []const u8,
+    options: Renderer.TextureUploadOptions,
+) !void {
+    try self.textures.validateMutableSlot(@backingInt(handle), .r8g8b8a8_srgb);
+    const decoded = try decodePNGFile(io, gpa, scratch_arena, file_path);
+    defer gpa.free(decoded.data);
+
+    const retire_after_frame = self.completed_frame_count + FrameSync.count_max;
+    try self.textures.replaceSRGBFromRGBA(
+        &self.device,
+        &self.transfer,
+        handle,
+        decoded.width,
+        decoded.height,
+        decoded.data,
+        file_path,
+        options,
+        retire_after_frame,
+    );
+}
+
+pub fn reloadTextureLinear(
+    self: *Self,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    scratch_arena: std.mem.Allocator,
+    handle: Renderer.TextureLinear,
+    file_path: []const u8,
+    options: Renderer.TextureUploadOptions,
+) !void {
+    try self.textures.validateMutableSlot(@backingInt(handle), .r8g8b8a8_unorm);
+    const decoded = try decodePNGFile(io, gpa, scratch_arena, file_path);
+    defer gpa.free(decoded.data);
+
+    const retire_after_frame = self.completed_frame_count + FrameSync.count_max;
+    try self.textures.replaceLinearFromRGBA(
+        &self.device,
+        &self.transfer,
+        handle,
+        decoded.width,
+        decoded.height,
+        decoded.data,
+        file_path,
+        options,
+        retire_after_frame,
+    );
+}
+
+const DecodedPNG = struct {
+    width: u32,
+    height: u32,
+    data: []u8,
+};
+
+fn decodePNGFile(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    scratch_arena: std.mem.Allocator,
+    file_path: []const u8,
+) !DecodedPNG {
+    assert(file_path.len > 0);
 
     const file = try std.Io.Dir.cwd().openFile(io, file_path, .{});
     defer file.close(io);
@@ -544,10 +748,30 @@ fn loadPNGTextureSlot(
         }
         return err;
     };
-    defer gpa.free(decoded.data);
+    errdefer gpa.free(decoded.data);
 
     assert(decoded.channels == 4);
     try validateRGBATextureInput(decoded.width, decoded.height, decoded.data);
+    return .{
+        .width = decoded.width,
+        .height = decoded.height,
+        .data = decoded.data,
+    };
+}
+
+fn loadPNGTextureSlot(
+    self: *Self,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    scratch_arena: std.mem.Allocator,
+    file_path: []const u8,
+    format: vk.Format,
+    options: Renderer.TextureUploadOptions,
+) !u32 {
+    assert(format == .r8g8b8a8_srgb or format == .r8g8b8a8_unorm);
+
+    const decoded = try decodePNGFile(io, gpa, scratch_arena, file_path);
+    defer gpa.free(decoded.data);
 
     return self.textures.createSlotFromBytes(
         &self.device,
@@ -707,6 +931,7 @@ fn submitFrame(self: *Self, payload: FramePayload) Renderer.FrameReport {
                 .dropped_quad_count = dropped_quads,
                 .dropped_text_byte_count = dropped_text_bytes,
                 .dropped_instance_count = commands_3d.dropped_instance_count,
+                .dropped_material_count = commands_3d.dropped_material_count,
             };
         },
     };
@@ -733,10 +958,6 @@ fn submitFrame(self: *Self, payload: FramePayload) Renderer.FrameReport {
         }
     }
 
-    const quad_resources: QuadResources = .{
-        .textures = &self.textures,
-        .samplers = &self.samplers,
-    };
     const pipeline_3d_ptr: ?*Pipeline3D = if (self.pipeline_3d) |*pipeline| pipeline else null;
     if (payload == .three_d) {
         const pipeline = pipeline_3d_ptr.?;
@@ -776,7 +997,8 @@ fn submitFrame(self: *Self, payload: FramePayload) Renderer.FrameReport {
         &self.frames[@as(usize, self.frame_index)],
         self.frame_index,
         self.qpc_frequency,
-        quad_resources,
+        &self.textures,
+        &self.samplers,
         pipeline_3d_ptr,
         payload,
         self.draw_count_max,
@@ -811,6 +1033,7 @@ fn submitFrame(self: *Self, payload: FramePayload) Renderer.FrameReport {
                 self.device.logical_device,
                 self.completed_frame_count,
             );
+            self.textures.reclaimRetired(&self.device, self.completed_frame_count);
         },
         .recreate_swapchain => {
             self.swapchain_needs_recreate = true;
@@ -824,6 +1047,7 @@ fn submitFrame(self: *Self, payload: FramePayload) Renderer.FrameReport {
                     self.device.logical_device,
                     self.completed_frame_count,
                 );
+                self.textures.reclaimRetired(&self.device, self.completed_frame_count);
             }
         },
     }
@@ -856,6 +1080,7 @@ fn recreateSwapchainForSize(self: *Self, drawable_size: Platform.PixelSize) void
             self.device.vk_device,
             self.device.logical_device,
             self.swapchain.surface_format.format,
+            self.textures.bindless_set_layout,
         ) catch |err| {
             std.log.err("Fatal Vulkan pipeline rebuild error: {t}", .{err});
             @panic("VulkanRenderer pipeline rebuild failed");
@@ -922,8 +1147,10 @@ const QuadPipeline = struct {
         vk_device: vk.DeviceWrapper,
         logical_device: vk.Device,
         color_format: vk.Format,
+        bindless_set_layout: vk.DescriptorSetLayout,
     ) InitError!QuadPipeline {
         assert(color_format != .undefined);
+        assert(bindless_set_layout != .null);
         assert(quad_shader_bytes.len % @sizeOf(u32) == 0);
 
         const shader_module = try vk_device.createShaderModule(logical_device, &.{
@@ -934,8 +1161,8 @@ const QuadPipeline = struct {
         // longer needed once the pipeline exists.
         defer vk_device.destroyShaderModule(logical_device, shader_module, null);
 
-        // Vulkan 1.4 core push descriptors let us bind per-frame storage buffers, textures, and
-        // samplers directly on the command buffer without allocating a descriptor pool.
+        // Set 0 push descriptors bind the per-frame quad SSBO and both 2D samplers once per
+        // pass; Set 1 binds the shared bindless texture array.
         const descriptor_bindings = [_]vk.DescriptorSetLayoutBinding{
             .{
                 .binding = 0,
@@ -945,7 +1172,7 @@ const QuadPipeline = struct {
             },
             .{
                 .binding = 1,
-                .descriptor_type = .sampled_image,
+                .descriptor_type = .sampler,
                 .descriptor_count = 1,
                 .stage_flags = .{ .fragment = true },
             },
@@ -964,7 +1191,10 @@ const QuadPipeline = struct {
         errdefer vk_device.destroyDescriptorSetLayout(logical_device, descriptor_set_layout, null);
         assert(descriptor_set_layout != .null);
 
-        const set_layouts = [_]vk.DescriptorSetLayout{descriptor_set_layout};
+        const set_layouts = [_]vk.DescriptorSetLayout{
+            descriptor_set_layout,
+            bindless_set_layout,
+        };
         const push_constant_ranges = [_]vk.PushConstantRange{.{
             .stage_flags = .{ .vertex = true },
             .offset = 0,
@@ -1210,47 +1440,6 @@ fn quadUvBounds(texture: *const GPUImage, source_rect: ?Renderer.Rect) ?UvBounds
     return bounds;
 }
 
-fn pushTextureAndSampler(
-    vk_device: vk.DeviceWrapper,
-    command_buffer: vk.CommandBuffer,
-    pipeline_layout: vk.PipelineLayout,
-    texture_view: vk.ImageView,
-    sampler: vk.Sampler,
-) void {
-    assert(pipeline_layout != .null);
-    assert(texture_view != .null);
-    assert(sampler != .null);
-
-    const image_info = [_]vk.DescriptorImageInfo{.{
-        .sampler = .null,
-        .image_view = texture_view,
-        .image_layout = .shader_read_only_optimal,
-    }};
-    const sampler_info = [_]vk.DescriptorImageInfo{.{
-        .sampler = sampler,
-        .image_view = .null,
-        .image_layout = .undefined,
-    }};
-    vk_device.cmdPushDescriptorSet(command_buffer, .graphics, pipeline_layout, 0, &.{
-        .{
-            .dst_set = .null,
-            .dst_binding = 1,
-            .dst_array_element = 0,
-            .descriptor_count = 1,
-            .descriptor_type = .sampled_image,
-            .p_image_info = &image_info,
-        },
-        .{
-            .dst_set = .null,
-            .dst_binding = 2,
-            .dst_array_element = 0,
-            .descriptor_count = 1,
-            .descriptor_type = .sampler,
-            .p_image_info = &sampler_info,
-        },
-    });
-}
-
 fn recreateSwapchain(
     vk_instance: vk.InstanceWrapper,
     vk_device: vk.DeviceWrapper,
@@ -1291,7 +1480,8 @@ fn renderFrame(
     frame: *FrameSync,
     frame_index: u32,
     qpc_frequency: u64,
-    quad_resources: QuadResources,
+    textures: *TextureTable,
+    samplers: *const QuadSamplers,
     pipeline_3d: ?*Pipeline3D,
     payload: FramePayload,
     draw_count_max: u32,
@@ -1314,11 +1504,12 @@ fn renderFrame(
     assert(frame.quad_buffer.handle != .null);
     assert(frame_index < FrameSync.count_max);
     assert(qpc_frequency > 0);
-    assert(quad_resources.textures.count >= 1);
-    assert(quad_resources.textures.white_texture.view != .null);
-    assert(quad_resources.textures.slots[0].view != .null);
-    assert(quad_resources.samplers.nearest != .null);
-    assert(quad_resources.samplers.bilinear != .null);
+    assert(textures.count >= 2);
+    assert(textures.whiteTexture().view != .null);
+    assert(textures.missingTexture().view != .null);
+    assert(textures.bindless_sets[@as(usize, frame_index)] != .null);
+    assert(samplers.nearest != .null);
+    assert(samplers.bilinear != .null);
     assert(draw_count_max > 0);
 
     const fence_wait = try vk_device.waitForFences(
@@ -1328,6 +1519,14 @@ fn renderFrame(
         std.math.maxInt(u64),
     );
     assert(fence_wait == .success);
+
+    // Sync Set 1 for this frame slot strictly after its fence signals so in-flight GPU work on
+    // other slots never races on overwritten descriptors.
+    textures.syncFrameDescriptors(device, frame_index);
+    const quad_resources: QuadResources = .{
+        .textures = textures,
+        .samplers = samplers,
+    };
 
     // Harvest GPU timestamps from this slot's previous completed submission (zero extra stall).
     var retired_gpu_timings: ?GPUTimings = null;
@@ -1401,6 +1600,7 @@ fn renderFrame(
                 swapchain_image,
                 swapchain_image_view,
                 swapchain.extent,
+                frame_index,
                 quad_pipeline,
                 &frame.quad_buffer,
                 quad_resources,
@@ -1763,8 +1963,6 @@ fn flushQuadBatch(
     quad_pipeline: *const QuadPipeline,
     active_view: Renderer.View,
     extent: vk.Extent2D,
-    texture_width: u32,
-    texture_height: u32,
     batch_start: u32,
     quad_count: u32,
 ) bool {
@@ -1773,8 +1971,6 @@ fn flushQuadBatch(
 
     assert(extent.width > 0);
     assert(extent.height > 0);
-    assert(texture_width > 0);
-    assert(texture_height > 0);
     assert(active_view.meters_per_pixel > 0.0);
     assert(std.math.isFinite(active_view.meters_per_pixel));
     assert(active_view.viewport != null);
@@ -1788,9 +1984,6 @@ fn flushQuadBatch(
         .viewport_center_y = viewport.centerY(),
         .framebuffer_width = @floatFromInt(extent.width),
         .framebuffer_height = @floatFromInt(extent.height),
-        .first_quad = batch_start,
-        .inv_texture_width = 1.0 / @as(f32, @floatFromInt(texture_width)),
-        .inv_texture_height = 1.0 / @as(f32, @floatFromInt(texture_height)),
     };
     vk_device.cmdPushConstants(
         command_buffer,
@@ -1800,7 +1993,7 @@ fn flushQuadBatch(
         @sizeOf(QuadPushConstants),
         &push_constants,
     );
-    vk_device.cmdDraw(command_buffer, quad_vertex_count, quad_count - batch_start, 0, 0);
+    vk_device.cmdDraw(command_buffer, quad_vertex_count, quad_count - batch_start, 0, batch_start);
     return true;
 }
 
@@ -1818,10 +2011,6 @@ const QuadBatchRecorder = struct {
         .extent = .{ .width = 0, .height = 0 },
     },
     active_scissor_nonempty: bool = false,
-    bound_texture_view: vk.ImageView = .null,
-    bound_texture_width: u32 = 1,
-    bound_texture_height: u32 = 1,
-    bound_sampler: vk.Sampler = .null,
     batch_start: u32 = 0,
     stats: Renderer.DrawStats = .{},
     dropped_quad_count: u32 = 0,
@@ -1834,8 +2023,6 @@ const QuadBatchRecorder = struct {
                 self.quad_pipeline,
                 view,
                 self.extent,
-                self.bound_texture_width,
-                self.bound_texture_height,
                 self.batch_start,
                 self.stats.quad_count,
             )) {
@@ -1910,17 +2097,16 @@ const QuadBatchRecorder = struct {
         assert(self.active_view != null);
 
         var target_texture: *const GPUImage = undefined;
-        var target_sampler: vk.Sampler = undefined;
+        var target_slot_index: u32 = undefined;
+        var sampler_index: u32 = undefined;
         var tint_srgb: Color = undefined;
         var uv_bounds: UvBounds = undefined;
 
         if (draw.texture) |handle| {
             const resolved = self.quad_resources.textures.resolvePremultipliedSRGB(handle);
             target_texture = resolved.texture;
-            target_sampler = if (resolved.is_fallback)
-                self.quad_resources.samplers.nearest
-            else
-                self.quad_resources.samplers.forFilter(draw.filter);
+            target_slot_index = resolved.slot_index;
+            sampler_index = if (resolved.is_fallback or draw.filter == .nearest) 0 else 1;
             tint_srgb = draw.tint_srgb orelse Color.white;
             uv_bounds = if (resolved.is_fallback)
                 .full
@@ -1931,33 +2117,19 @@ const QuadBatchRecorder = struct {
                 if (draw.flip_y) std.mem.swap(f32, &uv_bounds.min_y, &uv_bounds.max_y);
             }
         } else {
-            target_texture = &self.quad_resources.textures.white_texture;
-            target_sampler = self.quad_resources.samplers.nearest;
+            target_texture = self.quad_resources.textures.whiteTexture();
+            target_slot_index = TextureTable.white_slot_index;
+            sampler_index = 0;
             tint_srgb = draw.tint_srgb orelse Color.magenta;
             uv_bounds = .full;
         }
+        assert(target_texture.width > 0);
+        assert(target_texture.height > 0);
 
         if (self.stats.quad_count >= self.draw_count_max) {
             if (builtin.mode == .debug) @panic("Draw command capacity exceeded");
             self.dropped_quad_count +|= 1;
             return;
-        }
-
-        if (target_texture.view != self.bound_texture_view or
-            target_sampler != self.bound_sampler)
-        {
-            self.flush();
-            pushTextureAndSampler(
-                self.vk_device,
-                self.command_buffer,
-                self.quad_pipeline.layout,
-                target_texture.view,
-                target_sampler,
-            );
-            self.bound_texture_view = target_texture.view;
-            self.bound_texture_width = target_texture.width;
-            self.bound_texture_height = target_texture.height;
-            self.bound_sampler = target_sampler;
         }
 
         const linear_color = srgbColorToPremultipliedLinear(tint_srgb);
@@ -1976,6 +2148,10 @@ const QuadBatchRecorder = struct {
             .uv_min_y = uv_bounds.min_y,
             .uv_max_x = uv_bounds.max_x,
             .uv_max_y = uv_bounds.max_y,
+            .inv_texture_width = 1.0 / @as(f32, @floatFromInt(target_texture.width)),
+            .inv_texture_height = 1.0 / @as(f32, @floatFromInt(target_texture.height)),
+            .texture_index = target_slot_index,
+            .sampler_index = sampler_index,
         };
         self.stats.quad_count += 1;
     }
@@ -2035,6 +2211,7 @@ fn recordQuadPass(
     command_buffer: vk.CommandBuffer,
     image_view: vk.ImageView,
     extent: vk.Extent2D,
+    frame_index: u32,
     load_op: vk.AttachmentLoadOp,
     clear_color_linear: [4]f32,
     quad_pipeline: *const QuadPipeline,
@@ -2046,10 +2223,13 @@ fn recordQuadPass(
     assert(image_view != .null);
     assert(extent.width > 0);
     assert(extent.height > 0);
+    assert(frame_index < TextureTable.frames_in_flight_max);
     assert(quad_pipeline.handle != .null);
     assert(quad_pipeline.layout != .null);
     assert(quad_buffer.handle != .null);
     assert(draw_count_max > 0);
+    const bindless_set = quad_resources.textures.bindless_sets[@as(usize, frame_index)];
+    assert(bindless_set != .null);
 
     const extent_width_u16: u16 = @intCast(extent.width);
     const extent_height_u16: u16 = @intCast(extent.height);
@@ -2095,14 +2275,50 @@ fn recordQuadPass(
         .offset = 0,
         .range = quad_buffer.size_bytes,
     }};
-    vk_device.cmdPushDescriptorSet(command_buffer, .graphics, quad_pipeline.layout, 0, &.{.{
-        .dst_set = .null,
-        .dst_binding = 0,
-        .dst_array_element = 0,
-        .descriptor_count = 1,
-        .descriptor_type = .storage_buffer,
-        .p_buffer_info = &buffer_infos,
-    }});
+    const nearest_sampler_info = [_]vk.DescriptorImageInfo{.{
+        .sampler = quad_resources.samplers.nearest,
+        .image_view = .null,
+        .image_layout = .undefined,
+    }};
+    const linear_sampler_info = [_]vk.DescriptorImageInfo{.{
+        .sampler = quad_resources.samplers.bilinear,
+        .image_view = .null,
+        .image_layout = .undefined,
+    }};
+    vk_device.cmdPushDescriptorSet(command_buffer, .graphics, quad_pipeline.layout, 0, &.{
+        .{
+            .dst_set = .null,
+            .dst_binding = 0,
+            .dst_array_element = 0,
+            .descriptor_count = 1,
+            .descriptor_type = .storage_buffer,
+            .p_buffer_info = &buffer_infos,
+        },
+        .{
+            .dst_set = .null,
+            .dst_binding = 1,
+            .dst_array_element = 0,
+            .descriptor_count = 1,
+            .descriptor_type = .sampler,
+            .p_image_info = &nearest_sampler_info,
+        },
+        .{
+            .dst_set = .null,
+            .dst_binding = 2,
+            .dst_array_element = 0,
+            .descriptor_count = 1,
+            .descriptor_type = .sampler,
+            .p_image_info = &linear_sampler_info,
+        },
+    });
+    vk_device.cmdBindDescriptorSets(
+        command_buffer,
+        .graphics,
+        quad_pipeline.layout,
+        1,
+        &.{bindless_set},
+        null,
+    );
 
     var batch: QuadBatchRecorder = .{
         .vk_device = vk_device,
@@ -2138,6 +2354,7 @@ fn recordQuadCommands(
     image: vk.Image,
     image_view: vk.ImageView,
     extent: vk.Extent2D,
+    frame_index: u32,
     quad_pipeline: *const QuadPipeline,
     quad_buffer: *const HostBuffer,
     quad_resources: QuadResources,
@@ -2146,9 +2363,9 @@ fn recordQuadCommands(
 ) !RecordedQuadPass {
     assert(image != .null);
     assert(image_view != .null);
-    assert(quad_resources.textures.count >= 1);
-    assert(quad_resources.textures.white_texture.view != .null);
-    assert(quad_resources.textures.slots[0].view != .null);
+    assert(quad_resources.textures.count >= 2);
+    assert(quad_resources.textures.whiteTexture().view != .null);
+    assert(quad_resources.textures.missingTexture().view != .null);
 
     const clear_color = srgbColorToLinear(.{
         .r = frontend_commands.clear_color.r,
@@ -2180,6 +2397,7 @@ fn recordQuadCommands(
         command_buffer,
         image_view,
         extent,
+        frame_index,
         .clear,
         clear_color,
         quad_pipeline,
@@ -2402,6 +2620,7 @@ fn recordScene3DCommands(
             present_command_buffer,
             image_view,
             extent,
+            frame_index,
             .load,
             .{ 0.0, 0.0, 0.0, 1.0 },
             quad_pipeline,
@@ -2618,5 +2837,7 @@ const FrameSync = struct {
 };
 
 test {
+    _ = resources;
+    _ = Scene3D;
     _ = RadianceCascades;
 }

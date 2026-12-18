@@ -510,6 +510,31 @@ pub const DebugView = enum(u32) {
 pub const MeshHandle = enum(u32) { _ };
 pub const ModelHandle = enum(u32) { _ };
 
+/// Opaque handle to a per-frame 3D material pushed via `CommandBuffer3D.pushMaterial`.
+/// Low 32 bits store the per-frame slot index; high 32 bits store the frame generation
+/// (`0` is reserved for `.default`, which is valid on every frame).
+pub const MaterialHandle = enum(u64) {
+    default = 0,
+    _,
+
+    pub fn pack(slot_index: u32, frame_generation: u32) MaterialHandle {
+        assert(slot_index > 0);
+        assert(frame_generation > 0);
+        const raw: u64 = (@as(u64, frame_generation) << 32) | @as(u64, slot_index);
+        const handle: MaterialHandle = @fromBackingInt(raw);
+        assert(handle != .default);
+        return handle;
+    }
+
+    pub fn slotIndex(self: MaterialHandle) u32 {
+        return @truncate(@backingInt(self));
+    }
+
+    pub fn frameGeneration(self: MaterialHandle) u32 {
+        return @truncate(@backingInt(self) >> 32);
+    }
+};
+
 /// Value-type PBR material parameters. Omitted texture handles bind the backend's built-in 1x1
 /// neutral fallbacks (`white_srgb`, `white_unorm`, `flat_normal_unorm`).
 /// `orm_texture` uses packed linear channels (`R = AO`, `G = roughness`, `B = metallic`); leave
@@ -525,6 +550,9 @@ pub const Material = struct {
     orm_texture: ?TextureLinear = null,
     normal_texture: ?TextureLinear = null,
     emissive_texture: ?TextureSRGB = null,
+    // TODO(pom): Add `height_texture: ?TextureLinear` and `height_scale: f32 = 0.0` once we have
+    // authored linear heightmaps (e.g. cobblestone/flagstone PBR sets) for tangent-space
+    // Parallax Occlusion Mapping on flat ARPG floors.
     /// When false, geometry using this material is omitted from the shadow pass.
     cast_shadows: bool = true,
 };
@@ -912,6 +940,7 @@ pub const FrameReport = struct {
     dropped_quad_count: u32 = 0,
     dropped_text_byte_count: u32 = 0,
     dropped_instance_count: u32 = 0,
+    dropped_material_count: u32 = 0,
     shadow_rejected: ?ShadowRejection = null,
     gi_rejected: ?GIRejection = null,
     /// Active CPU time spent recording and submitting GPU work inside `endDrawing*`, excluding
@@ -930,7 +959,9 @@ pub const FrameReport = struct {
 pub const DrawStats3D = struct {
     instance_count: u32 = 0,
     draw_call_count: u32 = 0,
+    indirect_batch_count: u32 = 0,
     shadow_draw_call_count: u32 = 0,
+    shadow_indirect_batch_count: u32 = 0,
 };
 
 pub const Scene3DConfig = struct {
@@ -941,6 +972,10 @@ pub const Scene3DConfig = struct {
     texture_capacity: u32 = 128,
     model_capacity: u32 = 64,
     model_primitive_capacity: u32 = 512,
+    /// Maximum per-frame materials pushed via `CommandBuffer3D.pushMaterial` (including slot 0
+    /// `.default`). Exceeding this limit panics in debug builds and falls back to `.default` in
+    /// release builds.
+    material_capacity: u32 = 512,
     /// Maximum expanded 3D mesh instances emitted per frame (each `pushModel` expands into
     /// `modelPrimitiveCount(model)` instances). Exceeding this limit panics in debug builds and
     /// drops excess instances in release builds.
@@ -951,7 +986,7 @@ pub const DrawCommand3D = union(enum) {
     mesh: struct {
         mesh: MeshHandle,
         transform: Transform,
-        material: Material,
+        material_index: u32,
     },
     model: struct {
         model: ModelHandle,
@@ -964,6 +999,10 @@ pub const DrawCommand3D = union(enum) {
 pub const CommandBuffer3D = struct {
     draws: []DrawCommand3D = &.{},
     draw_count: u32 = 0,
+    materials: []Material = &.{},
+    material_count: u32 = 0,
+    material_generation: u32 = 0,
+    dropped_material_count: u32 = 0,
     instance_capacity: u32 = 0,
     instance_count: u32 = 0,
     dropped_instance_count: u32 = 0,
@@ -990,6 +1029,8 @@ pub const CommandBuffer3D = struct {
         assert(height > 0);
         assert(self.draws.len > 0);
         assert(self.draws.len <= std.math.maxInt(u32));
+        assert(self.materials.len >= 2);
+        assert(self.materials.len <= std.math.maxInt(u32));
         assertColorFinite(clear_color);
         assertMat4Finite(view.view_matrix);
         assertMat4Finite(view.projection_matrix);
@@ -1002,6 +1043,12 @@ pub const CommandBuffer3D = struct {
         }
         assert(view.clip_far > view.clip_near);
         self.draw_count = 0;
+        self.materials[0] = .{};
+        self.material_count = 1;
+        // Generation 0 is reserved for `.default`, so wrap `maxInt(u32) -> 1`.
+        self.material_generation +%= 1;
+        if (self.material_generation == 0) self.material_generation = 1;
+        self.dropped_material_count = 0;
         self.instance_capacity = @intCast(self.draws.len);
         self.instance_count = 0;
         self.dropped_instance_count = 0;
@@ -1021,25 +1068,50 @@ pub const CommandBuffer3D = struct {
         return self.instance_capacity - self.instance_count;
     }
 
+    /// Registers a per-frame material and returns its handle for subsequent `pushMesh` calls.
+    pub fn pushMaterial(self: *CommandBuffer3D, material: Material) MaterialHandle {
+        assert(self.width > 0);
+        assert(self.height > 0);
+        assert(self.material_count >= 1);
+        assert(self.material_count <= self.materials.len);
+        assert(self.material_generation > 0);
+        assertMaterialValid(material);
+
+        if (self.material_count >= self.materials.len) {
+            if (builtin.mode == .debug) @panic("3D material capacity exceeded");
+            self.dropped_material_count +|= 1;
+            return .default;
+        }
+
+        const slot_index = self.material_count;
+        self.materials[@as(usize, slot_index)] = material;
+        self.material_count += 1;
+        return MaterialHandle.pack(slot_index, self.material_generation);
+    }
+
     pub fn pushMesh(
         self: *CommandBuffer3D,
         mesh: MeshHandle,
         transform: Transform,
-        material: Material,
+        material: MaterialHandle,
     ) void {
         assert(self.width > 0);
         assert(self.height > 0);
+        assert(self.material_count >= 1);
+        assert(self.material_generation > 0);
         assertTransformValid(transform);
-        for (material.base_color) |channel| assert(std.math.isFinite(channel));
-        for (material.emissive_factor) |channel| {
-            assert(std.math.isFinite(channel));
-            assert(channel >= 0.0);
-        }
-        assert(std.math.isFinite(material.roughness));
-        assert(std.math.isFinite(material.metallic));
-        assert(std.math.isFinite(material.normal_scale));
-        assert(material.occlusion_strength >= 0.0);
-        assert(material.occlusion_strength <= 1.0);
+
+        const material_index: u32 = if (material == .default) 0 else blk: {
+            const slot_index = material.slotIndex();
+            assert(slot_index > 0);
+            assert(material.frameGeneration() == self.material_generation);
+            assert(slot_index < self.material_count);
+            // In release builds, enforce the frame's slot limit so a stale handle from an earlier
+            // frame can never index unwritten GPU materials or unwritten bindless descriptors.
+            break :blk clampMaterialSlot(slot_index, self.material_count);
+        };
+        assert(material_index < self.material_count);
+
         if (self.instance_count >= self.instance_capacity) {
             if (builtin.mode == .debug) @panic("3D instance capacity exceeded");
             self.dropped_instance_count +|= 1;
@@ -1051,7 +1123,7 @@ pub const CommandBuffer3D = struct {
             .mesh = .{
                 .mesh = mesh,
                 .transform = transform,
-                .material = material,
+                .material_index = material_index,
             },
         };
         self.draw_count += 1;
@@ -1120,7 +1192,31 @@ pub const CommandBuffer3D = struct {
         assert(self.draw_count <= self.draws.len);
         return self.draws[0..@as(usize, self.draw_count)];
     }
+
+    pub fn materialSlice(self: *const CommandBuffer3D) []const Material {
+        assert(self.material_count >= 1);
+        assert(self.material_count <= self.materials.len);
+        return self.materials[0..@as(usize, self.material_count)];
+    }
 };
+
+fn clampMaterialSlot(slot_index: u32, material_count: u32) u32 {
+    assert(material_count >= 1);
+    return if (slot_index < material_count) slot_index else 0;
+}
+
+fn assertMaterialValid(material: Material) void {
+    for (material.base_color) |channel| assert(std.math.isFinite(channel));
+    for (material.emissive_factor) |channel| {
+        assert(std.math.isFinite(channel));
+        assert(channel >= 0.0);
+    }
+    assert(std.math.isFinite(material.roughness));
+    assert(std.math.isFinite(material.metallic));
+    assert(std.math.isFinite(material.normal_scale));
+    assert(material.occlusion_strength >= 0.0);
+    assert(material.occlusion_strength <= 1.0);
+}
 
 fn assertColorFinite(color: Color) void {
     assert(std.math.isFinite(color.r));
@@ -1228,6 +1324,68 @@ pub fn assertBackendApi(comptime Backend: type) void {
         &.{ std.Io, std.mem.Allocator, std.mem.Allocator, []const u8, TextureUploadOptions },
         TextureLinear,
         false,
+    );
+    assertMethod(
+        Backend,
+        "replaceTexturePremultipliedSRGB",
+        .mut_self,
+        &.{ std.mem.Allocator, TexturePremultipliedSRGB, Bitmap },
+        void,
+        true,
+    );
+    assertMethod(
+        Backend,
+        "reloadTexturePremultipliedSRGB",
+        .mut_self,
+        &.{ std.Io, std.mem.Allocator, std.mem.Allocator, TexturePremultipliedSRGB, []const u8 },
+        void,
+        true,
+    );
+    assertMethod(
+        Backend,
+        "replaceTextureSRGB",
+        .mut_self,
+        &.{ TextureSRGB, u32, u32, []const u8, []const u8, TextureUploadOptions },
+        void,
+        true,
+    );
+    assertMethod(
+        Backend,
+        "replaceTextureLinear",
+        .mut_self,
+        &.{ TextureLinear, u32, u32, []const u8, []const u8, TextureUploadOptions },
+        void,
+        true,
+    );
+    assertMethod(
+        Backend,
+        "reloadTextureSRGB",
+        .mut_self,
+        &.{
+            std.Io,
+            std.mem.Allocator,
+            std.mem.Allocator,
+            TextureSRGB,
+            []const u8,
+            TextureUploadOptions,
+        },
+        void,
+        true,
+    );
+    assertMethod(
+        Backend,
+        "reloadTextureLinear",
+        .mut_self,
+        &.{
+            std.Io,
+            std.mem.Allocator,
+            std.mem.Allocator,
+            TextureLinear,
+            []const u8,
+            TextureUploadOptions,
+        },
+        void,
+        true,
     );
     assertMethod(
         Backend,
@@ -1340,4 +1498,81 @@ test "GIProbeSpacing.resolvePixels adapts at the 1600p boundary and honors expli
     try std.testing.expectEqual(@as(u32, 4), GIProbeSpacing.fine_4px.resolvePixels(2234));
     try std.testing.expectEqual(@as(u32, 8), GIProbeSpacing.medium_8px.resolvePixels(2234));
     try std.testing.expectEqual(@as(u32, 16), GIProbeSpacing.coarse_16px.resolvePixels(720));
+}
+
+test "CommandBuffer3D.pushMaterial reserves default slot 0 and pairs with pushMesh" {
+    var draws: [8]DrawCommand3D = undefined;
+    var materials: [4]Material = undefined;
+    var overlay: CommandBuffer = .{
+        .commands = try std.ArrayList(Command).initCapacity(std.testing.allocator, 4),
+    };
+    defer overlay.commands.deinit(std.testing.allocator);
+
+    var buffer: CommandBuffer3D = .{
+        .draws = &draws,
+        .materials = &materials,
+    };
+    const view: View3D = .{
+        .view_matrix = Mat4.identity,
+        .projection_matrix = Mat4.identity,
+        .view_projection = Mat4.identity,
+        .camera_position = Vec3.zero,
+        .projection = .perspective,
+        .clip_near = 0.5,
+        .clip_far = 50.0,
+    };
+
+    buffer.reset(640, 360, .black, view, &.{}, &overlay);
+    try std.testing.expectEqual(@as(usize, 1), buffer.materialSlice().len);
+    try std.testing.expectEqual(Material{}, buffer.materialSlice()[0]);
+
+    const matte = buffer.pushMaterial(.{
+        .base_color = .{ 0.4, 0.5, 0.6, 1.0 },
+        .roughness = 0.8,
+        .metallic = 0.0,
+    });
+    const emitter = buffer.pushMaterial(.{
+        .base_color = .{ 0.1, 0.1, 0.1, 1.0 },
+        .emissive_factor = .{ 4.0, 2.0, 0.5 },
+        .roughness = 0.3,
+        .cast_shadows = false,
+    });
+    try std.testing.expectEqual(@as(u32, 1), matte.slotIndex());
+    try std.testing.expectEqual(@as(u32, 1), matte.frameGeneration());
+    try std.testing.expectEqual(@as(u32, 2), emitter.slotIndex());
+    try std.testing.expectEqual(@as(u32, 1), emitter.frameGeneration());
+    try std.testing.expectEqual(@as(u32, 0), MaterialHandle.default.slotIndex());
+    try std.testing.expectEqual(@as(u32, 0), MaterialHandle.default.frameGeneration());
+    try std.testing.expectEqual(@as(usize, 3), buffer.materialSlice().len);
+    try std.testing.expect(!buffer.materialSlice()[2].cast_shadows);
+
+    const mesh_zero: MeshHandle = @fromBackingInt(0);
+    buffer.pushMesh(mesh_zero, Transform.identity, .default);
+    buffer.pushMesh(mesh_zero, Transform.identity, matte);
+    buffer.pushMesh(mesh_zero, Transform.identity, emitter);
+    try std.testing.expectEqual(@as(usize, 3), buffer.drawSlice().len);
+    try std.testing.expectEqual(@as(u32, 0), buffer.drawSlice()[0].mesh.material_index);
+    try std.testing.expectEqual(@as(u32, 1), buffer.drawSlice()[1].mesh.material_index);
+    try std.testing.expectEqual(@as(u32, 2), buffer.drawSlice()[2].mesh.material_index);
+
+    buffer.reset(640, 360, .black, view, &.{}, &overlay);
+    try std.testing.expectEqual(@as(usize, 1), buffer.materialSlice().len);
+    try std.testing.expectEqual(@as(usize, 0), buffer.drawSlice().len);
+    try std.testing.expectEqual(@as(u32, 0), buffer.dropped_material_count);
+
+    const next_frame_matte = buffer.pushMaterial(.{});
+    try std.testing.expectEqual(@as(u32, 1), next_frame_matte.slotIndex());
+    try std.testing.expectEqual(@as(u32, 2), next_frame_matte.frameGeneration());
+    try std.testing.expect(next_frame_matte != matte);
+
+    // Generation wraps `maxInt(u32) -> 1` so generation 0 stays reserved for `.default`.
+    buffer.material_generation = std.math.maxInt(u32);
+    buffer.reset(640, 360, .black, view, &.{}, &overlay);
+    try std.testing.expectEqual(@as(u32, 1), buffer.material_generation);
+
+    // Release fallback clamps out-of-range slots silently to `.default` (slot 0).
+    try std.testing.expectEqual(@as(u32, 0), clampMaterialSlot(0, 3));
+    try std.testing.expectEqual(@as(u32, 2), clampMaterialSlot(2, 3));
+    try std.testing.expectEqual(@as(u32, 0), clampMaterialSlot(3, 3));
+    try std.testing.expectEqual(@as(u32, 0), clampMaterialSlot(99, 1));
 }

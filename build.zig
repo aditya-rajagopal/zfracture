@@ -356,7 +356,8 @@ fn compileSlangShader(
     std.debug.assert(std.mem.endsWith(u8, output_name, ".spv"));
 
     // Preserve entry-point names so vertex and fragment stages share one SPIR-V module,
-    // and match Vulkan 1.4 scalar block layout to Zig `extern struct` alignment.
+    // match Vulkan 1.4 scalar block layout to Zig `extern struct` alignment, and silence Slang's
+    // informational `E41012` capability-upgrade notice on bindless `Texture2D[]` arrays.
     const command = b.addSystemCommand(&.{
         "slangc",
         "-target",
@@ -366,6 +367,7 @@ fn compileSlangShader(
         "-emit-spirv-directly",
         "-fvk-use-entrypoint-name",
         "-fvk-use-scalar-layout",
+        "-Wno-41012",
     });
     switch (optimize) {
         .debug => command.addArgs(&.{ "-O0", "-g" }),
