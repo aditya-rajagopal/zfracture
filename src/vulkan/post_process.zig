@@ -24,9 +24,12 @@ bloom_pipelines: BloomPipelines,
 tonemap_pipeline: ToneMapPipeline,
 
 pub const hdr_format: vk.Format = .r16g16b16a16_sfloat;
-/// Last GPU stage that reads `hdr_image` before the next frame overwrites it. Passed to the 3D
-/// scene pass so its pre-render WAR barrier stays decoupled from post-process implementation.
-pub const hdr_last_read_stage: vk.PipelineStageFlags2 = .{ .fragment_shader = true };
+/// Last GPU stages that read `hdr_image` before the next frame overwrites it (compute bloom pass 0
+/// and fragment tone mapping). Passed to the 3D scene pass for its pre-render WAR barrier.
+pub const hdr_last_read_stage: vk.PipelineStageFlags2 = .{
+    .compute_shader = true,
+    .fragment_shader = true,
+};
 /// Fragment stage at which post-pass debug inspection reads the MRT G-Buffer and Hi-Z pyramid.
 pub const gbuffer_read_stage: vk.PipelineStageFlags2 = .{ .fragment_shader = true };
 pub const hiz_read_stage: vk.PipelineStageFlags2 = .{ .fragment_shader = true };
@@ -54,10 +57,12 @@ const tonemap_shader_bytes align(@alignOf(u32)) = @embedFile("tonemap_shader").*
 const bloom_shader_bytes align(@alignOf(u32)) = @embedFile("bloom_shader").*;
 const push_constant_size_max: u32 = 128;
 const fullscreen_triangle_vertex_count: u32 = 3;
+const bloom_workgroup_size: u32 = 8;
 
 // Scalar-layout match for `struct BloomPushConstants` in `assets/shaders/bloom.slang`.
 const BloomPushConstants = extern struct {
     texel_size: [2]f32,
+    target_extent: [2]u32,
     threshold: f32,
     soft_knee_fraction: f32,
     filter_radius: f32,
@@ -81,8 +86,8 @@ const ToneMapPushConstants = extern struct {
 };
 
 /// Single mipmapped `r16g16b16a16_sfloat` pyramid starting at half resolution, with per-mip
-/// `VkImageView`s (`level_count = 1`) so Dynamic Rendering can write mip `i` while sampling
-/// a disjoint neighbor mip without subresource overlap.
+/// `VkImageView`s (`level_count = 1`) so compute dispatches can write mip `i` as a storage image
+/// while sampling a disjoint neighbor mip without subresource overlap.
 const BloomChain = struct {
     image: GPUImage = .{},
     mip_views: [mip_count_max]vk.ImageView = @splat(.null),
@@ -110,7 +115,7 @@ const BloomChain = struct {
             .height = mip0_height,
             .mip_levels = mip_count,
             .format = hdr_format,
-            .usage = .{ .color_attachment = true, .sampled = true },
+            .usage = .{ .storage = true, .sampled = true },
             .aspect_mask = .{ .color = true },
         });
         errdefer image.deinit(device);
@@ -205,7 +210,7 @@ const BloomPipelines = struct {
         vk.DeviceWrapper.CreateShaderModuleError ||
         vk.DeviceWrapper.CreateDescriptorSetLayoutError ||
         vk.DeviceWrapper.CreatePipelineLayoutError ||
-        vk.DeviceWrapper.CreateGraphicsPipelinesError;
+        vk.DeviceWrapper.CreateComputePipelinesError;
 
     fn init(device: *const Device) BloomPipelines.InitError!BloomPipelines {
         assert(device.surface != .null);
@@ -225,13 +230,19 @@ const BloomPipelines = struct {
                 .binding = 0,
                 .descriptor_type = .sampled_image,
                 .descriptor_count = 1,
-                .stage_flags = .{ .fragment = true },
+                .stage_flags = .{ .compute = true },
             },
             .{
                 .binding = 1,
                 .descriptor_type = .sampler,
                 .descriptor_count = 1,
-                .stage_flags = .{ .fragment = true },
+                .stage_flags = .{ .compute = true },
+            },
+            .{
+                .binding = 2,
+                .descriptor_type = .storage_image,
+                .descriptor_count = 1,
+                .stage_flags = .{ .compute = true },
             },
         };
         const descriptor_set_layout = try vk_device.createDescriptorSetLayout(logical_device, &.{
@@ -244,7 +255,7 @@ const BloomPipelines = struct {
 
         const set_layouts = [_]vk.DescriptorSetLayout{descriptor_set_layout};
         const push_constant_ranges = [_]vk.PushConstantRange{.{
-            .stage_flags = .{ .fragment = true },
+            .stage_flags = .{ .compute = true },
             .offset = 0,
             .size = @sizeOf(BloomPushConstants),
         }};
@@ -257,149 +268,37 @@ const BloomPipelines = struct {
         errdefer vk_device.destroyPipelineLayout(logical_device, layout, null);
         assert(layout != .null);
 
-        const downsample_stages = [_]vk.PipelineShaderStageCreateInfo{
+        const create_infos = [_]vk.ComputePipelineCreateInfo{
             .{
-                .stage = .{ .vertex = true },
-                .module = shader_module,
-                .p_name = "vertexMain",
-            },
-            .{
-                .stage = .{ .fragment = true },
-                .module = shader_module,
-                .p_name = "downsampleMain",
-            },
-        };
-        const upsample_stages = [_]vk.PipelineShaderStageCreateInfo{
-            .{
-                .stage = .{ .vertex = true },
-                .module = shader_module,
-                .p_name = "vertexMain",
-            },
-            .{
-                .stage = .{ .fragment = true },
-                .module = shader_module,
-                .p_name = "upsampleMain",
-            },
-        };
-
-        const vertex_input_state = vk.PipelineVertexInputStateCreateInfo{};
-        const input_assembly_state = vk.PipelineInputAssemblyStateCreateInfo{
-            .topology = .triangle_list,
-            .primitive_restart_enable = .false,
-        };
-        const viewport_state = vk.PipelineViewportStateCreateInfo{
-            .viewport_count = 1,
-            .scissor_count = 1,
-        };
-        const rasterization_state = vk.PipelineRasterizationStateCreateInfo{
-            .depth_clamp_enable = .false,
-            .rasterizer_discard_enable = .false,
-            .polygon_mode = .fill,
-            .cull_mode = .{},
-            .front_face = .clockwise,
-            .depth_bias_enable = .false,
-            .depth_bias_constant_factor = 0.0,
-            .depth_bias_clamp = 0.0,
-            .depth_bias_slope_factor = 0.0,
-            .line_width = 1.0,
-        };
-        const multisample_state = vk.PipelineMultisampleStateCreateInfo{
-            .rasterization_samples = .{ .@"1" = true },
-            .sample_shading_enable = .false,
-            .min_sample_shading = 1.0,
-            .alpha_to_coverage_enable = .false,
-            .alpha_to_one_enable = .false,
-        };
-
-        const opaque_blend_attachments = [_]vk.PipelineColorBlendAttachmentState{.{
-            .blend_enable = .false,
-            .src_color_blend_factor = .one,
-            .dst_color_blend_factor = .zero,
-            .color_blend_op = .add,
-            .src_alpha_blend_factor = .one,
-            .dst_alpha_blend_factor = .zero,
-            .alpha_blend_op = .add,
-            .color_write_mask = .{ .r = true, .g = true, .b = true, .a = true },
-        }};
-        const opaque_blend_state = vk.PipelineColorBlendStateCreateInfo{
-            .logic_op_enable = .false,
-            .logic_op = .copy,
-            .attachment_count = opaque_blend_attachments.len,
-            .p_attachments = &opaque_blend_attachments,
-            .blend_constants = .{ 0.0, 0.0, 0.0, 0.0 },
-        };
-
-        // Upsample accumulates filtered coarser radiance directly onto the target mip in-place.
-        const additive_blend_attachments = [_]vk.PipelineColorBlendAttachmentState{.{
-            .blend_enable = .true,
-            .src_color_blend_factor = .one,
-            .dst_color_blend_factor = .one,
-            .color_blend_op = .add,
-            .src_alpha_blend_factor = .one,
-            .dst_alpha_blend_factor = .zero,
-            .alpha_blend_op = .add,
-            .color_write_mask = .{ .r = true, .g = true, .b = true, .a = true },
-        }};
-        const additive_blend_state = vk.PipelineColorBlendStateCreateInfo{
-            .logic_op_enable = .false,
-            .logic_op = .copy,
-            .attachment_count = additive_blend_attachments.len,
-            .p_attachments = &additive_blend_attachments,
-            .blend_constants = .{ 0.0, 0.0, 0.0, 0.0 },
-        };
-
-        const dynamic_states = [_]vk.DynamicState{ .viewport, .scissor };
-        const dynamic_state = vk.PipelineDynamicStateCreateInfo{
-            .dynamic_state_count = dynamic_states.len,
-            .p_dynamic_states = &dynamic_states,
-        };
-        const color_attachment_formats = [_]vk.Format{hdr_format};
-        const rendering_info = vk.PipelineRenderingCreateInfo{
-            .view_mask = 0,
-            .color_attachment_count = color_attachment_formats.len,
-            .p_color_attachment_formats = &color_attachment_formats,
-            .depth_attachment_format = .undefined,
-            .stencil_attachment_format = .undefined,
-        };
-
-        const create_infos = [_]vk.GraphicsPipelineCreateInfo{
-            .{
-                .p_next = &rendering_info,
-                .stage_count = downsample_stages.len,
-                .p_stages = &downsample_stages,
-                .p_vertex_input_state = &vertex_input_state,
-                .p_input_assembly_state = &input_assembly_state,
-                .p_viewport_state = &viewport_state,
-                .p_rasterization_state = &rasterization_state,
-                .p_multisample_state = &multisample_state,
-                .p_color_blend_state = &opaque_blend_state,
-                .p_dynamic_state = &dynamic_state,
+                .stage = .{
+                    .stage = .{ .compute = true },
+                    .module = shader_module,
+                    .p_name = "downsampleMain",
+                },
                 .layout = layout,
-                .render_pass = .null,
-                .subpass = 0,
                 .base_pipeline_handle = .null,
                 .base_pipeline_index = -1,
             },
             .{
-                .p_next = &rendering_info,
-                .stage_count = upsample_stages.len,
-                .p_stages = &upsample_stages,
-                .p_vertex_input_state = &vertex_input_state,
-                .p_input_assembly_state = &input_assembly_state,
-                .p_viewport_state = &viewport_state,
-                .p_rasterization_state = &rasterization_state,
-                .p_multisample_state = &multisample_state,
-                .p_color_blend_state = &additive_blend_state,
-                .p_dynamic_state = &dynamic_state,
+                .stage = .{
+                    .stage = .{ .compute = true },
+                    .module = shader_module,
+                    .p_name = "upsampleMain",
+                },
                 .layout = layout,
-                .render_pass = .null,
-                .subpass = 0,
                 .base_pipeline_handle = .null,
                 .base_pipeline_index = -1,
             },
         };
         var pipelines = [_]vk.Pipeline{ .null, .null };
-        const result = try vk_device.createGraphicsPipelines(
+        errdefer {
+            for (pipelines) |pipeline| {
+                if (pipeline != .null) {
+                    vk_device.destroyPipeline(logical_device, pipeline, null);
+                }
+            }
+        }
+        const result = try vk_device.createComputePipelines(
             logical_device,
             .null,
             &create_infos,
@@ -662,14 +561,16 @@ comptime {
     assert(bloom_shader_bytes.len > 0);
     assert(bloom_shader_bytes.len % @sizeOf(u32) == 0);
 
-    assert(@sizeOf(BloomPushConstants) == 24);
+    assert(@sizeOf(BloomPushConstants) == 32);
     assert(@offsetOf(BloomPushConstants, "texel_size") == 0);
-    assert(@offsetOf(BloomPushConstants, "threshold") == 8);
-    assert(@offsetOf(BloomPushConstants, "soft_knee_fraction") == 12);
-    assert(@offsetOf(BloomPushConstants, "filter_radius") == 16);
-    assert(@offsetOf(BloomPushConstants, "is_first_pass") == 20);
+    assert(@offsetOf(BloomPushConstants, "target_extent") == 8);
+    assert(@offsetOf(BloomPushConstants, "threshold") == 16);
+    assert(@offsetOf(BloomPushConstants, "soft_knee_fraction") == 20);
+    assert(@offsetOf(BloomPushConstants, "filter_radius") == 24);
+    assert(@offsetOf(BloomPushConstants, "is_first_pass") == 28);
     assert(@sizeOf(BloomPushConstants) <= push_constant_size_max);
     assert(@sizeOf(BloomPushConstants) % 4 == 0);
+    assert(bloom_workgroup_size > 0);
 
     assert(@sizeOf(ToneMapPushConstants) == 72);
     assert(@offsetOf(ToneMapPushConstants, "exposure_scale") == 0);
@@ -693,9 +594,20 @@ pub fn init(
     swapchain_format: vk.Format,
     extent: vk.Extent2D,
 ) InitError!Self {
+    assert(device.selected_device.supports_compute_on_graphics_queue);
     assert(swapchain_format != .undefined);
     assert(extent.width > 0);
     assert(extent.height > 0);
+
+    // Vulkan 1.4 guarantees storage, sampled, and linear-filter support for `r16g16b16a16_sfloat`.
+    const format_properties = device.vk_instance.getPhysicalDeviceFormatProperties(
+        device.selected_device.handle,
+        hdr_format,
+    );
+    const format_features = format_properties.optimal_tiling_features;
+    assert(format_features.storage_image);
+    assert(format_features.sampled_image);
+    assert(format_features.sampled_image_filter_linear);
 
     var hdr_image = try createHDRImage(device, extent);
     errdefer hdr_image.deinit(device);
@@ -770,9 +682,9 @@ pub fn onSwapchainRecreated(
     }
 }
 
-/// Runs optional 5-mip dual-filter HDR bloom on `hdr_image` (no swapchain dependency) and
+/// Runs optional 5-mip compute dual-filter HDR bloom on `hdr_image` (no swapchain dependency) and
 /// transitions `hdr_image` plus bloom mip 0 (when active) into `.shader_read_only_optimal` for
-/// the subsequent `recordToneMapPass`. Returns whether bloom ran.
+/// the subsequent `recordToneMapDraw`. Returns whether bloom ran.
 pub fn recordOffscreenBloomPass(
     self: *const Self,
     device: *const Device,
@@ -795,16 +707,16 @@ pub fn recordOffscreenBloomPass(
     if (run_bloom) {
         self.recordBloomPasses(device, command_buffer, extent, post_process.bloom);
 
-        // Publish final bloom mip 0 writes for `recordToneMapPass` fragment sampling.
+        // Publish final compute bloom mip 0 writes for tone-map fragment sampling.
         const bloom_to_read = [_]vk.ImageMemoryBarrier2{makeImageBarrier(
             self.bloom_chain.image.image,
             .{ .aspect_mask = .{ .color = true }, .base_mip_level = 0, .level_count = 1 },
             .{
-                .source_stage_mask = .{ .color_attachment_output = true },
-                .source_access_mask = .{ .color_attachment_write = true },
+                .source_stage_mask = .{ .compute_shader = true },
+                .source_access_mask = .{ .shader_storage_write = true },
                 .target_stage_mask = .{ .fragment_shader = true },
                 .target_access_mask = .{ .shader_sampled_read = true },
-                .old_layout = .color_attachment_optimal,
+                .old_layout = .general,
                 .new_layout = .shader_read_only_optimal,
             },
         )};
@@ -813,7 +725,7 @@ pub fn recordOffscreenBloomPass(
             .p_image_memory_barriers = &bloom_to_read,
         });
     } else {
-        // Skip all bloom passes; publish `hdr_image` writes for `recordToneMapPass`.
+        // Skip all bloom passes; publish `hdr_image` writes for `recordToneMapDraw`.
         const hdr_to_read = [_]vk.ImageMemoryBarrier2{makeColorImageBarrier(self.hdr_image.image, .{
             .source_stage_mask = .{ .color_attachment_output = true },
             .source_access_mask = .{ .color_attachment_write = true },
@@ -831,16 +743,14 @@ pub fn recordOffscreenBloomPass(
     return run_bloom;
 }
 
-/// Transitions `swapchain_image` into `.color_attachment_optimal` and runs the fullscreen AgX
-/// tone-map / debug-inspection pass reading `hdr_image`, optional bloom mip 0, G-Buffer, and Hi-Z
-/// prepared by `recordOffscreenBloomPass`. Leaves `swapchain_image` in `.color_attachment_optimal`
-/// for an optional 2D HUD overlay pass.
-pub fn recordToneMapPass(
+/// Records the fullscreen AgX tone-map / debug-inspection draw inside the caller's active
+/// swapchain Dynamic Rendering pass, reading `hdr_image`, optional bloom mip 0, G-Buffer, and Hi-Z
+/// prepared by `recordOffscreenBloomPass`. Keeping render-pass scope on the caller lets a 2D HUD
+/// overlay draw immediately afterward in the same pass without a tile store/reload or second pass.
+pub fn recordToneMapDraw(
     self: *const Self,
     device: *const Device,
     command_buffer: vk.CommandBuffer,
-    swapchain_image: vk.Image,
-    swapchain_view: vk.ImageView,
     extent: vk.Extent2D,
     post_process: PostProcess3D,
     bloom_enabled: bool,
@@ -851,8 +761,6 @@ pub fn recordToneMapPass(
     assert(self.bloom_chain.image.image != .null);
     assert(self.linear_clamp_sampler.handle != .null);
     assert(self.tonemap_pipeline.handle != .null);
-    assert(swapchain_image != .null);
-    assert(swapchain_view != .null);
     assert(extent.width == self.hdr_image.width);
     assert(extent.height == self.hdr_image.height);
     assert(debug_inspect.hiz_view != .null);
@@ -870,41 +778,6 @@ pub fn recordToneMapPass(
 
     const vk_device = device.vk_device;
     const run_bloom = bloom_enabled;
-
-    const swapchain_to_color = [_]vk.ImageMemoryBarrier2{makeColorImageBarrier(swapchain_image, .{
-        .source_stage_mask = .{ .color_attachment_output = true },
-        .source_access_mask = .{},
-        .target_stage_mask = .{ .color_attachment_output = true },
-        .target_access_mask = .{ .color_attachment_write = true },
-        .old_layout = .undefined,
-        .new_layout = .color_attachment_optimal,
-    })};
-    vk_device.cmdPipelineBarrier2(command_buffer, &.{
-        .image_memory_barrier_count = swapchain_to_color.len,
-        .p_image_memory_barriers = &swapchain_to_color,
-    });
-
-    // Fullscreen triangle overwrites every pixel, so `.dont_care` avoids an unnecessary clear.
-    const color_attachments = [_]vk.RenderingAttachmentInfo{.{
-        .image_view = swapchain_view,
-        .image_layout = .color_attachment_optimal,
-        .resolve_mode = .{},
-        .resolve_image_view = .null,
-        .resolve_image_layout = .undefined,
-        .load_op = .dont_care,
-        .store_op = .store,
-        .clear_value = .{ .color = .{ .float_32 = .{ 0.0, 0.0, 0.0, 1.0 } } },
-    }};
-    vk_device.cmdBeginRendering(command_buffer, &.{
-        .render_area = .{
-            .offset = .{ .x = 0, .y = 0 },
-            .extent = extent,
-        },
-        .layer_count = 1,
-        .view_mask = 0,
-        .color_attachment_count = color_attachments.len,
-        .p_color_attachments = &color_attachments,
-    });
 
     const viewport = vk.Viewport{
         .x = 0.0,
@@ -1042,12 +915,11 @@ pub fn recordToneMapPass(
         &push_constants,
     );
     vk_device.cmdDraw(command_buffer, fullscreen_triangle_vertex_count, 1, 0, 0);
-    vk_device.cmdEndRendering(command_buffer);
 }
 
-/// Records the progressive 13-tap downsample and 9-tap additive tent upsample across
+/// Records the compute 13-tap downsample and 9-tap in-place additive tent upsample across
 /// `self.bloom_chain`. Leaves `hdr_image` in `.shader_read_only_optimal` and bloom mip 0 in
-/// `.color_attachment_optimal` ready for the pre-tonemap flush.
+/// `.general` ready for the pre-tonemap flush.
 fn recordBloomPasses(
     self: *const Self,
     device: *const Device,
@@ -1077,13 +949,13 @@ fn recordBloomPasses(
     else
         0.0;
 
-    // Transition HDR color writes for pass-0 sampling and discard all shared bloom mips after
-    // waiting on the prior frame's fragment-shader bloom/tonemap reads.
+    // Publish HDR color writes for pass-0 compute sampling plus tone-map fragment sampling, and
+    // discard all shared bloom mips after waiting on prior-frame compute/fragment reads.
     const pre_bloom_barriers = [_]vk.ImageMemoryBarrier2{
         makeColorImageBarrier(self.hdr_image.image, .{
             .source_stage_mask = .{ .color_attachment_output = true },
             .source_access_mask = .{ .color_attachment_write = true },
-            .target_stage_mask = .{ .fragment_shader = true },
+            .target_stage_mask = .{ .compute_shader = true, .fragment_shader = true },
             .target_access_mask = .{ .shader_sampled_read = true },
             .old_layout = .color_attachment_optimal,
             .new_layout = .shader_read_only_optimal,
@@ -1092,12 +964,12 @@ fn recordBloomPasses(
             bloom_image,
             .{ .aspect_mask = .{ .color = true }, .base_mip_level = 0, .level_count = mip_count },
             .{
-                .source_stage_mask = .{ .fragment_shader = true },
+                .source_stage_mask = .{ .compute_shader = true, .fragment_shader = true },
                 .source_access_mask = .{},
-                .target_stage_mask = .{ .color_attachment_output = true },
-                .target_access_mask = .{ .color_attachment_write = true },
+                .target_stage_mask = .{ .compute_shader = true },
+                .target_access_mask = .{ .shader_storage_write = true },
                 .old_layout = .undefined,
-                .new_layout = .color_attachment_optimal,
+                .new_layout = .general,
             },
         ),
     };
@@ -1107,6 +979,7 @@ fn recordBloomPasses(
     });
 
     // Progressive 13-tap downsample: `hdr_image` -> mip 0 -> ... -> mip `mip_count - 1`.
+    vk_device.cmdBindPipeline(command_buffer, .compute, self.bloom_pipelines.downsample);
     var mip_index: u32 = 0;
     while (mip_index < mip_count) : (mip_index += 1) {
         const source_view = if (mip_index == 0)
@@ -1120,11 +993,9 @@ fn recordBloomPasses(
         const target_view = self.bloom_chain.mip_views[@as(usize, mip_index)];
         const target_extent = self.bloom_chain.mip_extents[@as(usize, mip_index)];
 
-        self.recordBloomStep(
+        self.recordBloomDispatch(
             device,
             command_buffer,
-            self.bloom_pipelines.downsample,
-            .dont_care,
             source_view,
             source_extent,
             target_view,
@@ -1134,6 +1005,7 @@ fn recordBloomPasses(
                     1.0 / @as(f32, @floatFromInt(source_extent.width)),
                     1.0 / @as(f32, @floatFromInt(source_extent.height)),
                 },
+                .target_extent = .{ target_extent.width, target_extent.height },
                 .threshold = clamped_threshold,
                 .soft_knee_fraction = clamped_soft_knee_fraction,
                 .filter_radius = clamped_filter_radius,
@@ -1141,8 +1013,8 @@ fn recordBloomPasses(
             },
         );
 
-        // Leave the coarsest mip in `.color_attachment_optimal`; upsample (or pre-tonemap when
-        // `mip_count == 1`) transitions it to `.shader_read_only_optimal`.
+        // Leave the coarsest mip in `.general`; upsample (or pre-tonemap when `mip_count == 1`)
+        // transitions it to `.shader_read_only_optimal`.
         if (mip_index + 1 < mip_count) {
             const mip_to_read = [_]vk.ImageMemoryBarrier2{makeImageBarrier(
                 bloom_image,
@@ -1152,11 +1024,11 @@ fn recordBloomPasses(
                     .level_count = 1,
                 },
                 .{
-                    .source_stage_mask = .{ .color_attachment_output = true },
-                    .source_access_mask = .{ .color_attachment_write = true },
-                    .target_stage_mask = .{ .fragment_shader = true },
+                    .source_stage_mask = .{ .compute_shader = true },
+                    .source_access_mask = .{ .shader_storage_write = true },
+                    .target_stage_mask = .{ .compute_shader = true },
                     .target_access_mask = .{ .shader_sampled_read = true },
-                    .old_layout = .color_attachment_optimal,
+                    .old_layout = .general,
                     .new_layout = .shader_read_only_optimal,
                 },
             )};
@@ -1167,7 +1039,10 @@ fn recordBloomPasses(
         }
     }
 
-    // Progressive 9-tap tent upsample with hardware additive blending: `mip_count - 1` -> ... -> 0.
+    if (mip_count == 1) return;
+
+    // Progressive 9-tap tent upsample with in-place storage accumulation: `mip_count - 1` -> 0.
+    vk_device.cmdBindPipeline(command_buffer, .compute, self.bloom_pipelines.upsample);
     var source_mip = mip_count - 1;
     while (source_mip > 0) : (source_mip -= 1) {
         const target_mip = source_mip - 1;
@@ -1180,11 +1055,11 @@ fn recordBloomPasses(
                     .level_count = 1,
                 },
                 .{
-                    .source_stage_mask = .{ .color_attachment_output = true },
-                    .source_access_mask = .{ .color_attachment_write = true },
-                    .target_stage_mask = .{ .fragment_shader = true },
+                    .source_stage_mask = .{ .compute_shader = true },
+                    .source_access_mask = .{ .shader_storage_write = true },
+                    .target_stage_mask = .{ .compute_shader = true },
                     .target_access_mask = .{ .shader_sampled_read = true },
-                    .old_layout = .color_attachment_optimal,
+                    .old_layout = .general,
                     .new_layout = .shader_read_only_optimal,
                 },
             ),
@@ -1196,15 +1071,15 @@ fn recordBloomPasses(
                     .level_count = 1,
                 },
                 .{
-                    .source_stage_mask = .{ .fragment_shader = true },
+                    .source_stage_mask = .{ .compute_shader = true },
                     .source_access_mask = .{},
-                    .target_stage_mask = .{ .color_attachment_output = true },
+                    .target_stage_mask = .{ .compute_shader = true },
                     .target_access_mask = .{
-                        .color_attachment_read = true,
-                        .color_attachment_write = true,
+                        .shader_storage_read = true,
+                        .shader_storage_write = true,
                     },
                     .old_layout = .shader_read_only_optimal,
-                    .new_layout = .color_attachment_optimal,
+                    .new_layout = .general,
                 },
             ),
         };
@@ -1218,11 +1093,9 @@ fn recordBloomPasses(
         const target_view = self.bloom_chain.mip_views[@as(usize, target_mip)];
         const target_extent = self.bloom_chain.mip_extents[@as(usize, target_mip)];
 
-        self.recordBloomStep(
+        self.recordBloomDispatch(
             device,
             command_buffer,
-            self.bloom_pipelines.upsample,
-            .load,
             source_view,
             source_extent,
             target_view,
@@ -1232,6 +1105,7 @@ fn recordBloomPasses(
                     1.0 / @as(f32, @floatFromInt(source_extent.width)),
                     1.0 / @as(f32, @floatFromInt(source_extent.height)),
                 },
+                .target_extent = .{ target_extent.width, target_extent.height },
                 .threshold = clamped_threshold,
                 .soft_knee_fraction = clamped_soft_knee_fraction,
                 .filter_radius = clamped_filter_radius,
@@ -1241,19 +1115,16 @@ fn recordBloomPasses(
     }
 }
 
-fn recordBloomStep(
+fn recordBloomDispatch(
     self: *const Self,
     device: *const Device,
     command_buffer: vk.CommandBuffer,
-    pipeline: vk.Pipeline,
-    load_op: vk.AttachmentLoadOp,
     source_view: vk.ImageView,
     source_extent: vk.Extent2D,
     target_view: vk.ImageView,
     target_extent: vk.Extent2D,
     push_constants: BloomPushConstants,
 ) void {
-    assert(pipeline != .null);
     assert(source_view != .null);
     assert(target_view != .null);
     assert(source_view != target_view);
@@ -1261,45 +1132,10 @@ fn recordBloomStep(
     assert(source_extent.height > 0);
     assert(target_extent.width > 0);
     assert(target_extent.height > 0);
+    assert(push_constants.target_extent[0] == target_extent.width);
+    assert(push_constants.target_extent[1] == target_extent.height);
 
     const vk_device = device.vk_device;
-    const color_attachments = [_]vk.RenderingAttachmentInfo{.{
-        .image_view = target_view,
-        .image_layout = .color_attachment_optimal,
-        .resolve_mode = .{},
-        .resolve_image_view = .null,
-        .resolve_image_layout = .undefined,
-        .load_op = load_op,
-        .store_op = .store,
-        .clear_value = .{ .color = .{ .float_32 = .{ 0.0, 0.0, 0.0, 1.0 } } },
-    }};
-    vk_device.cmdBeginRendering(command_buffer, &.{
-        .render_area = .{
-            .offset = .{ .x = 0, .y = 0 },
-            .extent = target_extent,
-        },
-        .layer_count = 1,
-        .view_mask = 0,
-        .color_attachment_count = color_attachments.len,
-        .p_color_attachments = &color_attachments,
-    });
-
-    const viewport = vk.Viewport{
-        .x = 0.0,
-        .y = 0.0,
-        .width = @floatFromInt(target_extent.width),
-        .height = @floatFromInt(target_extent.height),
-        .min_depth = 0.0,
-        .max_depth = 1.0,
-    };
-    const scissor = vk.Rect2D{
-        .offset = .{ .x = 0, .y = 0 },
-        .extent = target_extent,
-    };
-    vk_device.cmdBindPipeline(command_buffer, .graphics, pipeline);
-    vk_device.cmdSetViewport(command_buffer, 0, &.{viewport});
-    vk_device.cmdSetScissor(command_buffer, 0, &.{scissor});
-
     const source_image_infos = [_]vk.DescriptorImageInfo{.{
         .sampler = .null,
         .image_view = source_view,
@@ -1310,9 +1146,14 @@ fn recordBloomStep(
         .image_view = .null,
         .image_layout = .undefined,
     }};
+    const target_image_infos = [_]vk.DescriptorImageInfo{.{
+        .sampler = .null,
+        .image_view = target_view,
+        .image_layout = .general,
+    }};
     vk_device.cmdPushDescriptorSet(
         command_buffer,
-        .graphics,
+        .compute,
         self.bloom_pipelines.layout,
         0,
         &.{
@@ -1332,18 +1173,30 @@ fn recordBloomStep(
                 .descriptor_type = .sampler,
                 .p_image_info = &sampler_infos,
             },
+            .{
+                .dst_set = .null,
+                .dst_binding = 2,
+                .dst_array_element = 0,
+                .descriptor_count = 1,
+                .descriptor_type = .storage_image,
+                .p_image_info = &target_image_infos,
+            },
         },
     );
     vk_device.cmdPushConstants(
         command_buffer,
         self.bloom_pipelines.layout,
-        .{ .fragment = true },
+        .{ .compute = true },
         0,
         @sizeOf(BloomPushConstants),
-        &push_constants,
+        std.mem.asBytes(&push_constants),
     );
-    vk_device.cmdDraw(command_buffer, fullscreen_triangle_vertex_count, 1, 0, 0);
-    vk_device.cmdEndRendering(command_buffer);
+
+    const group_count_x = @divCeil(target_extent.width, bloom_workgroup_size);
+    const group_count_y = @divCeil(target_extent.height, bloom_workgroup_size);
+    assert(group_count_x > 0);
+    assert(group_count_y > 0);
+    vk_device.cmdDispatch(command_buffer, group_count_x, group_count_y, 1);
 }
 
 fn createHDRImage(device: *const Device, extent: vk.Extent2D) GPUImage.InitError!GPUImage {

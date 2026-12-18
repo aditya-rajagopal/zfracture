@@ -6,6 +6,7 @@ const collision = @import("collision.zig");
 const math = @import("math.zig");
 const Bitmap = @import("bitmap.zig");
 const Platform = @import("platform.zig");
+const glb = @import("stdx/glb.zig");
 pub const monogram = @import("monogram.zig");
 const Color = types.Color;
 const AABB = @import("shapes.zig").AABB;
@@ -454,6 +455,10 @@ pub const TextureUploadOptions = struct {
     generate_mipmaps: bool = true,
 };
 
+/// Maximum joints per skinned mesh or skin pose (matches `animation.joint_count_max` and the
+/// shared identity block reserved at offset `0` of the per-frame GPU `joint_buffer`).
+pub const skin_joint_count_max: u32 = 256;
+
 /// Backend-agnostic 3D vertex layout matching `VertexInput` locations 0..3 in `mesh.slang`.
 pub const Vertex3D = extern struct {
     position: [3]f32,
@@ -461,6 +466,21 @@ pub const Vertex3D = extern struct {
     uv: [2]f32,
     /// `xyz` = +U tangent direction, `w` = +/-1 handedness (`B = cross(N, T) * w`).
     tangent: [4]f32,
+};
+
+/// Interleaved 64-byte skinned 3D vertex layout matching `SkinnedVertexInput` locations 0..5 in
+/// `mesh.slang` and locations 0, 4, 5 in `shadow.slang`.
+pub const SkinnedVertex3D = extern struct {
+    position: [3]f32,
+    normal: [3]f32,
+    uv: [2]f32,
+    /// `xyz` = +U tangent direction, `w` = +/-1 handedness (`B = cross(N, T) * w`).
+    tangent: [4]f32,
+    /// Joint indices into the bound skin palette. Every lane must satisfy `joint < joint_count`
+    /// (even when its weight is `0`) because shaders load all 4 lanes unconditionally.
+    joints: [4]u16,
+    /// Normalized joint weights packed as UNORM16 (`[0, 65535] -> [0.0, 1.0]`, sum == 65535).
+    weights: [4]u16,
 };
 
 pub const DebugView = enum(u32) {
@@ -509,6 +529,43 @@ pub const DebugView = enum(u32) {
 
 pub const MeshHandle = enum(u32) { _ };
 pub const ModelHandle = enum(u32) { _ };
+pub const SkinnedMeshHandle = enum(u32) { _ };
+pub const SkinnedModelHandle = enum(u32) { _ };
+
+/// Opaque handle to a per-frame 3D skin pose pushed via `CommandBuffer3D.pushSkinPose`.
+/// Low 32 bits store the per-frame slot index; high 32 bits store the frame generation
+/// (`0` is reserved for `.bind_pose`, which selects each mesh's rest-pose palette — the shared
+/// identity block for `createSkinnedMesh`, or the model's loaded GLB rest pose for
+/// `loadSkinnedGLB*`).
+pub const SkinHandle = enum(u64) {
+    bind_pose = 0,
+    _,
+
+    pub fn pack(slot_index: u32, frame_generation: u32) SkinHandle {
+        assert(slot_index > 0);
+        assert(frame_generation > 0);
+        const raw: u64 = (@as(u64, frame_generation) << 32) | @as(u64, slot_index);
+        const handle: SkinHandle = @fromBackingInt(raw);
+        assert(handle != .bind_pose);
+        return handle;
+    }
+
+    pub fn slotIndex(self: SkinHandle) u32 {
+        return @truncate(@backingInt(self));
+    }
+
+    pub fn frameGeneration(self: SkinHandle) u32 {
+        return @truncate(@backingInt(self) >> 32);
+    }
+};
+
+/// Contiguous joint-matrix span in the per-frame GPU `joint_buffer`.
+/// Slot `0` is `.bind_pose` (`first_matrix = 0`, `joint_count = skin_joint_count_max`); animated
+/// poses begin at `skin_joint_count_max`.
+pub const SkinPoseSpan = struct {
+    first_matrix: u32 = 0,
+    joint_count: u16 = 0,
+};
 
 /// Opaque handle to a per-frame 3D material pushed via `CommandBuffer3D.pushMaterial`.
 /// Low 32 bits store the per-frame slot index; high 32 bits store the frame generation
@@ -895,6 +952,17 @@ pub const GLBLoadOptions = struct {
     normalize_to_unit_extent: bool = false,
 };
 
+pub const SkinnedGLBLoadOptions = struct {
+    skin_index: u32 = 0,
+    /// Multiplier applied to the rest-pose bounding-sphere radius for conservative camera and
+    /// shadow OBB frustum culling so swinging limbs and tails do not clip out near frustum edges.
+    bounds_padding_factor: f32 = 1.25,
+    /// Optional precomputed rest-pose skin matrices (`global[joint] * inverse_bind`) matching
+    /// `skin_index`. When `null`, `loadSkinnedGLBDocument` computes rest transforms from the
+    /// default scene via `glb.Document.sceneWalker`.
+    rest_skin_matrices: ?[]const Mat4 = null,
+};
+
 pub const ShadowRejectionReason = enum {
     out_of_memory,
     device_error,
@@ -931,8 +999,8 @@ pub const GPUPassTimings3D = struct {
     gi_gather_ns: u64 = 0,
     gi_upsample_ns: u64 = 0,
     bloom_ns: u64 = 0,
-    tonemap_ns: u64 = 0,
-    hud_ns: u64 = 0,
+    /// Combined swapchain render pass covering AgX tone mapping and any 2D HUD overlay draws.
+    tonemap_hud_ns: u64 = 0,
 };
 
 pub const FrameReport = struct {
@@ -940,7 +1008,9 @@ pub const FrameReport = struct {
     dropped_quad_count: u32 = 0,
     dropped_text_byte_count: u32 = 0,
     dropped_instance_count: u32 = 0,
+    dropped_skinned_instance_count: u32 = 0,
     dropped_material_count: u32 = 0,
+    dropped_skin_pose_count: u32 = 0,
     shadow_rejected: ?ShadowRejection = null,
     gi_rejected: ?GIRejection = null,
     /// Active CPU time spent recording and submitting GPU work inside `endDrawing*`, excluding
@@ -958,6 +1028,7 @@ pub const FrameReport = struct {
 
 pub const DrawStats3D = struct {
     instance_count: u32 = 0,
+    skinned_instance_count: u32 = 0,
     draw_call_count: u32 = 0,
     indirect_batch_count: u32 = 0,
     shadow_draw_call_count: u32 = 0,
@@ -968,18 +1039,38 @@ pub const Scene3DConfig = struct {
     vertex_capacity: u32 = 65_536,
     index_capacity: u32 = 262_144,
     mesh_capacity: u32 = 256,
+    skinned_vertex_capacity: u32 = 32_768,
+    skinned_index_capacity: u32 = 131_072,
+    skinned_mesh_capacity: u32 = 64,
     /// Additional texture slots reserved in `VulkanRenderer`'s shared texture table for 3D maps.
     texture_capacity: u32 = 128,
     model_capacity: u32 = 64,
     model_primitive_capacity: u32 = 512,
+    skinned_model_capacity: u32 = 32,
+    skinned_model_primitive_capacity: u32 = 128,
     /// Maximum per-frame materials pushed via `CommandBuffer3D.pushMaterial` (including slot 0
     /// `.default`). Exceeding this limit panics in debug builds and falls back to `.default` in
     /// release builds.
     material_capacity: u32 = 512,
-    /// Maximum expanded 3D mesh instances emitted per frame (each `pushModel` expands into
+    /// Maximum expanded rigid 3D mesh instances emitted per frame (each `pushModel` expands into
     /// `modelPrimitiveCount(model)` instances). Exceeding this limit panics in debug builds and
     /// drops excess instances in release builds.
     instance_capacity: u32 = 1024,
+    /// Maximum expanded skinned 3D mesh instances emitted per frame (each `pushSkinnedModel`
+    /// expands into `skinnedModelPrimitiveCount(model)` instances). Exceeding this limit panics in
+    /// debug builds and drops excess instances in release builds.
+    skinned_instance_capacity: u32 = 256,
+    /// Maximum animated joint matrices pushed per frame via `CommandBuffer3D.pushSkinPose` (stored
+    /// after the shared `skin_joint_count_max` identity block at offset `0` in GPU `joint_buffer`).
+    joint_matrix_capacity: u32 = 4096,
+    /// Static GPU joint-matrix capacity reserved at the tail of `joint_buffer` for loaded skinned
+    /// GLB rest-pose palettes (`global * inverseBind`), so `.bind_pose` and release fallbacks
+    /// render GLB models in the same space as their rest-pose culling bounds.
+    rest_joint_matrix_capacity: u32 = 2048,
+    /// Maximum per-frame skin poses pushed via `CommandBuffer3D.pushSkinPose` (including slot 0
+    /// `.bind_pose`). Exceeding this limit panics in debug builds and falls back to `.bind_pose`
+    /// in release builds.
+    skin_pose_capacity: u32 = 256,
 };
 
 pub const DrawCommand3D = union(enum) {
@@ -994,11 +1085,27 @@ pub const DrawCommand3D = union(enum) {
     },
 };
 
+pub const SkinnedDrawCommand3D = union(enum) {
+    mesh: struct {
+        mesh: SkinnedMeshHandle,
+        transform: Transform,
+        material_index: u32,
+        skin_slot: u32,
+    },
+    model: struct {
+        model: SkinnedModelHandle,
+        transform: Transform,
+        skin_slot: u32,
+    },
+};
+
 /// Backend-agnostic per-frame 3D command recorder borrowed from a renderer until `endDrawing3D`.
 /// Call `beginOverlay2D` to switch to the 2D UI overlay pipeline using `Renderer.CommandBuffer`.
 pub const CommandBuffer3D = struct {
     draws: []DrawCommand3D = &.{},
     draw_count: u32 = 0,
+    skinned_draws: []SkinnedDrawCommand3D = &.{},
+    skinned_draw_count: u32 = 0,
     materials: []Material = &.{},
     material_count: u32 = 0,
     material_generation: u32 = 0,
@@ -1006,7 +1113,17 @@ pub const CommandBuffer3D = struct {
     instance_capacity: u32 = 0,
     instance_count: u32 = 0,
     dropped_instance_count: u32 = 0,
+    skinned_instance_capacity: u32 = 0,
+    skinned_instance_count: u32 = 0,
+    dropped_skinned_instance_count: u32 = 0,
     model_primitive_counts: []const u32 = &.{},
+    skinned_model_primitive_counts: []const u32 = &.{},
+    joint_matrices: []Mat4 = &.{},
+    joint_matrix_count: u32 = 0,
+    skin_poses: []SkinPoseSpan = &.{},
+    skin_pose_count: u32 = 0,
+    skin_generation: u32 = 0,
+    dropped_skin_pose_count: u32 = 0,
     clear_color: Color = .black,
     view: View3D = undefined,
     debug_view: DebugView = .lit,
@@ -1023,14 +1140,21 @@ pub const CommandBuffer3D = struct {
         clear_color: Color,
         view: View3D,
         model_primitive_counts: []const u32,
+        skinned_model_primitive_counts: []const u32,
         overlay_2d: *CommandBuffer,
     ) void {
         assert(width > 0);
         assert(height > 0);
         assert(self.draws.len > 0);
         assert(self.draws.len <= std.math.maxInt(u32));
+        assert(self.skinned_draws.len > 0);
+        assert(self.skinned_draws.len <= std.math.maxInt(u32));
         assert(self.materials.len >= 2);
         assert(self.materials.len <= std.math.maxInt(u32));
+        assert(self.joint_matrices.len > 0);
+        assert(self.joint_matrices.len <= std.math.maxInt(u32) - skin_joint_count_max);
+        assert(self.skin_poses.len >= 2);
+        assert(self.skin_poses.len <= std.math.maxInt(u32));
         assertColorFinite(clear_color);
         assertMat4Finite(view.view_matrix);
         assertMat4Finite(view.projection_matrix);
@@ -1043,6 +1167,7 @@ pub const CommandBuffer3D = struct {
         }
         assert(view.clip_far > view.clip_near);
         self.draw_count = 0;
+        self.skinned_draw_count = 0;
         self.materials[0] = .{};
         self.material_count = 1;
         // Generation 0 is reserved for `.default`, so wrap `maxInt(u32) -> 1`.
@@ -1052,7 +1177,21 @@ pub const CommandBuffer3D = struct {
         self.instance_capacity = @intCast(self.draws.len);
         self.instance_count = 0;
         self.dropped_instance_count = 0;
+        self.skinned_instance_capacity = @intCast(self.skinned_draws.len);
+        self.skinned_instance_count = 0;
+        self.dropped_skinned_instance_count = 0;
         self.model_primitive_counts = model_primitive_counts;
+        self.skinned_model_primitive_counts = skinned_model_primitive_counts;
+        self.joint_matrix_count = 0;
+        self.skin_poses[0] = .{
+            .first_matrix = 0,
+            .joint_count = @intCast(skin_joint_count_max),
+        };
+        self.skin_pose_count = 1;
+        // Generation 0 is reserved for `.bind_pose`, so wrap `maxInt(u32) -> 1`.
+        self.skin_generation +%= 1;
+        if (self.skin_generation == 0) self.skin_generation = 1;
+        self.dropped_skin_pose_count = 0;
         self.clear_color = clear_color;
         self.view = view;
         self.debug_view = .lit;
@@ -1068,7 +1207,12 @@ pub const CommandBuffer3D = struct {
         return self.instance_capacity - self.instance_count;
     }
 
-    /// Registers a per-frame material and returns its handle for subsequent `pushMesh` calls.
+    pub fn remainingSkinnedInstanceCapacity(self: *const CommandBuffer3D) u32 {
+        assert(self.skinned_instance_count <= self.skinned_instance_capacity);
+        return self.skinned_instance_capacity - self.skinned_instance_count;
+    }
+
+    /// Registers a per-frame material and returns its handle for subsequent mesh calls.
     pub fn pushMaterial(self: *CommandBuffer3D, material: Material) MaterialHandle {
         assert(self.width > 0);
         assert(self.height > 0);
@@ -1089,6 +1233,43 @@ pub const CommandBuffer3D = struct {
         return MaterialHandle.pack(slot_index, self.material_generation);
     }
 
+    /// Uploads a per-frame posed joint palette and returns its handle for subsequent
+    /// `pushSkinnedMesh` and `pushSkinnedModel` calls.
+    pub fn pushSkinPose(self: *CommandBuffer3D, matrices: []const Mat4) SkinHandle {
+        assert(self.width > 0);
+        assert(self.height > 0);
+        assert(self.skin_pose_count >= 1);
+        assert(self.skin_pose_count <= self.skin_poses.len);
+        assert(self.skin_generation > 0);
+        assert(matrices.len > 0);
+        assert(matrices.len <= skin_joint_count_max);
+        for (matrices) |matrix| assertMat4Finite(matrix);
+
+        const joint_count: u32 = @intCast(matrices.len);
+        const remaining_matrices: u32 =
+            @as(u32, @intCast(self.joint_matrices.len)) - self.joint_matrix_count;
+        if (self.skin_pose_count >= self.skin_poses.len or joint_count > remaining_matrices) {
+            if (builtin.mode == .debug) @panic("3D skin pose capacity exceeded");
+            self.dropped_skin_pose_count +|= 1;
+            return .bind_pose;
+        }
+
+        const local_offset = self.joint_matrix_count;
+        @memcpy(
+            self.joint_matrices[@as(usize, local_offset)..][0..matrices.len],
+            matrices,
+        );
+        self.joint_matrix_count += joint_count;
+
+        const slot_index = self.skin_pose_count;
+        self.skin_poses[@as(usize, slot_index)] = .{
+            .first_matrix = skin_joint_count_max + local_offset,
+            .joint_count = @intCast(joint_count),
+        };
+        self.skin_pose_count += 1;
+        return SkinHandle.pack(slot_index, self.skin_generation);
+    }
+
     pub fn pushMesh(
         self: *CommandBuffer3D,
         mesh: MeshHandle,
@@ -1101,15 +1282,7 @@ pub const CommandBuffer3D = struct {
         assert(self.material_generation > 0);
         assertTransformValid(transform);
 
-        const material_index: u32 = if (material == .default) 0 else blk: {
-            const slot_index = material.slotIndex();
-            assert(slot_index > 0);
-            assert(material.frameGeneration() == self.material_generation);
-            assert(slot_index < self.material_count);
-            // In release builds, enforce the frame's slot limit so a stale handle from an earlier
-            // frame can never index unwritten GPU materials or unwritten bindless descriptors.
-            break :blk clampMaterialSlot(slot_index, self.material_count);
-        };
+        const material_index = self.resolveMaterialIndex(material);
         assert(material_index < self.material_count);
 
         if (self.instance_count >= self.instance_capacity) {
@@ -1159,6 +1332,112 @@ pub const CommandBuffer3D = struct {
         self.instance_count += primitive_count;
     }
 
+    pub fn pushSkinnedMesh(
+        self: *CommandBuffer3D,
+        mesh: SkinnedMeshHandle,
+        transform: Transform,
+        material: MaterialHandle,
+        skin: SkinHandle,
+    ) void {
+        assert(self.width > 0);
+        assert(self.height > 0);
+        assert(self.material_count >= 1);
+        assert(self.material_generation > 0);
+        assert(self.skin_pose_count >= 1);
+        assert(self.skin_generation > 0);
+        assertTransformValid(transform);
+
+        const material_index = self.resolveMaterialIndex(material);
+        const skin_slot = self.resolveSkinSlot(skin);
+        assert(material_index < self.material_count);
+        assert(skin_slot < self.skin_pose_count);
+
+        if (self.skinned_instance_count >= self.skinned_instance_capacity) {
+            if (builtin.mode == .debug) @panic("3D skinned instance capacity exceeded");
+            self.dropped_skinned_instance_count +|= 1;
+            return;
+        }
+        assert(self.skinned_draw_count < self.skinned_draws.len);
+
+        self.skinned_draws[@as(usize, self.skinned_draw_count)] = .{
+            .mesh = .{
+                .mesh = mesh,
+                .transform = transform,
+                .material_index = material_index,
+                .skin_slot = skin_slot,
+            },
+        };
+        self.skinned_draw_count += 1;
+        self.skinned_instance_count += 1;
+    }
+
+    pub fn pushSkinnedModel(
+        self: *CommandBuffer3D,
+        model: SkinnedModelHandle,
+        transform: Transform,
+        skin: SkinHandle,
+    ) void {
+        assert(self.width > 0);
+        assert(self.height > 0);
+        assert(self.skin_pose_count >= 1);
+        assert(self.skin_generation > 0);
+        assertTransformValid(transform);
+
+        const skin_slot = self.resolveSkinSlot(skin);
+        assert(skin_slot < self.skin_pose_count);
+
+        const model_index: u32 = @backingInt(model);
+        assert(model_index < self.skinned_model_primitive_counts.len);
+        const primitive_count = self.skinned_model_primitive_counts[@as(usize, model_index)];
+        assert(primitive_count > 0);
+        if (primitive_count > self.skinned_instance_capacity - self.skinned_instance_count) {
+            if (builtin.mode == .debug) @panic("3D skinned instance capacity exceeded");
+            self.dropped_skinned_instance_count +|= primitive_count;
+            return;
+        }
+        assert(self.skinned_draw_count < self.skinned_draws.len);
+
+        self.skinned_draws[@as(usize, self.skinned_draw_count)] = .{
+            .model = .{
+                .model = model,
+                .transform = transform,
+                .skin_slot = skin_slot,
+            },
+        };
+        self.skinned_draw_count += 1;
+        self.skinned_instance_count += primitive_count;
+    }
+
+    fn resolveMaterialIndex(self: *const CommandBuffer3D, material: MaterialHandle) u32 {
+        if (material == .default) return 0;
+        const slot_index = material.slotIndex();
+        assert(slot_index > 0);
+        assert(material.frameGeneration() == self.material_generation);
+        assert(slot_index < self.material_count);
+        // In release builds, reject stale or out-of-range handles cleanly back to `.default`.
+        return resolveFrameHandleSlot(
+            slot_index,
+            material.frameGeneration(),
+            self.material_count,
+            self.material_generation,
+        );
+    }
+
+    fn resolveSkinSlot(self: *const CommandBuffer3D, skin: SkinHandle) u32 {
+        if (skin == .bind_pose) return 0;
+        const slot_index = skin.slotIndex();
+        assert(slot_index > 0);
+        assert(skin.frameGeneration() == self.skin_generation);
+        assert(slot_index < self.skin_pose_count);
+        // In release builds, reject stale or out-of-range handles cleanly back to `.bind_pose`.
+        return resolveFrameHandleSlot(
+            slot_index,
+            skin.frameGeneration(),
+            self.skin_pose_count,
+            self.skin_generation,
+        );
+    }
+
     /// Switches into the 2D UI overlay pass rendered on top of the 3D scene and returns the
     /// existing 2D `CommandBuffer` so 2D UI helpers work unchanged.
     pub fn beginOverlay2D(self: *CommandBuffer3D, view: View) *CommandBuffer {
@@ -1193,16 +1472,39 @@ pub const CommandBuffer3D = struct {
         return self.draws[0..@as(usize, self.draw_count)];
     }
 
+    pub fn skinnedDrawSlice(self: *const CommandBuffer3D) []const SkinnedDrawCommand3D {
+        assert(self.skinned_draw_count <= self.skinned_draws.len);
+        return self.skinned_draws[0..@as(usize, self.skinned_draw_count)];
+    }
+
     pub fn materialSlice(self: *const CommandBuffer3D) []const Material {
         assert(self.material_count >= 1);
         assert(self.material_count <= self.materials.len);
         return self.materials[0..@as(usize, self.material_count)];
     }
+
+    pub fn skinPoseSlice(self: *const CommandBuffer3D) []const SkinPoseSpan {
+        assert(self.skin_pose_count >= 1);
+        assert(self.skin_pose_count <= self.skin_poses.len);
+        return self.skin_poses[0..@as(usize, self.skin_pose_count)];
+    }
+
+    pub fn jointMatrixSlice(self: *const CommandBuffer3D) []const Mat4 {
+        assert(self.joint_matrix_count <= self.joint_matrices.len);
+        return self.joint_matrices[0..@as(usize, self.joint_matrix_count)];
+    }
 };
 
-fn clampMaterialSlot(slot_index: u32, material_count: u32) u32 {
-    assert(material_count >= 1);
-    return if (slot_index < material_count) slot_index else 0;
+fn resolveFrameHandleSlot(
+    slot_index: u32,
+    handle_generation: u32,
+    active_count: u32,
+    active_generation: u32,
+) u32 {
+    assert(active_count >= 1);
+    assert(active_generation > 0);
+    if (handle_generation != active_generation or slot_index >= active_count) return 0;
+    return slot_index;
 }
 
 fn assertMaterialValid(material: Material) void {
@@ -1258,6 +1560,14 @@ comptime {
     assert(@offsetOf(Vertex3D, "uv") == 24);
     assert(@offsetOf(Vertex3D, "tangent") == 32);
     assert(@sizeOf(Vertex3D) % @alignOf(u32) == 0);
+    assert(@sizeOf(SkinnedVertex3D) == 64);
+    assert(@offsetOf(SkinnedVertex3D, "position") == 0);
+    assert(@offsetOf(SkinnedVertex3D, "normal") == 12);
+    assert(@offsetOf(SkinnedVertex3D, "uv") == 24);
+    assert(@offsetOf(SkinnedVertex3D, "tangent") == 32);
+    assert(@offsetOf(SkinnedVertex3D, "joints") == 48);
+    assert(@offsetOf(SkinnedVertex3D, "weights") == 56);
+    assert(@sizeOf(SkinnedVertex3D) % @alignOf(u32) == 0);
 }
 
 /// Comptime contract check verifying that a renderer backend exposes the exact shared public API
@@ -1277,6 +1587,8 @@ pub fn assertBackendApi(comptime Backend: type) void {
     assertMethod(Backend, "textureSizeLinear", .const_self, &.{TextureLinear}, ?TextureSize, false);
     assertMethod(Backend, "lastFrameStats", .const_self, &.{}, DrawStats, false);
     assertMethod(Backend, "lastFrameStats3D", .const_self, &.{}, DrawStats3D, false);
+    assertMethod(Backend, "gpuTimestampsEnabled", .const_self, &.{}, bool, false);
+    assertMethod(Backend, "setGPUTimestampsEnabled", .mut_self, &.{bool}, void, false);
     assertMethod(
         Backend,
         "createTexturePremultipliedSRGB",
@@ -1397,14 +1709,70 @@ pub fn assertBackendApi(comptime Backend: type) void {
     );
     assertMethod(
         Backend,
+        "createSkinnedMesh",
+        .mut_self,
+        &.{ []const SkinnedVertex3D, []const u32, u32 },
+        SkinnedMeshHandle,
+        true,
+    );
+    assertMethod(
+        Backend,
+        "loadGLBDocument",
+        .mut_self,
+        &.{ std.mem.Allocator, *const glb.Document, []const u8, GLBLoadOptions },
+        ModelHandle,
+        true,
+    );
+    assertMethod(
+        Backend,
         "loadGLB",
         .mut_self,
         &.{ std.Io, std.mem.Allocator, []const u8, GLBLoadOptions },
         ModelHandle,
         true,
     );
+    assertMethod(
+        Backend,
+        "loadSkinnedGLBDocument",
+        .mut_self,
+        &.{ std.mem.Allocator, *const glb.Document, []const u8, SkinnedGLBLoadOptions },
+        SkinnedModelHandle,
+        true,
+    );
+    assertMethod(
+        Backend,
+        "loadSkinnedGLB",
+        .mut_self,
+        &.{ std.Io, std.mem.Allocator, []const u8, SkinnedGLBLoadOptions },
+        SkinnedModelHandle,
+        true,
+    );
     assertMethod(Backend, "modelBounds", .const_self, &.{ModelHandle}, math.AABB3, false);
     assertMethod(Backend, "modelPrimitiveCount", .const_self, &.{ModelHandle}, u32, false);
+    assertMethod(
+        Backend,
+        "skinnedModelBounds",
+        .const_self,
+        &.{SkinnedModelHandle},
+        math.AABB3,
+        false,
+    );
+    assertMethod(
+        Backend,
+        "skinnedModelPrimitiveCount",
+        .const_self,
+        &.{SkinnedModelHandle},
+        u32,
+        false,
+    );
+    assertMethod(
+        Backend,
+        "skinnedModelJointCount",
+        .const_self,
+        &.{SkinnedModelHandle},
+        u32,
+        false,
+    );
     assertMethod(Backend, "beginDrawing2D", .mut_self, &.{ Color, View }, *CommandBuffer, false);
     assertMethod(
         Backend,
@@ -1502,7 +1870,10 @@ test "GIProbeSpacing.resolvePixels adapts at the 1600p boundary and honors expli
 
 test "CommandBuffer3D.pushMaterial reserves default slot 0 and pairs with pushMesh" {
     var draws: [8]DrawCommand3D = undefined;
+    var skinned_draws: [8]SkinnedDrawCommand3D = undefined;
     var materials: [4]Material = undefined;
+    var joint_matrices: [16]Mat4 = undefined;
+    var skin_poses: [4]SkinPoseSpan = undefined;
     var overlay: CommandBuffer = .{
         .commands = try std.ArrayList(Command).initCapacity(std.testing.allocator, 4),
     };
@@ -1510,7 +1881,10 @@ test "CommandBuffer3D.pushMaterial reserves default slot 0 and pairs with pushMe
 
     var buffer: CommandBuffer3D = .{
         .draws = &draws,
+        .skinned_draws = &skinned_draws,
         .materials = &materials,
+        .joint_matrices = &joint_matrices,
+        .skin_poses = &skin_poses,
     };
     const view: View3D = .{
         .view_matrix = Mat4.identity,
@@ -1522,9 +1896,15 @@ test "CommandBuffer3D.pushMaterial reserves default slot 0 and pairs with pushMe
         .clip_far = 50.0,
     };
 
-    buffer.reset(640, 360, .black, view, &.{}, &overlay);
+    buffer.reset(640, 360, .black, view, &.{}, &.{2}, &overlay);
     try std.testing.expectEqual(@as(usize, 1), buffer.materialSlice().len);
     try std.testing.expectEqual(Material{}, buffer.materialSlice()[0]);
+    try std.testing.expectEqual(@as(usize, 1), buffer.skinPoseSlice().len);
+    try std.testing.expectEqual(@as(u32, 0), buffer.skinPoseSlice()[0].first_matrix);
+    try std.testing.expectEqual(
+        @as(u16, @intCast(skin_joint_count_max)),
+        buffer.skinPoseSlice()[0].joint_count,
+    );
 
     const matte = buffer.pushMaterial(.{
         .base_color = .{ 0.4, 0.5, 0.6, 1.0 },
@@ -1555,24 +1935,59 @@ test "CommandBuffer3D.pushMaterial reserves default slot 0 and pairs with pushMe
     try std.testing.expectEqual(@as(u32, 1), buffer.drawSlice()[1].mesh.material_index);
     try std.testing.expectEqual(@as(u32, 2), buffer.drawSlice()[2].mesh.material_index);
 
-    buffer.reset(640, 360, .black, view, &.{}, &overlay);
+    const pose_a = [_]Mat4{ Mat4.identity, Mat4.identity };
+    const pose_b = [_]Mat4{ Mat4.identity, Mat4.identity, Mat4.identity };
+    const skin_a = buffer.pushSkinPose(&pose_a);
+    const skin_b = buffer.pushSkinPose(&pose_b);
+    try std.testing.expectEqual(@as(u32, 1), skin_a.slotIndex());
+    try std.testing.expectEqual(@as(u32, 1), skin_a.frameGeneration());
+    try std.testing.expectEqual(@as(u32, 2), skin_b.slotIndex());
+    try std.testing.expectEqual(skin_joint_count_max, buffer.skinPoseSlice()[1].first_matrix);
+    try std.testing.expectEqual(@as(u16, 2), buffer.skinPoseSlice()[1].joint_count);
+    try std.testing.expectEqual(skin_joint_count_max + 2, buffer.skinPoseSlice()[2].first_matrix);
+    try std.testing.expectEqual(@as(u16, 3), buffer.skinPoseSlice()[2].joint_count);
+    try std.testing.expectEqual(@as(usize, 5), buffer.jointMatrixSlice().len);
+
+    const skinned_mesh_zero: SkinnedMeshHandle = @fromBackingInt(0);
+    const skinned_model_zero: SkinnedModelHandle = @fromBackingInt(0);
+    buffer.pushSkinnedMesh(skinned_mesh_zero, Transform.identity, matte, .bind_pose);
+    buffer.pushSkinnedMesh(skinned_mesh_zero, Transform.identity, emitter, skin_a);
+    buffer.pushSkinnedModel(skinned_model_zero, Transform.identity, skin_b);
+    try std.testing.expectEqual(@as(usize, 3), buffer.skinnedDrawSlice().len);
+    try std.testing.expectEqual(@as(u32, 4), buffer.skinned_instance_count);
+    try std.testing.expectEqual(@as(u32, 0), buffer.skinnedDrawSlice()[0].mesh.skin_slot);
+    try std.testing.expectEqual(@as(u32, 1), buffer.skinnedDrawSlice()[1].mesh.skin_slot);
+    try std.testing.expectEqual(@as(u32, 2), buffer.skinnedDrawSlice()[2].model.skin_slot);
+
+    buffer.reset(640, 360, .black, view, &.{}, &.{2}, &overlay);
     try std.testing.expectEqual(@as(usize, 1), buffer.materialSlice().len);
     try std.testing.expectEqual(@as(usize, 0), buffer.drawSlice().len);
+    try std.testing.expectEqual(@as(usize, 1), buffer.skinPoseSlice().len);
+    try std.testing.expectEqual(@as(usize, 0), buffer.skinnedDrawSlice().len);
+    try std.testing.expectEqual(@as(usize, 0), buffer.jointMatrixSlice().len);
     try std.testing.expectEqual(@as(u32, 0), buffer.dropped_material_count);
+    try std.testing.expectEqual(@as(u32, 0), buffer.dropped_skin_pose_count);
 
     const next_frame_matte = buffer.pushMaterial(.{});
+    const next_frame_skin = buffer.pushSkinPose(&pose_a);
     try std.testing.expectEqual(@as(u32, 1), next_frame_matte.slotIndex());
     try std.testing.expectEqual(@as(u32, 2), next_frame_matte.frameGeneration());
     try std.testing.expect(next_frame_matte != matte);
+    try std.testing.expectEqual(@as(u32, 1), next_frame_skin.slotIndex());
+    try std.testing.expectEqual(@as(u32, 2), next_frame_skin.frameGeneration());
+    try std.testing.expect(next_frame_skin != skin_a);
 
-    // Generation wraps `maxInt(u32) -> 1` so generation 0 stays reserved for `.default`.
+    // Generations wrap `maxInt(u32) -> 1` so generation 0 stays reserved for defaults.
     buffer.material_generation = std.math.maxInt(u32);
-    buffer.reset(640, 360, .black, view, &.{}, &overlay);
+    buffer.skin_generation = std.math.maxInt(u32);
+    buffer.reset(640, 360, .black, view, &.{}, &.{2}, &overlay);
     try std.testing.expectEqual(@as(u32, 1), buffer.material_generation);
+    try std.testing.expectEqual(@as(u32, 1), buffer.skin_generation);
 
-    // Release fallback clamps out-of-range slots silently to `.default` (slot 0).
-    try std.testing.expectEqual(@as(u32, 0), clampMaterialSlot(0, 3));
-    try std.testing.expectEqual(@as(u32, 2), clampMaterialSlot(2, 3));
-    try std.testing.expectEqual(@as(u32, 0), clampMaterialSlot(3, 3));
-    try std.testing.expectEqual(@as(u32, 0), clampMaterialSlot(99, 1));
+    // Release fallback clamps stale or out-of-range slots cleanly to slot 0.
+    try std.testing.expectEqual(@as(u32, 0), resolveFrameHandleSlot(0, 1, 3, 1));
+    try std.testing.expectEqual(@as(u32, 2), resolveFrameHandleSlot(2, 1, 3, 1));
+    try std.testing.expectEqual(@as(u32, 0), resolveFrameHandleSlot(2, 1, 3, 2));
+    try std.testing.expectEqual(@as(u32, 0), resolveFrameHandleSlot(3, 1, 3, 1));
+    try std.testing.expectEqual(@as(u32, 0), resolveFrameHandleSlot(99, 1, 1, 1));
 }

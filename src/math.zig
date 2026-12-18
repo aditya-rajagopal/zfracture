@@ -243,9 +243,12 @@ pub const Quaternion = extern struct {
         return .{ .x = -self.x, .y = -self.y, .z = -self.z, .w = self.w };
     }
 
+    pub fn dot(left: Quaternion, right: Quaternion) f32 {
+        return left.x * right.x + left.y * right.y + left.z * right.z + left.w * right.w;
+    }
+
     pub fn normalize(self: Quaternion) Quaternion {
-        const length_sq =
-            self.x * self.x + self.y * self.y + self.z * self.z + self.w * self.w;
+        const length_sq = self.dot(self);
         assert(std.math.isFinite(length_sq));
         assert(length_sq > 0.0);
         const inverse_length = 1.0 / @sqrt(length_sq);
@@ -256,6 +259,70 @@ pub const Quaternion = extern struct {
             .z = self.z * inverse_length,
             .w = self.w * inverse_length,
         };
+    }
+
+    /// Shortest-arc normalized linear interpolation between unit quaternions `from` and `to`.
+    /// Prefer this over `slerp` for per-node pose blending where weights stay smooth and
+    /// transcendental `acos`/`sin` calls dominate hot loops.
+    pub fn nlerp(from: Quaternion, to: Quaternion, weight: f32) Quaternion {
+        assert(@abs(from.dot(from) - 1.0) < 1e-3);
+        assert(@abs(to.dot(to) - 1.0) < 1e-3);
+        assert(weight >= 0.0);
+        assert(weight <= 1.0);
+
+        const target: Quaternion = if (from.dot(to) < 0.0)
+            .{ .x = -to.x, .y = -to.y, .z = -to.z, .w = -to.w }
+        else
+            to;
+        const blended: Quaternion = .{
+            .x = from.x + (target.x - from.x) * weight,
+            .y = from.y + (target.y - from.y) * weight,
+            .z = from.z + (target.z - from.z) * weight,
+            .w = from.w + (target.w - from.w) * weight,
+        };
+        return blended.normalize();
+    }
+
+    /// Shortest-arc spherical linear interpolation between unit quaternions `from` and `to`.
+    /// Falls back to normalized linear interpolation when orientations are nearly identical to
+    /// avoid dividing by `sin(theta) -> 0`.
+    pub fn slerp(from: Quaternion, to: Quaternion, weight: f32) Quaternion {
+        assert(@abs(from.dot(from) - 1.0) < 1e-3);
+        assert(@abs(to.dot(to) - 1.0) < 1e-3);
+        assert(weight >= 0.0);
+        assert(weight <= 1.0);
+
+        var cos_theta = from.dot(to);
+        var target = to;
+        if (cos_theta < 0.0) {
+            cos_theta = -cos_theta;
+            target = .{ .x = -to.x, .y = -to.y, .z = -to.z, .w = -to.w };
+        }
+
+        if (cos_theta > 0.9995) {
+            const blended: Quaternion = .{
+                .x = from.x + (target.x - from.x) * weight,
+                .y = from.y + (target.y - from.y) * weight,
+                .z = from.z + (target.z - from.z) * weight,
+                .w = from.w + (target.w - from.w) * weight,
+            };
+            return blended.normalize();
+        }
+
+        const clamped_cos = @min(cos_theta, 1.0);
+        const theta = std.math.acos(clamped_cos);
+        const sin_theta = @sin(theta);
+        assert(sin_theta > 0.0);
+        const inverse_sin = 1.0 / sin_theta;
+        const scale_from = @sin((1.0 - weight) * theta) * inverse_sin;
+        const scale_target = @sin(weight * theta) * inverse_sin;
+        const blended: Quaternion = .{
+            .x = from.x * scale_from + target.x * scale_target,
+            .y = from.y * scale_from + target.y * scale_target,
+            .z = from.z * scale_from + target.z * scale_target,
+            .w = from.w * scale_from + target.w * scale_target,
+        };
+        return blended.normalize();
     }
 
     /// Rotates `vector` by a unit quaternion using `v + 2 * w * (u x v) + 2 * (u x (u x v))`.
@@ -309,6 +376,54 @@ pub const Mat4 = extern struct {
             .{ 0.0, 0.0, 0.0, 1.0 },
         },
     };
+
+    /// Unpacks a flat column-major 16-float array (matching glTF `MAT4` layout).
+    pub fn fromColumnMajorArray(values: [16]f32) Mat4 {
+        for (values) |entry| assert(std.math.isFinite(entry));
+        return .{
+            .columns = .{
+                .{ values[0], values[1], values[2], values[3] },
+                .{ values[4], values[5], values[6], values[7] },
+                .{ values[8], values[9], values[10], values[11] },
+                .{ values[12], values[13], values[14], values[15] },
+            },
+        };
+    }
+
+    /// Composes `T * R * S` in column-major order directly from the quaternion 3x3 basis.
+    /// Unlike `Transform`, any finite scale (including zero or negative) is permitted for
+    /// skeletal bone matrices.
+    pub fn fromTRS(translation: Vec3, rotation: Quaternion, scale: Vec3) Mat4 {
+        assert(std.math.isFinite(translation.x));
+        assert(std.math.isFinite(translation.y));
+        assert(std.math.isFinite(translation.z));
+        assert(std.math.isFinite(scale.x));
+        assert(std.math.isFinite(scale.y));
+        assert(std.math.isFinite(scale.z));
+        assert(@abs(rotation.dot(rotation) - 1.0) < 1e-3);
+
+        const x2 = rotation.x + rotation.x;
+        const y2 = rotation.y + rotation.y;
+        const z2 = rotation.z + rotation.z;
+        const xx = rotation.x * x2;
+        const yy = rotation.y * y2;
+        const zz = rotation.z * z2;
+        const xy = rotation.x * y2;
+        const xz = rotation.x * z2;
+        const yz = rotation.y * z2;
+        const wx = rotation.w * x2;
+        const wy = rotation.w * y2;
+        const wz = rotation.w * z2;
+
+        return .{
+            .columns = .{
+                .{ (1.0 - (yy + zz)) * scale.x, (xy + wz) * scale.x, (xz - wy) * scale.x, 0.0 },
+                .{ (xy - wz) * scale.y, (1.0 - (xx + zz)) * scale.y, (yz + wx) * scale.y, 0.0 },
+                .{ (xz + wy) * scale.z, (yz - wx) * scale.z, (1.0 - (xx + yy)) * scale.z, 0.0 },
+                .{ translation.x, translation.y, translation.z, 1.0 },
+            },
+        };
+    }
 
     pub fn mul(left: Mat4, right: Mat4) Mat4 {
         var result: Mat4 = undefined;
@@ -559,4 +674,61 @@ test "AABB3 computes center, extent, and expands monotonically" {
     try std.testing.expectApproxEqAbs(@as(f32, -2.0), bounds.min.y, 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 5.0), bounds.max.x, 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 8.0), bounds.maxExtent(), 1e-6);
+}
+
+test "Quaternion.slerp takes shortest arc and handles near-parallel inputs" {
+    const start = Quaternion.identity;
+    const quarter_turn = Quaternion.rotateY(std.math.pi * 0.5);
+    const negated_quarter: Quaternion = .{
+        .x = -quarter_turn.x,
+        .y = -quarter_turn.y,
+        .z = -quarter_turn.z,
+        .w = -quarter_turn.w,
+    };
+
+    const midpoint = Quaternion.slerp(start, negated_quarter, 0.5);
+    const expected_mid = Quaternion.rotateY(std.math.pi * 0.25);
+    const sample = Vec3.init(1.0, 0.5, -0.25);
+    const actual_rotated = midpoint.rotateVector(sample);
+    const expected_rotated = expected_mid.rotateVector(sample);
+    try std.testing.expectApproxEqAbs(expected_rotated.x, actual_rotated.x, 1e-5);
+    try std.testing.expectApproxEqAbs(expected_rotated.y, actual_rotated.y, 1e-5);
+    try std.testing.expectApproxEqAbs(expected_rotated.z, actual_rotated.z, 1e-5);
+
+    const tiny_turn = Quaternion.rotateZ(1e-4);
+    const near_parallel = Quaternion.slerp(start, tiny_turn, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), near_parallel.dot(near_parallel), 1e-5);
+
+    const nlerp_midpoint = Quaternion.nlerp(start, negated_quarter, 0.5);
+    const nlerp_rotated = nlerp_midpoint.rotateVector(sample);
+    try std.testing.expectApproxEqAbs(expected_rotated.x, nlerp_rotated.x, 1e-5);
+    try std.testing.expectApproxEqAbs(expected_rotated.y, nlerp_rotated.y, 1e-5);
+    try std.testing.expectApproxEqAbs(expected_rotated.z, nlerp_rotated.z, 1e-5);
+}
+
+test "Mat4.fromTRS matches scale-rotate-translate including zero and negative scales" {
+    const translation = Vec3.init(3.0, -2.0, 5.0);
+    const rotation = Quaternion.fromAxisAngle(Vec3.init(1.0, 2.0, -1.0), 1.1);
+    const scale = Vec3.init(-2.0, 0.0, 3.5);
+    const matrix = Mat4.fromTRS(translation, rotation, scale);
+
+    const point = Vec3.init(1.5, 4.0, -2.0);
+    const scaled = Vec3.init(point.x * scale.x, point.y * scale.y, point.z * scale.z);
+    const expected = rotation.rotateVector(scaled).add(translation);
+    const actual = matrix.mulVec4(.{ point.x, point.y, point.z, 1.0 });
+
+    try std.testing.expectApproxEqAbs(expected.x, actual[0], 1e-5);
+    try std.testing.expectApproxEqAbs(expected.y, actual[1], 1e-5);
+    try std.testing.expectApproxEqAbs(expected.z, actual[2], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), actual[3], 1e-6);
+
+    const flat = [16]f32{
+        1,  2,  3,  4,
+        5,  6,  7,  8,
+        9,  10, 11, 12,
+        13, 14, 15, 16,
+    };
+    const unpacked = Mat4.fromColumnMajorArray(flat);
+    try std.testing.expectEqual(@as(f32, 6.0), unpacked.columns[1][1]);
+    try std.testing.expectEqual(@as(f32, 15.0), unpacked.columns[3][2]);
 }

@@ -6,13 +6,17 @@ const fr = @import("fracture");
 const Vec3 = fr.math.Vec3;
 const Quaternion = fr.math.Quaternion;
 const Transform = fr.math.Transform;
+const Mat4 = fr.math.Mat4;
 const PerspectiveCamera = fr.camera.PerspectiveCamera;
+const animation = fr.animation;
 const Renderer = fr.Renderer;
 const VulkanRenderer = fr.VulkanRenderer;
 const Vertex3D = Renderer.Vertex3D;
 const DebugView = Renderer.DebugView;
 const MeshHandle = Renderer.MeshHandle;
 const ModelHandle = Renderer.ModelHandle;
+const SkinnedModelHandle = Renderer.SkinnedModelHandle;
+const SkinHandle = Renderer.SkinHandle;
 const Lighting3D = Renderer.Lighting3D;
 const Shadow3D = Renderer.Shadow3D;
 const ShadowQuality = Renderer.ShadowQuality;
@@ -23,6 +27,14 @@ const PostProcess3D = Renderer.PostProcess3D;
 const Environment3D = Renderer.Environment3D;
 const CommandBuffer3D = Renderer.CommandBuffer3D;
 const DrawStats3D = Renderer.DrawStats3D;
+
+const FoxLayer = enum {
+    locomotion,
+    look_around,
+};
+
+const roaming_fox_count: u32 = 3;
+const fox_model_scale: f32 = 0.015;
 
 // sRGB background equivalent to linear `(0.015, 0.017, 0.024)`.
 const background_clear_srgb: fr.Color = .{ .r = 0.130, .g = 0.139, .b = 0.168, .a = 1.0 };
@@ -37,7 +49,26 @@ const SceneAssets = struct {
     cobblestone_srgb: fr.TextureSRGB,
     avocado: ModelHandle,
     water_bottle: ModelHandle,
+    fox_model: SkinnedModelHandle,
+    fox_skeleton: animation.SkeletonHandle,
+    fox_clips: [3]animation.ClipHandle,
+    fox_neck_head_mask: animation.MaskHandle,
+    fox_head_node: ?u16,
+    character_large: SkinnedModelHandle,
     font: fr.TexturePremultipliedSRGB,
+};
+
+const RoamingFoxRender = struct {
+    transform: Transform,
+    skin: SkinHandle,
+    head_model_matrix: ?Mat4,
+    emissive_color: [3]f32,
+};
+
+const SkinnedSceneFrame = struct {
+    fox_skin: SkinHandle,
+    fox_head_model_matrix: ?Mat4,
+    roaming_foxes: [roaming_fox_count]RoamingFoxRender,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -58,17 +89,48 @@ pub fn main(init: std.process.Init) !void {
         .application_name = "gpu-3d-testbed",
         .preferred_present_mode = .immediate_khr,
         .enable_validation = (builtin.mode == .debug),
+        .enable_gpu_timestamps = true,
         .scene_3d = .{},
     });
     defer renderer.deinit(gpa);
 
-    const assets = try loadSceneAssets(io, gpa, &renderer);
+    var animation_store = try animation.AnimationStore.init(gpa, .{});
+    defer animation_store.deinit(gpa);
+
+    const assets = try loadSceneAssets(io, gpa, &renderer, &animation_store);
+    const fox_node_count = animation_store.skeletonNodeCount(assets.fox_skeleton);
+    const fox_joint_count = animation_store.skeletonJointCount(assets.fox_skeleton);
+    assert(fox_joint_count == renderer.skinnedModelJointCount(assets.fox_model));
+
+    var pose_storage = try animation.PoseStorage.init(
+        gpa,
+        1 + roaming_fox_count,
+        fox_node_count,
+    );
+    defer pose_storage.deinit(gpa);
+
+    var pose_workspace = try animation.PoseWorkspace.init(gpa, fox_node_count);
+    defer pose_workspace.deinit(gpa);
+
+    var fox_animator = animation.Animator(FoxLayer).init(assets.fox_skeleton);
+    var active_fox_clip_index: u32 = 1; // Start on `Walk`.
+    fox_animator.play(.locomotion, assets.fox_clips[active_fox_clip_index], .{
+        .loop = true,
+        .transition_seconds = 0.0,
+    });
+    var roaming_foxes = initRoamingFoxes(
+        assets.fox_skeleton,
+        assets.fox_neck_head_mask,
+        assets.fox_clips,
+    );
+    var fox_skin_matrices: [Renderer.skin_joint_count_max]Mat4 = undefined;
 
     std.log.info(
         "Controls: ESDF ground pan, Scroll zoom, C ARPG/Orbit (Orbit: LMB orbit, RMB pan), " ++
-            "R reset camera, N sun on/off, L sun orbit, V debug view, ,/. Hi-Z mip, " ++
-            "G GI on/off, P GI probe spacing, H shadows, T AgX look, B bloom, [/] exposure EV, " ++
-            "K hot-swap floor texture, Space pause, Alt+Enter fullscreen, Esc quit",
+            "R reset camera, 1/2/3 Fox clip (Survey/Walk/Run), N sun on/off, L sun orbit, " ++
+            "V debug view, ,/. Hi-Z mip, G GI on/off, P GI probe spacing, H shadows, " ++
+            "T AgX look, B bloom, [/] exposure EV, K hot-swap floor texture, M GPU timestamps, " ++
+            "Space pause, Alt+Enter fullscreen, Esc quit",
         .{},
     );
     platform.setCursorHidden(false);
@@ -102,6 +164,7 @@ pub fn main(init: std.process.Init) !void {
     var gi_probe_spacing: GIProbeSpacing = .auto;
     var use_punchy_look = true;
     var bloom_enabled = true;
+    var gpu_timestamps_enabled = renderer.gpuTimestampsEnabled();
     var exposure_ev: f32 = 0.0;
 
     while (true) {
@@ -166,6 +229,12 @@ pub fn main(init: std.process.Init) !void {
             bloom_enabled = !bloom_enabled;
             std.log.info("Bloom: {s}", .{if (bloom_enabled) "on" else "off"});
         }
+        if (action.toggle_gpu_timestamps) {
+            gpu_timestamps_enabled = !gpu_timestamps_enabled;
+            renderer.setGPUTimestampsEnabled(gpu_timestamps_enabled);
+            work_timings = .{};
+            std.log.info("GPU timestamps: {s}", .{if (gpu_timestamps_enabled) "on" else "off"});
+        }
         if (action.exposure_ev_steps != 0) {
             const clamped_steps = std.math.clamp(action.exposure_ev_steps, -64, 64);
             const next_exposure_ev = exposure_ev +
@@ -205,8 +274,22 @@ pub fn main(init: std.process.Init) !void {
                 std.log.err("Failed to hot-swap floor texture to {s}: {t}", .{ next_path, err });
             }
         }
+        if (action.select_fox_clip) |clip_index| {
+            active_fox_clip_index = clip_index;
+            const clip = assets.fox_clips[@as(usize, clip_index)];
+            fox_animator.play(.locomotion, clip, .{
+                .loop = true,
+                .transition_seconds = 0.25,
+                .start_phase = .match_layer,
+            });
+            std.log.info("Fox clip: {s}", .{animation_store.clipName(clip)});
+        }
         if (!animation_paused) {
             elapsed_seconds += delta_time_seconds;
+            _ = fox_animator.update(&animation_store, delta_time_seconds);
+            for (&roaming_foxes) |*fox| {
+                fox.update(&animation_store, assets.fox_clips, delta_time_seconds);
+            }
         }
         if (light_orbit_enabled) {
             light_elapsed_seconds += delta_time_seconds;
@@ -274,7 +357,44 @@ pub fn main(init: std.process.Init) !void {
         );
         command_buffer.debug_view = debug_view;
         command_buffer.debug_hiz_mip = debug_hiz_mip;
-        recordDungeonScene(command_buffer, elapsed_seconds, assets);
+        const fox_matrices_slice = fox_skin_matrices[0..@as(usize, fox_joint_count)];
+        fox_animator.evaluate(
+            &animation_store,
+            &pose_workspace,
+            pose_storage.pose(0),
+            fox_matrices_slice,
+        );
+        const showcase_fox_skin = command_buffer.pushSkinPose(fox_matrices_slice);
+        const showcase_fox_head: ?Mat4 = if (assets.fox_head_node) |head_node|
+            pose_workspace.globalMatrix(head_node)
+        else
+            null;
+
+        var roaming_fox_renders: [roaming_fox_count]RoamingFoxRender = undefined;
+        for (&roaming_foxes, 0..) |*fox, fox_index| {
+            fox.animator.evaluate(
+                &animation_store,
+                &pose_workspace,
+                pose_storage.pose(fox.pose_slot),
+                fox_matrices_slice,
+            );
+            roaming_fox_renders[fox_index] = .{
+                .transform = fox.transform(),
+                .skin = command_buffer.pushSkinPose(fox_matrices_slice),
+                .head_model_matrix = if (assets.fox_head_node) |head_node|
+                    pose_workspace.globalMatrix(head_node)
+                else
+                    null,
+                .emissive_color = fox.emissive_color,
+            };
+        }
+
+        const skinned_frame: SkinnedSceneFrame = .{
+            .fox_skin = showcase_fox_skin,
+            .fox_head_model_matrix = showcase_fox_head,
+            .roaming_foxes = roaming_fox_renders,
+        };
+        recordDungeonScene(command_buffer, elapsed_seconds, assets, skinned_frame);
         recordHudOverlay(
             command_buffer,
             drawable_size,
@@ -288,8 +408,10 @@ pub fn main(init: std.process.Init) !void {
             gi_probe_spacing,
             use_punchy_look,
             bloom_enabled,
+            gpu_timestamps_enabled,
             exposure_ev,
             animation_paused,
+            animation_store.clipName(assets.fox_clips[@as(usize, active_fox_clip_index)]),
             sun_enabled,
             light_orbit_enabled,
             work_timings.summary(),
@@ -329,15 +451,20 @@ pub fn main(init: std.process.Init) !void {
         if (report.dropped_quad_count > 0 or
             report.dropped_text_byte_count > 0 or
             report.dropped_instance_count > 0 or
-            report.dropped_material_count > 0)
+            report.dropped_skinned_instance_count > 0 or
+            report.dropped_material_count > 0 or
+            report.dropped_skin_pose_count > 0)
         {
             std.log.warn(
-                "Frame capacity exceeded (quads={d}, text_bytes={d}, instances={d}, materials={d})",
+                "Frame capacity exceeded (quads={d}, text_bytes={d}, instances={d}, " ++
+                    "skinned_instances={d}, materials={d}, skin_poses={d})",
                 .{
                     report.dropped_quad_count,
                     report.dropped_text_byte_count,
                     report.dropped_instance_count,
+                    report.dropped_skinned_instance_count,
                     report.dropped_material_count,
+                    report.dropped_skin_pose_count,
                 },
             );
         }
@@ -348,6 +475,7 @@ fn loadSceneAssets(
     io: std.Io,
     gpa: std.mem.Allocator,
     renderer: *VulkanRenderer,
+    animation_store: *animation.AnimationStore,
 ) !SceneAssets {
     var png_scratch_arena = std.heap.ArenaAllocator.init(gpa);
     defer png_scratch_arena.deinit();
@@ -394,6 +522,67 @@ fn loadSceneAssets(
         .{ .normalize_to_unit_extent = true },
     );
 
+    // Parse `Fox.glb` once and feed the exact same `glb.Document` to both `AnimationStore` and
+    // `VulkanRenderer`, sharing rest-pose skin matrices for conservative OBB culling bounds.
+    const fox_path = "assets/mesh/Fox.glb";
+    const fox_file = try std.Io.Dir.cwd().openFile(io, fox_path, .{});
+    defer fox_file.close(io);
+
+    var glb_scratch_arena = std.heap.ArenaAllocator.init(gpa);
+    defer glb_scratch_arena.deinit();
+    const glb_scratch = glb_scratch_arena.allocator();
+
+    var diagnostic: ?[]const u8 = null;
+    errdefer if (diagnostic) |message| {
+        std.log.err("Failed to parse GLB {s}: {s}", .{ fox_path, message });
+    };
+    const fox_document = try fr.glb.fromFile(fox_file, io, glb_scratch, &diagnostic, .default);
+    const fox_anim = try animation_store.loadFromGLB(&fox_document, glb_scratch, .{
+        .skin_index = 0,
+        .match_mode = .by_node_index,
+    });
+    assert(fox_anim.clips.count >= 3);
+
+    const fox_node_count = animation_store.skeletonNodeCount(fox_anim.skeleton);
+    const fox_joint_count = animation_store.skeletonJointCount(fox_anim.skeleton);
+    const rest_locals = try glb_scratch.alloc(
+        animation.LocalTransform,
+        @as(usize, fox_node_count),
+    );
+    const rest_globals = try glb_scratch.alloc(Mat4, @as(usize, fox_node_count));
+    const rest_skins = try glb_scratch.alloc(Mat4, @as(usize, fox_joint_count));
+    animation_store.resetPose(fox_anim.skeleton, rest_locals);
+    animation_store.computeSkinMatrices(
+        fox_anim.skeleton,
+        rest_locals,
+        rest_globals,
+        rest_skins,
+    );
+    const fox_model = try renderer.loadSkinnedGLBDocument(gpa, &fox_document, fox_path, .{
+        .skin_index = 0,
+        .rest_skin_matrices = rest_skins,
+    });
+    const fox_clips = [3]animation.ClipHandle{
+        animation_store.findClip(fox_anim.clips, "Survey") orelse
+            animation_store.clipAt(fox_anim.clips, 0),
+        animation_store.findClip(fox_anim.clips, "Walk") orelse
+            animation_store.clipAt(fox_anim.clips, 1),
+        animation_store.findClip(fox_anim.clips, "Run") orelse
+            animation_store.clipAt(fox_anim.clips, 2),
+    };
+    const fox_neck_head_mask = try animation_store.createSubtreeMask(
+        fox_anim.skeleton,
+        "b_Neck_04",
+    );
+    const fox_head_node = animation_store.findNode(fox_anim.skeleton, "b_Head_05");
+
+    const character_large = try renderer.loadSkinnedGLB(
+        io,
+        gpa,
+        "assets/mesh/character-large.glb",
+        .{},
+    );
+
     const monogram = fr.Renderer.monogram;
     const font = try renderer.createTexturePremultipliedSRGB(gpa, .{
         .width = monogram.width,
@@ -412,6 +601,12 @@ fn loadSceneAssets(
         .cobblestone_srgb = cobblestone_srgb,
         .avocado = avocado,
         .water_bottle = water_bottle,
+        .fox_model = fox_model,
+        .fox_skeleton = fox_anim.skeleton,
+        .fox_clips = fox_clips,
+        .fox_neck_head_mask = fox_neck_head_mask,
+        .fox_head_node = fox_head_node,
+        .character_large = character_large,
         .font = font,
     };
 }
@@ -457,13 +652,14 @@ const EmitterSpec = struct {
     use_pyramid: bool = false,
 };
 
-/// Records a four-room ARPG sanctuary (Central Courtyard, West Arcane Sanctum, East Alchemist
-/// Chamber, North Crimson Shrine) with doorways, pillars, interior GI occluder walls, per-room
-/// colored HDR emitters, orbiting PBR metals, and the loaded GLB models.
+/// Records a five-room ARPG sanctuary (Central Courtyard, West Arcane Sanctum, East Alchemist
+/// Chamber, North Crimson Shrine, South Fox Garden) with doorways, pillars, interior GI occluder
+/// walls, per-room colored HDR emitters, orbiting PBR metals, and the loaded GLB models.
 fn recordDungeonScene(
     command_buffer: *CommandBuffer3D,
     elapsed_seconds: f32,
     assets: SceneAssets,
+    skinned_frame: SkinnedSceneFrame,
 ) void {
     assert(std.math.isFinite(elapsed_seconds));
     assert(elapsed_seconds >= 0.0);
@@ -494,6 +690,21 @@ fn recordDungeonScene(
             Vec3.init(14.0, 0.4, 9.0),
         ),
         shrine_floor_material,
+    );
+    const south_garden_floor_material = command_buffer.pushMaterial(.{
+        .base_color = .{ 0.84, 0.82, 0.78, 1.0 },
+        .roughness = 0.84,
+        .metallic = 0.0,
+        .base_color_texture = assets.paving_srgb,
+    });
+    command_buffer.pushMesh(
+        assets.shrine_floor,
+        Transform.init(
+            Vec3.init(0.0, -0.2, 10.5),
+            Quaternion.identity,
+            Vec3.init(14.0, 0.4, 9.0),
+        ),
+        south_garden_floor_material,
     );
     const west_floor_material = command_buffer.pushMaterial(.{
         .base_color = .{ 0.76, 0.80, 0.88, 1.0 },
@@ -548,6 +759,10 @@ fn recordDungeonScene(
         WallSegment.init(0.0, -15.0, 13.2, wall_height, wall_thickness),
         WallSegment.init(-7.0, -10.5, wall_thickness, wall_height, 8.2),
         WallSegment.init(7.0, -10.5, wall_thickness, wall_height, 8.2),
+        // South Fox Garden outer walls (west x = -7, east x = +7, low south parapet z = +15).
+        WallSegment.init(-7.0, 10.5, wall_thickness, wall_height, 8.2),
+        WallSegment.init(7.0, 10.5, wall_thickness, wall_height, 8.2),
+        WallSegment.init(0.0, 15.0, 13.2, parapet_height, wall_thickness),
         // West doorway divider at x = -7 (3.2m open doorway z in [-1.6, 1.6]).
         WallSegment.init(-7.0, -3.9, wall_thickness, wall_height, 3.4),
         WallSegment.init(-7.0, 3.9, wall_thickness, wall_height, 3.4),
@@ -592,6 +807,8 @@ fn recordDungeonScene(
         .{ .x = 7.0, .z = 6.0, .width = 0.95, .height = 1.85 },
         .{ .x = -7.0, .z = -15.0, .width = 0.95, .height = 2.95 },
         .{ .x = 7.0, .z = -15.0, .width = 0.95, .height = 2.95 },
+        .{ .x = -7.0, .z = 15.0, .width = 0.95, .height = 1.60 },
+        .{ .x = 7.0, .z = 15.0, .width = 0.95, .height = 1.60 },
         // Doorway jamb pillars (West, East, North, and South entrance).
         .{ .x = -7.0, .z = -1.9, .width = 0.88, .height = 2.95 },
         .{ .x = -7.0, .z = 1.9, .width = 0.88, .height = 2.95 },
@@ -871,6 +1088,480 @@ fn recordDungeonScene(
     );
     command_buffer.pushModel(assets.avocado, avocado_transform);
     command_buffer.pushModel(assets.water_bottle, water_bottle_transform);
+
+    // --- 6. Skinned showcase (courtyard Fox + bind-pose character + South Fox Garden) ---
+    const fox_transform = Transform.init(
+        Vec3.init(3.0, 0.0, 2.0),
+        Quaternion.rotateY(-0.55),
+        Vec3.splat(fox_model_scale),
+    );
+    command_buffer.pushSkinnedModel(assets.fox_model, fox_transform, skinned_frame.fox_skin);
+
+    if (skinned_frame.fox_head_model_matrix) |head_model_matrix| {
+        const socket_transform = composeSocketTransform(
+            fox_transform,
+            head_model_matrix,
+            Vec3.init(0.0, 0.24, 0.0),
+            Vec3.splat(0.18),
+        );
+        const socket_emitter_material = command_buffer.pushMaterial(.{
+            .base_color = .{ 0.10, 0.12, 0.14, 1.0 },
+            .emissive_factor = .{ 2.0, 7.5, 9.0 },
+            .roughness = 0.25,
+            .metallic = 0.0,
+            .cast_shadows = false,
+        });
+        command_buffer.pushMesh(assets.cube, socket_transform, socket_emitter_material);
+    }
+
+    const character_transform = Transform.init(
+        Vec3.init(3.3, 0.0, -2.1),
+        Quaternion.rotateY(-0.75),
+        Vec3.splat(0.65),
+    );
+    command_buffer.pushSkinnedModel(assets.character_large, character_transform, .bind_pose);
+
+    for (skinned_frame.roaming_foxes) |roaming_fox| {
+        command_buffer.pushSkinnedModel(assets.fox_model, roaming_fox.transform, roaming_fox.skin);
+        if (roaming_fox.head_model_matrix) |head_model_matrix| {
+            const socket_transform = composeSocketTransform(
+                roaming_fox.transform,
+                head_model_matrix,
+                Vec3.init(0.0, 0.24, 0.0),
+                Vec3.splat(0.20),
+            );
+            const emitter_material = command_buffer.pushMaterial(.{
+                .base_color = .{ 0.10, 0.10, 0.10, 1.0 },
+                .emissive_factor = roaming_fox.emissive_color,
+                .roughness = 0.25,
+                .metallic = 0.0,
+                .cast_shadows = false,
+            });
+            command_buffer.pushMesh(assets.cube, socket_transform, emitter_material);
+        }
+    }
+}
+
+/// Autonomous roaming fox in the South Fox Garden (`x in [-5.4, 5.4], z in [7.6, 13.4]`).
+/// Calibrates linear speed directly to `Fox.glb`'s 4-paw stance sweep (`~110 u/s` walk,
+/// `~200 u/s` run at `1.0x`) and locks `.locomotion` playback speed during ramps and turns so paws
+/// stay planted without slipping, while layering masked `b_Neck_04` `Survey` over `Walk`.
+const RoamingFox = struct {
+    animator: animation.Animator(FoxLayer),
+    pose_slot: u32,
+    position_x: f32,
+    position_z: f32,
+    yaw_radians: f32,
+    target_yaw_radians: f32,
+    current_speed_mps: f32,
+    state: State,
+    state_timer_seconds: f32,
+    look_around_timer_seconds: f32,
+    look_around_active: bool,
+    emissive_color: [3]f32,
+    prng: std.Random.DefaultPrng,
+
+    const State = enum {
+        surveying,
+        walking,
+        running,
+    };
+
+    const pen_min_x: f32 = -5.4;
+    const pen_max_x: f32 = 5.4;
+    const pen_min_z: f32 = 7.6;
+    const pen_max_z: f32 = 13.4;
+    const wall_lookahead_meters: f32 = 0.50;
+
+    // Ground speeds calibrated from `Fox.glb` paw stance velocity multiplied by `fox_model_scale`.
+    const walk_authored_speed_mps: f32 = 1.65;
+    const run_authored_speed_mps: f32 = 3.00;
+    const run_target_speed_mps: f32 = 4.35;
+    const acceleration_mps2: f32 = 5.5;
+    const walk_turn_rate_rad_per_s: f32 = 4.2;
+    const run_turn_rate_rad_per_s: f32 = 3.6;
+
+    fn transform(self: *const RoamingFox) Transform {
+        return Transform.init(
+            Vec3.init(self.position_x, 0.0, self.position_z),
+            Quaternion.rotateY(self.yaw_radians),
+            Vec3.splat(fox_model_scale),
+        );
+    }
+
+    fn update(
+        self: *RoamingFox,
+        store: *const animation.AnimationStore,
+        clips: [3]animation.ClipHandle,
+        delta_seconds: f32,
+    ) void {
+        assert(std.math.isFinite(delta_seconds));
+        assert(delta_seconds >= 0.0);
+
+        const survey_clip = clips[0];
+        const walk_clip = clips[1];
+        const run_clip = clips[2];
+
+        self.state_timer_seconds -= delta_seconds;
+
+        switch (self.state) {
+            .surveying => {
+                self.current_speed_mps = moveToward(
+                    self.current_speed_mps,
+                    0.0,
+                    acceleration_mps2 * delta_seconds,
+                );
+                self.animator.setLayerSpeed(.locomotion, 1.0);
+                if (self.state_timer_seconds <= 0.0) {
+                    self.pickInwardHeading();
+                    if (self.randomFloat() < 0.70) {
+                        self.enterWalk(walk_clip, 0.25, .zero);
+                    } else {
+                        self.enterRun(run_clip, 0.25, .zero);
+                    }
+                }
+            },
+            .walking, .running => {
+                const is_running = self.state == .running;
+                const yaw_delta = wrapAngleRadians(self.target_yaw_radians - self.yaw_radians);
+                const abs_yaw_delta = @abs(yaw_delta);
+                const turn_rate = if (abs_yaw_delta > 0.8)
+                    5.5
+                else if (is_running)
+                    run_turn_rate_rad_per_s
+                else
+                    walk_turn_rate_rad_per_s;
+                const max_turn = turn_rate * delta_seconds;
+                self.yaw_radians = wrapAngleRadians(
+                    self.yaw_radians + std.math.clamp(yaw_delta, -max_turn, max_turn),
+                );
+
+                // Slow during sharp turns so paws pivot cleanly without grinding into walls.
+                const turn_speed_factor: f32 = if (abs_yaw_delta > 0.8)
+                    0.30
+                else if (abs_yaw_delta > 0.35)
+                    0.60
+                else
+                    1.0;
+                const desired_speed = (if (is_running)
+                    run_target_speed_mps
+                else
+                    walk_authored_speed_mps) * turn_speed_factor;
+                self.current_speed_mps = moveToward(
+                    self.current_speed_mps,
+                    desired_speed,
+                    acceleration_mps2 * delta_seconds,
+                );
+
+                const authored_speed = if (is_running)
+                    run_authored_speed_mps
+                else
+                    walk_authored_speed_mps;
+                const playback_speed = std.math.clamp(
+                    self.current_speed_mps / authored_speed,
+                    0.55,
+                    1.65,
+                );
+                self.animator.setLayerSpeed(.locomotion, playback_speed);
+
+                // `Fox.glb` faces `+Z` in model space, so `rotateY(yaw)` maps forward to
+                // `(sin(yaw), cos(yaw))`.
+                const forward_x = @sin(self.yaw_radians);
+                const forward_z = @cos(self.yaw_radians);
+                self.position_x = std.math.clamp(
+                    self.position_x + forward_x * self.current_speed_mps * delta_seconds,
+                    pen_min_x,
+                    pen_max_x,
+                );
+                self.position_z = std.math.clamp(
+                    self.position_z + forward_z * self.current_speed_mps * delta_seconds,
+                    pen_min_z,
+                    pen_max_z,
+                );
+
+                // Only trigger wall stops once aligned with the chosen heading so a fox pivoting
+                // away from a wall after surveying does not immediately re-trigger `Survey`.
+                const probe_x = self.position_x + forward_x * wall_lookahead_meters;
+                const probe_z = self.position_z + forward_z * wall_lookahead_meters;
+                const nearing_wall = abs_yaw_delta < 0.35 and
+                    ((probe_x < pen_min_x and forward_x < -0.05) or
+                        (probe_x > pen_max_x and forward_x > 0.05) or
+                        (probe_z < pen_min_z and forward_z < -0.05) or
+                        (probe_z > pen_max_z and forward_z > 0.05));
+
+                if (nearing_wall) {
+                    self.enterSurvey(survey_clip);
+                } else if (self.state_timer_seconds <= 0.0) {
+                    const roll = self.randomFloat();
+                    if (!is_running) {
+                        if (roll < 0.45) {
+                            self.enterRun(run_clip, 0.25, .match_layer);
+                        } else if (roll < 0.80) {
+                            self.pickInwardHeading();
+                            self.state_timer_seconds = self.randomRange(2.0, 4.2);
+                        } else {
+                            self.enterSurvey(survey_clip);
+                        }
+                    } else {
+                        if (roll < 0.65) {
+                            self.enterWalk(walk_clip, 0.30, .match_layer);
+                        } else {
+                            self.pickInwardHeading();
+                            self.state_timer_seconds = self.randomRange(1.4, 2.8);
+                        }
+                    }
+                }
+
+                // Occasionally layer masked `b_Neck_04` `Survey` on top of `Walk` so the fox
+                // glances side-to-side (swinging its emissive head cube) without breaking stride.
+                if (self.state == .walking) {
+                    self.look_around_timer_seconds -= delta_seconds;
+                    if (self.look_around_timer_seconds <= 0.0) {
+                        if (self.look_around_active) {
+                            self.animator.stopLayer(.look_around, 0.28);
+                            self.look_around_active = false;
+                            self.look_around_timer_seconds = self.randomRange(1.4, 2.8);
+                        } else {
+                            self.animator.play(.look_around, survey_clip, .{
+                                .loop = true,
+                                .transition_seconds = 0.28,
+                            });
+                            self.look_around_active = true;
+                            self.look_around_timer_seconds = self.randomRange(2.2, 3.6);
+                        }
+                    }
+                }
+            },
+        }
+
+        _ = self.animator.update(store, delta_seconds);
+    }
+
+    fn enterSurvey(self: *RoamingFox, survey_clip: animation.ClipHandle) void {
+        if (self.look_around_active) {
+            self.animator.stopLayer(.look_around, 0.22);
+            self.look_around_active = false;
+        }
+        self.state = .surveying;
+        self.state_timer_seconds = self.randomRange(1.8, 3.2);
+        self.animator.setLayerSpeed(.locomotion, 1.0);
+        self.animator.play(.locomotion, survey_clip, .{
+            .loop = true,
+            .transition_seconds = 0.30,
+        });
+    }
+
+    fn enterWalk(
+        self: *RoamingFox,
+        walk_clip: animation.ClipHandle,
+        transition_seconds: f32,
+        start_phase: animation.StartPhase,
+    ) void {
+        self.state = .walking;
+        self.state_timer_seconds = self.randomRange(2.4, 4.8);
+        self.look_around_timer_seconds = self.randomRange(0.7, 2.0);
+        self.animator.play(.locomotion, walk_clip, .{
+            .loop = true,
+            .transition_seconds = transition_seconds,
+            .start_phase = start_phase,
+        });
+    }
+
+    fn enterRun(
+        self: *RoamingFox,
+        run_clip: animation.ClipHandle,
+        transition_seconds: f32,
+        start_phase: animation.StartPhase,
+    ) void {
+        if (self.look_around_active) {
+            self.animator.stopLayer(.look_around, 0.22);
+            self.look_around_active = false;
+        }
+        self.state = .running;
+        self.state_timer_seconds = self.randomRange(1.5, 3.2);
+        self.animator.play(.locomotion, run_clip, .{
+            .loop = true,
+            .transition_seconds = transition_seconds,
+            .start_phase = start_phase,
+        });
+    }
+
+    fn pickInwardHeading(self: *RoamingFox) void {
+        var target_x: f32 = 0.0;
+        var target_z: f32 = 10.5;
+        var attempt: u32 = 0;
+        while (attempt < 8) : (attempt += 1) {
+            const candidate_x = self.randomRange(pen_min_x + 0.9, pen_max_x - 0.9);
+            const candidate_z = self.randomRange(pen_min_z + 0.7, pen_max_z - 0.7);
+            const dx = candidate_x - self.position_x;
+            const dz = candidate_z - self.position_z;
+            if (dx * dx + dz * dz >= 9.0) {
+                target_x = candidate_x;
+                target_z = candidate_z;
+                break;
+            }
+        }
+        self.target_yaw_radians = std.math.atan2(
+            target_x - self.position_x,
+            target_z - self.position_z,
+        );
+    }
+
+    fn randomFloat(self: *RoamingFox) f32 {
+        return self.prng.random().float(f32);
+    }
+
+    fn randomRange(self: *RoamingFox, min_value: f32, max_value: f32) f32 {
+        assert(max_value >= min_value);
+        return min_value + (max_value - min_value) * self.randomFloat();
+    }
+};
+
+fn initRoamingFoxes(
+    fox_skeleton: animation.SkeletonHandle,
+    neck_head_mask: animation.MaskHandle,
+    clips: [3]animation.ClipHandle,
+) [roaming_fox_count]RoamingFox {
+    const InitialSpec = struct {
+        pose_slot: u32,
+        x: f32,
+        z: f32,
+        yaw_radians: f32,
+        state: RoamingFox.State,
+        state_timer_seconds: f32,
+        start_look_around: bool,
+        emissive_color: [3]f32,
+        seed: u64,
+    };
+    const specs = [roaming_fox_count]InitialSpec{
+        .{
+            .pose_slot = 1,
+            .x = -3.0,
+            .z = 9.2,
+            .yaw_radians = 0.85,
+            .state = .walking,
+            .state_timer_seconds = 3.4,
+            .start_look_around = true,
+            .emissive_color = .{ 0.6, 7.2, 10.5 }, // Electric cyan
+            .seed = 0x5F0C_1001,
+        },
+        .{
+            .pose_slot = 2,
+            .x = 0.5,
+            .z = 11.4,
+            .yaw_radians = -1.15,
+            .state = .running,
+            .state_timer_seconds = 2.0,
+            .start_look_around = false,
+            .emissive_color = .{ 10.5, 5.2, 0.5 }, // Warm amber gold
+            .seed = 0x5F0C_2002,
+        },
+        .{
+            .pose_slot = 3,
+            .x = 3.2,
+            .z = 9.5,
+            .yaw_radians = -2.20,
+            .state = .surveying,
+            .state_timer_seconds = 1.6,
+            .start_look_around = false,
+            .emissive_color = .{ 10.0, 1.0, 7.5 }, // Vivid magenta
+            .seed = 0x5F0C_3003,
+        },
+    };
+
+    var foxes: [roaming_fox_count]RoamingFox = undefined;
+    for (specs, 0..) |spec, index| {
+        var animator = animation.Animator(FoxLayer).init(fox_skeleton);
+        animator.configureLayer(.look_around, .{
+            .mask = neck_head_mask,
+            .blend_mode = .override,
+        });
+        const initial_clip = switch (spec.state) {
+            .surveying => clips[0],
+            .walking => clips[1],
+            .running => clips[2],
+        };
+        animator.play(.locomotion, initial_clip, .{
+            .loop = true,
+            .transition_seconds = 0.0,
+        });
+        if (spec.start_look_around) {
+            animator.play(.look_around, clips[0], .{
+                .loop = true,
+                .transition_seconds = 0.0,
+            });
+        }
+        const initial_speed: f32 = switch (spec.state) {
+            .surveying => 0.0,
+            .walking => RoamingFox.walk_authored_speed_mps,
+            .running => RoamingFox.run_target_speed_mps,
+        };
+        foxes[index] = .{
+            .animator = animator,
+            .pose_slot = spec.pose_slot,
+            .position_x = spec.x,
+            .position_z = spec.z,
+            .yaw_radians = spec.yaw_radians,
+            .target_yaw_radians = spec.yaw_radians,
+            .current_speed_mps = initial_speed,
+            .state = spec.state,
+            .state_timer_seconds = spec.state_timer_seconds,
+            .look_around_timer_seconds = if (spec.start_look_around) 2.8 else 1.4,
+            .look_around_active = spec.start_look_around,
+            .emissive_color = spec.emissive_color,
+            .prng = std.Random.DefaultPrng.init(spec.seed),
+        };
+    }
+    return foxes;
+}
+
+fn wrapAngleRadians(angle_radians: f32) f32 {
+    return std.math.atan2(@sin(angle_radians), @cos(angle_radians));
+}
+
+fn moveToward(current: f32, target: f32, max_delta: f32) f32 {
+    assert(max_delta >= 0.0);
+    const diff = target - current;
+    if (@abs(diff) <= max_delta) return target;
+    return current + std.math.copysign(max_delta, diff);
+}
+
+fn composeSocketTransform(
+    owner_transform: Transform,
+    node_model_matrix: Mat4,
+    world_offset: Vec3,
+    socket_scale: Vec3,
+) Transform {
+    const node_origin = Vec3.init(
+        node_model_matrix.columns[3][0],
+        node_model_matrix.columns[3][1],
+        node_model_matrix.columns[3][2],
+    );
+    const scaled_origin = Vec3.init(
+        node_origin.x * owner_transform.scale.x,
+        node_origin.y * owner_transform.scale.y,
+        node_origin.z * owner_transform.scale.z,
+    );
+    const world_position = owner_transform.rotation
+        .rotateVector(scaled_origin)
+        .add(owner_transform.position)
+        .add(world_offset);
+
+    const basis_x = Vec3.init(
+        node_model_matrix.columns[0][0],
+        node_model_matrix.columns[0][1],
+        node_model_matrix.columns[0][2],
+    ).normalize();
+    const raw_basis_y = Vec3.init(
+        node_model_matrix.columns[1][0],
+        node_model_matrix.columns[1][1],
+        node_model_matrix.columns[1][2],
+    );
+    const basis_z = basis_x.cross(raw_basis_y).normalize();
+    const basis_y = basis_z.cross(basis_x).normalize();
+    const node_rotation = Quaternion.fromOrthonormalBasis(basis_x, basis_y, basis_z);
+    const world_rotation = owner_transform.rotation.mul(node_rotation).normalize();
+    return Transform.init(world_position, world_rotation, socket_scale);
 }
 
 fn recordHudOverlay(
@@ -886,8 +1577,10 @@ fn recordHudOverlay(
     gi_probe_spacing: GIProbeSpacing,
     use_punchy_look: bool,
     bloom_enabled: bool,
+    gpu_timestamps_enabled: bool,
     exposure_ev: f32,
     animation_paused: bool,
+    fox_clip_name: []const u8,
     sun_enabled: bool,
     light_orbit_enabled: bool,
     timings: WorkTimingSummary,
@@ -927,13 +1620,19 @@ fn recordHudOverlay(
     const timing_line: []const u8 = if (timings.gpu_ms) |gpu_ms|
         std.fmt.bufPrint(
             &timing_buffer,
-            "CPU: {d:.2}ms | GPU: {d:.2}ms | Total: {d:.2}ms",
+            "CPU: {d:.2}ms | GPU[M]: {d:.2}ms | Total: {d:.2}ms",
             .{ timings.cpu_ms, gpu_ms, timings.cpu_ms + gpu_ms },
+        ) catch ""
+    else if (!gpu_timestamps_enabled)
+        std.fmt.bufPrint(
+            &timing_buffer,
+            "CPU: {d:.2}ms | GPU[M]: off",
+            .{timings.cpu_ms},
         ) catch ""
     else
         std.fmt.bufPrint(
             &timing_buffer,
-            "CPU: {d:.2}ms | GPU: n/a | Total: {d:.2}ms",
+            "CPU: {d:.2}ms | GPU[M]: n/a | Total: {d:.2}ms",
             .{ timings.cpu_ms, timings.cpu_ms },
         ) catch "";
 
@@ -946,7 +1645,7 @@ fn recordHudOverlay(
             "Sun[N]: {s} | Orbit[L]: {s} | Shadow[H]: {s}\n" ++
             "GI[G]: {s} | Probe[P]: {s}\n" ++
             "Look[T]: {s} | Bloom[B]: {s} | EV[[/]]: {s}{d:.2} | Anim[Spc]: {s}\n" ++
-            "3D: {d} inst / {d} draws ({d} batches) | shadow: {d} ({d})",
+            "Fox[1/2/3]: {s} | 3D: {d}+{d}skin / {d} draws ({d} batches) | shadow: {d} ({d})",
         .{
             timing_line,
             camera_mode_label,
@@ -962,7 +1661,9 @@ fn recordHudOverlay(
             exposure_sign,
             exposure_ev,
             if (animation_paused) "paused" else "run",
+            fox_clip_name,
             stats_3d.instance_count,
+            stats_3d.skinned_instance_count,
             stats_3d.draw_call_count,
             stats_3d.indirect_batch_count,
             stats_3d.shadow_draw_call_count,
@@ -999,15 +1700,23 @@ fn recordHudOverlay(
     var pass_buffer: [384]u8 = undefined;
     const pass_text: []const u8 = if (timings.gpu_passes_ms) |passes| blk: {
         // On Apple Silicon / KosmicKrisp, Metal samples counters at encoder boundaries and batches
-        // consecutive compute passes (`Hi-Z`, plus `GI Trace`/`GI Gather` when GI is active) into
-        // `Mesh`'s span.
+        // consecutive compute passes (`Hi-Z`, `GI Trace`/`GI Gather`, and `Bloom` when GI is off)
+        // into the preceding encoder's span.
         const gi_active = gi_enabled and (debug_view == .lit or debug_view == .gi_irradiance);
+        const bloom_active = bloom_enabled and debug_view == .lit;
         const compute_batched = builtin.os.tag == .macos and
             passes.hiz_ms == 0.0 and
             passes.gi_trace_ms == 0.0 and
             passes.gi_gather_ms == 0.0;
         if (compute_batched) {
             const gi_compute_label: []const u8 = if (gi_active) "(batched)" else "   0.00ms";
+            var bloom_label_buffer: [16]u8 = undefined;
+            const bloom_label: []const u8 = if (bloom_active and passes.bloom_ms == 0.0)
+                "(batched)"
+            else
+                std.fmt.bufPrint(&bloom_label_buffer, "  {d:>5.2}ms", .{
+                    passes.bloom_ms,
+                }) catch return;
             break :blk std.fmt.bufPrint(
                 &pass_buffer,
                 "GPU Passes\n" ++
@@ -1017,9 +1726,8 @@ fn recordHudOverlay(
                     "GI Mip+Tr  {s}\n" ++
                     "GI Gather  {s}\n" ++
                     "GI Upsample  {d:>5.2}ms\n" ++
-                    "Bloom        {d:>5.2}ms\n" ++
-                    "Tonemap      {d:>5.2}ms\n" ++
-                    "HUD          {d:>5.2}ms\n" ++
+                    "Bloom      {s}\n" ++
+                    "Tonemap+HUD  {d:>5.2}ms\n" ++
                     "Sum          {d:>5.2}ms",
                 .{
                     passes.shadow_ms,
@@ -1027,9 +1735,8 @@ fn recordHudOverlay(
                     gi_compute_label,
                     gi_compute_label,
                     passes.gi_upsample_ms,
-                    passes.bloom_ms,
-                    passes.tonemap_ms,
-                    passes.hud_ms,
+                    bloom_label,
+                    passes.tonemap_hud_ms,
                     passes.sumMs(),
                 },
             ) catch return;
@@ -1044,8 +1751,7 @@ fn recordHudOverlay(
                 "GI Gather   {d:>5.2}ms\n" ++
                 "GI Upsample {d:>5.2}ms\n" ++
                 "Bloom       {d:>5.2}ms\n" ++
-                "Tonemap     {d:>5.2}ms\n" ++
-                "HUD         {d:>5.2}ms\n" ++
+                "Tonemap+HUD {d:>5.2}ms\n" ++
                 "Sum         {d:>5.2}ms",
             .{
                 passes.shadow_ms,
@@ -1055,12 +1761,11 @@ fn recordHudOverlay(
                 passes.gi_gather_ms,
                 passes.gi_upsample_ms,
                 passes.bloom_ms,
-                passes.tonemap_ms,
-                passes.hud_ms,
+                passes.tonemap_hud_ms,
                 passes.sumMs(),
             },
         ) catch return;
-    } else "GPU Passes\nn/a";
+    } else if (!gpu_timestamps_enabled) "GPU Passes\noff [M]" else "GPU Passes\nn/a";
 
     const pass_text_scale: u16 = @max(text_scale - 1, 1);
     const pass_scale_float: f32 = @floatFromInt(pass_text_scale);
@@ -1153,9 +1858,11 @@ const SceneInput = struct {
         cycle_gi_probe_spacing: bool = false,
         toggle_look_preset: bool = false,
         toggle_bloom: bool = false,
+        toggle_gpu_timestamps: bool = false,
         exposure_ev_steps: i32 = 0,
         reset_camera: bool = false,
         swap_floor_texture: bool = false,
+        select_fox_clip: ?u32 = null,
         scroll_steps: i32 = 0,
         orbit_delta_x: i32 = 0,
         orbit_delta_y: i32 = 0,
@@ -1239,6 +1946,18 @@ const SceneInput = struct {
                         },
                         .k => {
                             if (event == .key_pressed) action.swap_floor_texture = true;
+                        },
+                        .m => {
+                            if (event == .key_pressed) action.toggle_gpu_timestamps = true;
+                        },
+                        .@"1", .numpad1 => {
+                            if (event == .key_pressed) action.select_fox_clip = 0;
+                        },
+                        .@"2", .numpad2 => {
+                            if (event == .key_pressed) action.select_fox_clip = 1;
+                        },
+                        .@"3", .numpad3 => {
+                            if (event == .key_pressed) action.select_fox_clip = 2;
                         },
                         else => {},
                     }
@@ -1741,8 +2460,7 @@ const GPUPassTimingsMs = struct {
     gi_gather_ms: f64,
     gi_upsample_ms: f64,
     bloom_ms: f64,
-    tonemap_ms: f64,
-    hud_ms: f64,
+    tonemap_hud_ms: f64,
 
     fn sumMs(self: GPUPassTimingsMs) f64 {
         return self.shadow_ms +
@@ -1752,8 +2470,7 @@ const GPUPassTimingsMs = struct {
             self.gi_gather_ms +
             self.gi_upsample_ms +
             self.bloom_ms +
-            self.tonemap_ms +
-            self.hud_ms;
+            self.tonemap_hud_ms;
     }
 };
 
@@ -1771,8 +2488,7 @@ const GPUPassSumsNs = struct {
     gi_gather_ns: u128 = 0,
     gi_upsample_ns: u128 = 0,
     bloom_ns: u128 = 0,
-    tonemap_ns: u128 = 0,
-    hud_ns: u128 = 0,
+    tonemap_hud_ns: u128 = 0,
 
     fn add(self: *GPUPassSumsNs, sample: GPUPassTimings3D) void {
         self.shadow_ns += sample.shadow_ns;
@@ -1782,8 +2498,7 @@ const GPUPassSumsNs = struct {
         self.gi_gather_ns += sample.gi_gather_ns;
         self.gi_upsample_ns += sample.gi_upsample_ns;
         self.bloom_ns += sample.bloom_ns;
-        self.tonemap_ns += sample.tonemap_ns;
-        self.hud_ns += sample.hud_ns;
+        self.tonemap_hud_ns += sample.tonemap_hud_ns;
     }
 
     fn sub(self: *GPUPassSumsNs, sample: GPUPassTimings3D) void {
@@ -1794,8 +2509,7 @@ const GPUPassSumsNs = struct {
         self.gi_gather_ns -= sample.gi_gather_ns;
         self.gi_upsample_ns -= sample.gi_upsample_ns;
         self.bloom_ns -= sample.bloom_ns;
-        self.tonemap_ns -= sample.tonemap_ns;
-        self.hud_ns -= sample.hud_ns;
+        self.tonemap_hud_ns -= sample.tonemap_hud_ns;
     }
 
     fn averageMs(self: GPUPassSumsNs, sample_count: u32) GPUPassTimingsMs {
@@ -1810,8 +2524,7 @@ const GPUPassSumsNs = struct {
             .gi_gather_ms = @as(f64, @floatFromInt(self.gi_gather_ns)) / divisor,
             .gi_upsample_ms = @as(f64, @floatFromInt(self.gi_upsample_ns)) / divisor,
             .bloom_ms = @as(f64, @floatFromInt(self.bloom_ns)) / divisor,
-            .tonemap_ms = @as(f64, @floatFromInt(self.tonemap_ns)) / divisor,
-            .hud_ms = @as(f64, @floatFromInt(self.hud_ns)) / divisor,
+            .tonemap_hud_ms = @as(f64, @floatFromInt(self.tonemap_hud_ns)) / divisor,
         };
     }
 };

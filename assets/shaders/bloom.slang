@@ -1,8 +1,9 @@
-// Jimenez SIGGRAPH 2014 progressive dual-filter HDR bloom (13-tap downsample with pass-0
-// soft-knee threshold + Karis average, and 9-tap 3x3 tent upsample for additive blending).
+// Jimenez SIGGRAPH 2014 progressive dual-filter HDR bloom in compute (13-tap downsample with
+// pass-0 soft-knee threshold + Karis average, and 9-tap 3x3 tent in-place additive upsample).
 
 struct BloomPushConstants {
     float2 texel_size;        // 1.0 / source mip dimensions.
+    uint2 target_extent;      // Target mip dimensions in texels.
     float threshold;          // Pass 0 linear HDR soft-knee threshold (>= 0).
     float soft_knee_fraction; // Pass 0 soft-knee half-width as a [0, 1] fraction of threshold.
     float filter_radius;      // Upsample 3x3 tent radius in source-mip texels.
@@ -18,10 +19,9 @@ Texture2D<float4> source_texture;
 [[vk::binding(1, 0)]]
 SamplerState linear_sampler;
 
-struct VertexOutput {
-    float4 position : SV_Position;
-    float2 uv : TEXCOORD0;
-};
+[[vk::binding(2, 0)]]
+[[vk::image_format("rgba16f")]]
+RWTexture2D<float4> target_texture;
 
 float3 sanitizeHDR(float3 color) {
     // Reject NaN/Inf and clamp to fp16 finite range so one bad pixel cannot poison the mip chain.
@@ -52,29 +52,29 @@ float karisWeight(float3 color) {
     return 1.0 / (1.0 + luma);
 }
 
+float3 sampleLinear(float2 uv) {
+    return source_texture.SampleLevel(linear_sampler, uv, 0.0).rgb;
+}
+
 float3 sampleSource(float2 uv) {
-    float3 color = source_texture.Sample(linear_sampler, uv).rgb;
+    float3 color = sampleLinear(uv);
     if (push.is_first_pass != 0) {
         return applyBloomThreshold(color, push.threshold, push.soft_knee_fraction);
     }
     return max(color, float3(0.0, 0.0, 0.0));
 }
 
-[shader("vertex")]
-VertexOutput vertexMain(uint vertex_id : SV_VertexID) {
-    // Oversized clip-space triangle covering [-1, 1]^2 with top-left UV (0, 0).
-    float2 uv = float2((vertex_id << 1) & 2, vertex_id & 2);
-    VertexOutput output;
-    output.uv = uv;
-    output.position = float4(uv * 2.0 - 1.0, 0.0, 1.0);
-    return output;
-}
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void downsampleMain(uint3 thread_id : SV_DispatchThreadID) {
+    uint2 pixel = thread_id.xy;
+    if (pixel.x >= push.target_extent.x || pixel.y >= push.target_extent.y) {
+        return;
+    }
 
-[shader("fragment")]
-float4 downsampleMain(VertexOutput input) : SV_Target {
     float dx = push.texel_size.x;
     float dy = push.texel_size.y;
-    float2 uv = input.uv;
+    float2 uv = (float2(pixel) + 0.5) / float2(push.target_extent);
 
     // 13-tap overlapping 5-box layout around `uv`:
     //   a . b . c    (-2*dy)
@@ -123,7 +123,8 @@ float4 downsampleMain(VertexOutput input) : SV_Target {
             group3 * weight3 +
             group4 * weight4
         ) / weight_sum;
-        return float4(result, 1.0);
+        target_texture[pixel] = float4(result, 1.0);
+        return;
     }
 
     float3 color =
@@ -131,31 +132,38 @@ float4 downsampleMain(VertexOutput input) : SV_Target {
         g * 0.125 +
         (b + f + h + l) * 0.0625 +
         (a + c + k + m) * 0.03125;
-    return float4(color, 1.0);
+    target_texture[pixel] = float4(color, 1.0);
 }
 
-[shader("fragment")]
-float4 upsampleMain(VertexOutput input) : SV_Target {
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void upsampleMain(uint3 thread_id : SV_DispatchThreadID) {
+    uint2 pixel = thread_id.xy;
+    if (pixel.x >= push.target_extent.x || pixel.y >= push.target_extent.y) {
+        return;
+    }
+
     float dx = push.texel_size.x * push.filter_radius;
     float dy = push.texel_size.y * push.filter_radius;
-    float2 uv = input.uv;
+    float2 uv = (float2(pixel) + 0.5) / float2(push.target_extent);
 
-    // 9-tap 3x3 tent kernel (1,2,1 / 2,4,2 / 1,2,1) / 16, additively blended onto the target mip.
-    float3 top_left     = source_texture.Sample(linear_sampler, uv + float2(-dx, -dy)).rgb;
-    float3 top          = source_texture.Sample(linear_sampler, uv + float2(0.0, -dy)).rgb;
-    float3 top_right    = source_texture.Sample(linear_sampler, uv + float2( dx, -dy)).rgb;
+    // 9-tap 3x3 tent kernel (1,2,1 / 2,4,2 / 1,2,1) / 16, accumulated in place onto target mip.
+    float3 top_left     = sampleLinear(uv + float2(-dx, -dy));
+    float3 top          = sampleLinear(uv + float2(0.0, -dy));
+    float3 top_right    = sampleLinear(uv + float2( dx, -dy));
 
-    float3 left         = source_texture.Sample(linear_sampler, uv + float2(-dx, 0.0)).rgb;
-    float3 center       = source_texture.Sample(linear_sampler, uv).rgb;
-    float3 right        = source_texture.Sample(linear_sampler, uv + float2( dx, 0.0)).rgb;
+    float3 left         = sampleLinear(uv + float2(-dx, 0.0));
+    float3 center       = sampleLinear(uv);
+    float3 right        = sampleLinear(uv + float2( dx, 0.0));
 
-    float3 bottom_left  = source_texture.Sample(linear_sampler, uv + float2(-dx,  dy)).rgb;
-    float3 bottom       = source_texture.Sample(linear_sampler, uv + float2(0.0,  dy)).rgb;
-    float3 bottom_right = source_texture.Sample(linear_sampler, uv + float2( dx,  dy)).rgb;
+    float3 bottom_left  = sampleLinear(uv + float2(-dx,  dy));
+    float3 bottom       = sampleLinear(uv + float2(0.0,  dy));
+    float3 bottom_right = sampleLinear(uv + float2( dx,  dy));
 
     float3 color =
         (top_left + top_right + bottom_left + bottom_right) * 1.0 +
         (top + left + right + bottom) * 2.0 +
         center * 4.0;
-    return float4(color * (1.0 / 16.0), 1.0);
+    float3 existing = target_texture[pixel].rgb;
+    target_texture[pixel] = float4(existing + color * (1.0 / 16.0), 1.0);
 }

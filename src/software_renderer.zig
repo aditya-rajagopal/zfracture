@@ -11,6 +11,7 @@ const AABB = @import("shapes.zig").AABB;
 const FrameBuffer = @import("FrameBuffer.zig");
 const Platform = @import("platform.zig");
 const math = @import("math.zig");
+const glb = @import("stdx/glb.zig");
 
 const Renderer = @import("renderer.zig");
 const monogram = Renderer.monogram;
@@ -330,6 +331,16 @@ pub fn lastFrameStats3D(self: *const Self) Renderer.DrawStats3D {
     @compileError("lastFrameStats3D is not implemented in SoftwareRenderer");
 }
 
+pub fn gpuTimestampsEnabled(self: *const Self) bool {
+    _ = self;
+    return false;
+}
+
+pub fn setGPUTimestampsEnabled(self: *Self, enabled: bool) void {
+    _ = self;
+    _ = enabled;
+}
+
 pub fn createTextureSRGB(
     self: *Self,
     width: u32,
@@ -485,6 +496,34 @@ pub fn createMesh(
     @compileError("createMesh is not implemented in SoftwareRenderer");
 }
 
+pub fn createSkinnedMesh(
+    self: *Self,
+    vertices: []const Renderer.SkinnedVertex3D,
+    indices: []const u32,
+    joint_count: u32,
+) error{}!Renderer.SkinnedMeshHandle {
+    _ = self;
+    _ = vertices;
+    _ = indices;
+    _ = joint_count;
+    @compileError("createSkinnedMesh is not implemented in SoftwareRenderer");
+}
+
+pub fn loadGLBDocument(
+    self: *Self,
+    gpa: std.mem.Allocator,
+    document: *const glb.Document,
+    label: []const u8,
+    options: Renderer.GLBLoadOptions,
+) error{}!Renderer.ModelHandle {
+    _ = self;
+    _ = gpa;
+    _ = document;
+    _ = label;
+    _ = options;
+    @compileError("loadGLBDocument is not implemented in SoftwareRenderer");
+}
+
 pub fn loadGLB(
     self: *Self,
     io: std.Io,
@@ -500,6 +539,36 @@ pub fn loadGLB(
     @compileError("loadGLB is not implemented in SoftwareRenderer");
 }
 
+pub fn loadSkinnedGLBDocument(
+    self: *Self,
+    gpa: std.mem.Allocator,
+    document: *const glb.Document,
+    label: []const u8,
+    options: Renderer.SkinnedGLBLoadOptions,
+) error{}!Renderer.SkinnedModelHandle {
+    _ = self;
+    _ = gpa;
+    _ = document;
+    _ = label;
+    _ = options;
+    @compileError("loadSkinnedGLBDocument is not implemented in SoftwareRenderer");
+}
+
+pub fn loadSkinnedGLB(
+    self: *Self,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    file_path: []const u8,
+    options: Renderer.SkinnedGLBLoadOptions,
+) error{}!Renderer.SkinnedModelHandle {
+    _ = self;
+    _ = io;
+    _ = gpa;
+    _ = file_path;
+    _ = options;
+    @compileError("loadSkinnedGLB is not implemented in SoftwareRenderer");
+}
+
 pub fn modelBounds(self: *const Self, model: Renderer.ModelHandle) math.AABB3 {
     _ = self;
     _ = model;
@@ -510,6 +579,24 @@ pub fn modelPrimitiveCount(self: *const Self, model: Renderer.ModelHandle) u32 {
     _ = self;
     _ = model;
     @compileError("modelPrimitiveCount is not implemented in SoftwareRenderer");
+}
+
+pub fn skinnedModelBounds(self: *const Self, model: Renderer.SkinnedModelHandle) math.AABB3 {
+    _ = self;
+    _ = model;
+    @compileError("skinnedModelBounds is not implemented in SoftwareRenderer");
+}
+
+pub fn skinnedModelPrimitiveCount(self: *const Self, model: Renderer.SkinnedModelHandle) u32 {
+    _ = self;
+    _ = model;
+    @compileError("skinnedModelPrimitiveCount is not implemented in SoftwareRenderer");
+}
+
+pub fn skinnedModelJointCount(self: *const Self, model: Renderer.SkinnedModelHandle) u32 {
+    _ = self;
+    _ = model;
+    @compileError("skinnedModelJointCount is not implemented in SoftwareRenderer");
 }
 
 pub fn beginDrawing3D(

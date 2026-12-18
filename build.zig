@@ -233,6 +233,7 @@ pub fn build(b: *std.Build) !void {
         "src/collision.zig",
         "src/math.zig",
         "src/camera.zig",
+        "src/animation.zig",
         "src/renderer.zig",
         "src/software_renderer.zig",
         "src/wav.zig",

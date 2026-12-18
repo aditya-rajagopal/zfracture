@@ -14,6 +14,7 @@ pub const shapes = @import("shapes.zig");
 pub const collision = @import("collision.zig");
 pub const math = @import("math.zig");
 pub const camera = @import("camera.zig");
+pub const animation = @import("animation.zig");
 
 pub const png = @import("stdx/png.zig");
 pub const glb = @import("stdx/glb.zig");
@@ -33,6 +34,12 @@ pub const TextureLinear = Renderer.TextureLinear;
 
 pub const SoundSystem = @import("sound.zig");
 pub const PlaybackHandle = SoundSystem.PlaybackHandle;
+
+comptime {
+    if (Renderer.skin_joint_count_max != animation.joint_count_max) {
+        @compileError("Renderer.skin_joint_count_max must match animation.joint_count_max");
+    }
+}
 
 // TODO: Move this to some common place
 pub fn KB(value: comptime_int) comptime_int {

@@ -11,6 +11,12 @@ struct GPUInstance {
     uint material_index;
 };
 
+struct GPUSkinnedInstance {
+    Transform transform;
+    uint material_index;
+    uint skin_offset;
+};
+
 struct GPUMaterial {
     float4 base_color; // Linear RGBA.
     float3 emissive_factor; // Linear HDR RGB radiance multiplier (unbounded >= 0).
@@ -73,6 +79,12 @@ Texture2D<float4> brdf_lut;
 [[vk::binding(7, 0)]]
 SamplerState brdf_lut_sampler;
 
+[[vk::binding(8, 0)]]
+StructuredBuffer<GPUSkinnedInstance> skinned_instances;
+
+[[vk::binding(9, 0)]]
+StructuredBuffer<column_major float4x4> joint_matrices;
+
 [[vk::binding(0, 1)]]
 Texture2D<float4> bindless_textures[];
 
@@ -82,6 +94,15 @@ struct VertexInput {
     [[vk::location(2)]] float2 uv;
     // xyz = +U tangent, w = +/-1 handedness (B = cross(N, T) * w).
     [[vk::location(3)]] float4 tangent;
+};
+
+struct SkinnedVertexInput {
+    [[vk::location(0)]] float3 position;
+    [[vk::location(1)]] float3 normal;
+    [[vk::location(2)]] float2 uv;
+    [[vk::location(3)]] float4 tangent;
+    [[vk::location(4)]] uint4 joints;
+    [[vk::location(5)]] float4 weights;
 };
 
 struct VertexOutput {
@@ -275,26 +296,33 @@ ShadowSample evaluateShadow(
     return result;
 }
 
-[shader("vertex")]
-VertexOutput vertexMain(VertexInput input, uint instance_index : SV_VulkanInstanceID) {
-    // SV_VulkanInstanceID reads BuiltIn InstanceIndex (`firstInstance + instance`) directly,
-    // allowing multi-draw indirect to index into `instances` with zero push constants.
-    GPUInstance instance = instances[instance_index];
-    float3 scaled_position = input.position * instance.transform.scale;
+VertexOutput buildVertexOutput(
+    Transform transform,
+    uint material_index,
+    float3 local_position,
+    float3 local_normal,
+    float2 uv,
+    float4 local_tangent
+) {
+    float3 scaled_position = local_position * transform.scale;
     float3 world_position =
-        rotateByQuaternion(instance.transform.rotation, scaled_position) +
-        instance.transform.position;
+        rotateByQuaternion(transform.rotation, scaled_position) +
+        transform.position;
 
     // Strictly positive TRS scale has inverse-transpose (R * S)^-T = R * S^-1 for normals,
     // while surface tangents transform directly by R * S.
-    float3 world_normal = normalize(
-        rotateByQuaternion(instance.transform.rotation, input.normal / instance.transform.scale)
-    );
+    float3 unnormalized_world_normal =
+        rotateByQuaternion(transform.rotation, local_normal / transform.scale);
+    float world_normal_length_sq = dot(unnormalized_world_normal, unnormalized_world_normal);
+    float3 world_normal = world_normal_length_sq > 1e-20
+        ? unnormalized_world_normal * rsqrt(world_normal_length_sq)
+        : float3(0.0, 1.0, 0.0);
+
     // A zero tangent marks "no usable tangent frame"; keep it zero (normalize(0) is NaN) so the
     // fragment stage skips normal-map perturbation.
     float3 rotated_tangent = rotateByQuaternion(
-        instance.transform.rotation,
-        input.tangent.xyz * instance.transform.scale
+        transform.rotation,
+        local_tangent.xyz * transform.scale
     );
     float rotated_tangent_length_sq = dot(rotated_tangent, rotated_tangent);
     float3 world_tangent = rotated_tangent_length_sq > 1e-12
@@ -305,10 +333,78 @@ VertexOutput vertexMain(VertexInput input, uint instance_index : SV_VulkanInstan
     output.position = mul(frame.view_projection, float4(world_position, 1.0));
     output.world_position = world_position;
     output.world_normal = world_normal;
-    output.world_tangent = float4(world_tangent, input.tangent.w);
-    output.uv = input.uv;
-    output.material_index = instance.material_index;
+    output.world_tangent = float4(world_tangent, local_tangent.w);
+    output.uv = uv;
+    output.material_index = material_index;
     return output;
+}
+
+[shader("vertex")]
+VertexOutput vertexMainStatic(VertexInput input, uint instance_index : SV_VulkanInstanceID) {
+    // SV_VulkanInstanceID reads BuiltIn InstanceIndex (`firstInstance + instance`) directly,
+    // allowing multi-draw indirect to index into `instances` with zero push constants.
+    GPUInstance instance = instances[instance_index];
+    return buildVertexOutput(
+        instance.transform,
+        instance.material_index,
+        input.position,
+        input.normal,
+        input.uv,
+        input.tangent
+    );
+}
+
+[shader("vertex")]
+VertexOutput vertexMainSkinned(
+    SkinnedVertexInput input,
+    uint instance_index : SV_VulkanInstanceID
+) {
+    GPUSkinnedInstance instance = skinned_instances[instance_index];
+    uint base = instance.skin_offset;
+    column_major float4x4 skin_matrix =
+        joint_matrices[base + input.joints.x] * input.weights.x +
+        joint_matrices[base + input.joints.y] * input.weights.y +
+        joint_matrices[base + input.joints.z] * input.weights.z +
+        joint_matrices[base + input.joints.w] * input.weights.w;
+
+    float3 skinned_position = mul(skin_matrix, float4(input.position, 1.0)).xyz;
+
+    // Extract the 3x3 linear columns explicitly (HLSL `m[row][col]` indexes rows first).
+    float3 column_x = float3(skin_matrix[0][0], skin_matrix[1][0], skin_matrix[2][0]);
+    float3 column_y = float3(skin_matrix[0][1], skin_matrix[1][1], skin_matrix[2][1]);
+    float3 column_z = float3(skin_matrix[0][2], skin_matrix[1][2], skin_matrix[2][2]);
+
+    // Signed 3x3 cofactor (`sign(det) * det * M^-T`) handles non-uniform bone scale cleanly
+    // without dividing by small determinants (e.g. `0.01`-scaled bones).
+    // NOTE(mirrored-skinning): Negative-determinant bones also invert triangle winding, so
+    // mirrored skinned parts are currently back-face culled until dynamic cull mode /
+    // `doubleSided` support is added; flipping normal and tangent sign here keeps shading ready.
+    float3 cofactor_x = cross(column_y, column_z);
+    float3 cofactor_y = cross(column_z, column_x);
+    float3 cofactor_z = cross(column_x, column_y);
+    float determinant = dot(column_x, cofactor_x);
+    float determinant_sign = determinant < 0.0 ? -1.0 : 1.0;
+
+    float3 raw_skinned_normal =
+        (cofactor_x * input.normal.x + cofactor_y * input.normal.y + cofactor_z * input.normal.z) *
+        determinant_sign;
+    float skinned_normal_length_sq = dot(raw_skinned_normal, raw_skinned_normal);
+    float3 skinned_normal = skinned_normal_length_sq > 1e-20
+        ? raw_skinned_normal * rsqrt(skinned_normal_length_sq)
+        : float3(0.0, 1.0, 0.0);
+
+    float3 skinned_tangent =
+        column_x * input.tangent.x + column_y * input.tangent.y + column_z * input.tangent.z;
+    float skinned_tangent_w = input.tangent.w * determinant_sign;
+
+    return buildVertexOutput(
+        instance.transform,
+        instance.material_index,
+        skinned_position,
+        skinned_normal,
+        input.uv,
+        float4(skinned_tangent, skinned_tangent_w)
+    );
 }
 
 // TODO(specular-gi): If metallic specular GI or screen-space reflections are added later,

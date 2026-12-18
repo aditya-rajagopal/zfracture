@@ -10,6 +10,7 @@ const Color = @import("types.zig").Color;
 const Platform = @import("platform.zig");
 const Renderer = @import("renderer.zig");
 const math = @import("math.zig");
+const glb = @import("stdx/glb.zig");
 const png = @import("stdx/png.zig");
 
 const Device = @import("vulkan/device.zig");
@@ -50,6 +51,7 @@ completed_frame_count: u64,
 qpc_frequency: u64,
 last_gpu_work_ns: ?u64,
 last_gpu_pass_timings_3d: ?Renderer.GPUPassTimings3D,
+gpu_timestamps_enabled: bool,
 swapchain_needs_recreate: bool,
 last_frame_stats: Renderer.DrawStats,
 last_frame_stats_3d: Renderer.DrawStats3D,
@@ -60,6 +62,9 @@ pub const Config = struct {
     application_name: [:0]const u8 = "zfracture",
     preferred_present_mode: vk.PresentModeKHR = .fifo_khr,
     enable_validation: bool = (builtin.mode == .debug),
+    /// Disabled by default so drivers (notably Metal/KosmicKrisp) skip per-encoder timestamp
+    /// counter resolves unless profiling; toggleable at runtime via `setGPUTimestampsEnabled`.
+    enable_gpu_timestamps: bool = false,
     /// Null disables 3D pipeline, depth attachment, and mega-buffer allocations.
     scene_3d: ?Renderer.Scene3DConfig = null,
 };
@@ -275,6 +280,7 @@ pub fn init(self: *Self, gpa: std.mem.Allocator, config: Config) !void {
         .qpc_frequency = qpc_frequency,
         .last_gpu_work_ns = null,
         .last_gpu_pass_timings_3d = null,
+        .gpu_timestamps_enabled = config.enable_gpu_timestamps,
         .swapchain_needs_recreate = false,
         .last_frame_stats = .{},
         .last_frame_stats_3d = .{},
@@ -357,6 +363,21 @@ pub fn lastFrameStats(self: *const Self) Renderer.DrawStats {
 
 pub fn lastFrameStats3D(self: *const Self) Renderer.DrawStats3D {
     return self.last_frame_stats_3d;
+}
+
+/// Returns whether hardware GPU timestamp queries are currently enabled and supported.
+pub fn gpuTimestampsEnabled(self: *const Self) bool {
+    return self.gpu_timestamps_enabled and self.device.supportsGpuTimestamps();
+}
+
+/// Enables or disables per-frame GPU timestamp query recording without stalling or reallocating
+/// query pools. Disabling clears cached GPU timings immediately so callers do not read stale data.
+pub fn setGPUTimestampsEnabled(self: *Self, enabled: bool) void {
+    self.gpu_timestamps_enabled = enabled;
+    if (!enabled) {
+        self.last_gpu_work_ns = null;
+        self.last_gpu_pass_timings_3d = null;
+    }
 }
 
 pub fn createTexturePremultipliedSRGB(
@@ -486,6 +507,16 @@ pub fn createMesh(
 ) !Renderer.MeshHandle {
     const scene = self.requireScene3D();
     return scene.createMesh(&self.device, &self.transfer, vertices, indices);
+}
+
+pub fn createSkinnedMesh(
+    self: *Self,
+    vertices: []const Renderer.SkinnedVertex3D,
+    indices: []const u32,
+    joint_count: u32,
+) !Renderer.SkinnedMeshHandle {
+    const scene = self.requireScene3D();
+    return scene.createSkinnedMesh(&self.device, &self.transfer, vertices, indices, joint_count);
 }
 
 pub fn createTextureSRGB(
@@ -787,6 +818,25 @@ fn loadPNGTextureSlot(
     );
 }
 
+pub fn loadGLBDocument(
+    self: *Self,
+    gpa: std.mem.Allocator,
+    document: *const glb.Document,
+    label: []const u8,
+    options: Renderer.GLBLoadOptions,
+) !Renderer.ModelHandle {
+    const scene = self.requireScene3D();
+    return scene.loadGLBDocument(
+        gpa,
+        &self.device,
+        &self.transfer,
+        &self.textures,
+        document,
+        label,
+        options,
+    );
+}
+
 pub fn loadGLB(
     self: *Self,
     io: std.Io,
@@ -806,12 +856,62 @@ pub fn loadGLB(
     );
 }
 
+pub fn loadSkinnedGLBDocument(
+    self: *Self,
+    gpa: std.mem.Allocator,
+    document: *const glb.Document,
+    label: []const u8,
+    options: Renderer.SkinnedGLBLoadOptions,
+) !Renderer.SkinnedModelHandle {
+    const scene = self.requireScene3D();
+    return scene.loadSkinnedGLBDocument(
+        gpa,
+        &self.device,
+        &self.transfer,
+        &self.textures,
+        document,
+        label,
+        options,
+    );
+}
+
+pub fn loadSkinnedGLB(
+    self: *Self,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    file_path: []const u8,
+    options: Renderer.SkinnedGLBLoadOptions,
+) !Renderer.SkinnedModelHandle {
+    const scene = self.requireScene3D();
+    return scene.loadSkinnedGLB(
+        io,
+        gpa,
+        &self.device,
+        &self.transfer,
+        &self.textures,
+        file_path,
+        options,
+    );
+}
+
 pub fn modelBounds(self: *const Self, model: Renderer.ModelHandle) math.AABB3 {
     return self.requireScene3DConst().modelBounds(model);
 }
 
 pub fn modelPrimitiveCount(self: *const Self, model: Renderer.ModelHandle) u32 {
     return self.requireScene3DConst().modelPrimitiveCount(model);
+}
+
+pub fn skinnedModelBounds(self: *const Self, model: Renderer.SkinnedModelHandle) math.AABB3 {
+    return self.requireScene3DConst().skinnedModelBounds(model);
+}
+
+pub fn skinnedModelPrimitiveCount(self: *const Self, model: Renderer.SkinnedModelHandle) u32 {
+    return self.requireScene3DConst().skinnedModelPrimitiveCount(model);
+}
+
+pub fn skinnedModelJointCount(self: *const Self, model: Renderer.SkinnedModelHandle) u32 {
+    return self.requireScene3DConst().skinnedModelJointCount(model);
 }
 
 /// The returned recorder borrows renderer-owned storage until `endDrawing2D`.
@@ -931,7 +1031,9 @@ fn submitFrame(self: *Self, payload: FramePayload) Renderer.FrameReport {
                 .dropped_quad_count = dropped_quads,
                 .dropped_text_byte_count = dropped_text_bytes,
                 .dropped_instance_count = commands_3d.dropped_instance_count,
+                .dropped_skinned_instance_count = commands_3d.dropped_skinned_instance_count,
                 .dropped_material_count = commands_3d.dropped_material_count,
+                .dropped_skin_pose_count = commands_3d.dropped_skin_pose_count,
             };
         },
     };
@@ -1002,6 +1104,7 @@ fn submitFrame(self: *Self, payload: FramePayload) Renderer.FrameReport {
         pipeline_3d_ptr,
         payload,
         self.draw_count_max,
+        self.gpu_timestamps_enabled,
     ) catch |err| {
         std.log.err("Fatal Vulkan frame submission error: {t}", .{err});
         @panic("VulkanRenderer frame submission failed");
@@ -1485,6 +1588,7 @@ fn renderFrame(
     pipeline_3d: ?*Pipeline3D,
     payload: FramePayload,
     draw_count_max: u32,
+    gpu_timestamps_enabled: bool,
 ) !FrameOutcome {
     const vk_device = device.vk_device;
     const logical_device = device.logical_device;
@@ -1532,11 +1636,13 @@ fn renderFrame(
     var retired_gpu_timings: ?GPUTimings = null;
     if (frame.timestamps_pending_mode != .none) {
         assert(frame.timestamp_query_pool != .null);
-        retired_gpu_timings = readGpuTimings(
-            device,
-            frame.timestamp_query_pool,
-            frame.timestamps_pending_mode,
-        );
+        if (gpu_timestamps_enabled) {
+            retired_gpu_timings = readGpuTimings(
+                device,
+                frame.timestamp_query_pool,
+                frame.timestamps_pending_mode,
+            );
+        }
         frame.timestamps_pending_mode = .none;
     }
 
@@ -1586,6 +1692,10 @@ fn renderFrame(
     const swapchain_image_view = swapchain.imageViewSlice()[image_index];
     const render_finished = swapchain.renderFinishedSlice()[image_index];
 
+    const active_query_pool: vk.QueryPool = if (gpu_timestamps_enabled)
+        frame.timestamp_query_pool
+    else
+        .null;
     const prepare_trace = profile.begin(.renderer_prepare);
     var stats: Renderer.DrawStats = .{};
     var stats_3d: Renderer.DrawStats3D = .{};
@@ -1596,7 +1706,7 @@ fn renderFrame(
             const recorded = try recordQuadCommands(
                 vk_device,
                 frame.command_buffer,
-                frame.timestamp_query_pool,
+                active_query_pool,
                 swapchain_image,
                 swapchain_image_view,
                 swapchain.extent,
@@ -1616,7 +1726,7 @@ fn renderFrame(
                 device,
                 frame.offscreen_command_buffer,
                 frame.command_buffer,
-                frame.timestamp_query_pool,
+                active_query_pool,
                 swapchain_image,
                 swapchain_image_view,
                 swapchain.extent,
@@ -1672,7 +1782,7 @@ fn renderFrame(
                 &.{submit_info},
                 frame.in_flight_fence,
             );
-            frame.timestamps_pending_mode = if (frame.timestamp_query_pool != .null)
+            frame.timestamps_pending_mode = if (active_query_pool != .null)
                 .two_d
             else
                 .none;
@@ -1718,7 +1828,7 @@ fn renderFrame(
                 &submit_infos,
                 frame.in_flight_fence,
             );
-            frame.timestamps_pending_mode = if (frame.timestamp_query_pool == .null)
+            frame.timestamps_pending_mode = if (active_query_pool == .null)
                 .none
             else if (recorded_gi_active)
                 .three_d_with_gi
@@ -1857,7 +1967,7 @@ fn readGpuTimings(
             .pass_timings_3d = null,
         },
         .three_d_without_gi => .{
-            .work_ns = converter.deltaNs(0, 4) +| converter.deltaNs(5, 7),
+            .work_ns = converter.deltaNs(0, 4) +| converter.deltaNs(5, 6),
             .pass_timings_3d = .{
                 .shadow_ns = converter.deltaNs(0, 1),
                 .mesh_ns = converter.deltaNs(1, 2),
@@ -1866,12 +1976,11 @@ fn readGpuTimings(
                 .gi_gather_ns = 0,
                 .gi_upsample_ns = 0,
                 .bloom_ns = converter.deltaNs(3, 4),
-                .tonemap_ns = converter.deltaNs(5, 6),
-                .hud_ns = converter.deltaNs(6, 7),
+                .tonemap_hud_ns = converter.deltaNs(5, 6),
             },
         },
         .three_d_with_gi => .{
-            .work_ns = converter.deltaNs(0, 7) +| converter.deltaNs(8, 10),
+            .work_ns = converter.deltaNs(0, 7) +| converter.deltaNs(8, 9),
             .pass_timings_3d = .{
                 .shadow_ns = converter.deltaNs(0, 1),
                 .mesh_ns = converter.deltaNs(1, 2),
@@ -1880,8 +1989,7 @@ fn readGpuTimings(
                 .gi_gather_ns = converter.deltaNs(4, 5),
                 .gi_upsample_ns = converter.deltaNs(5, 6),
                 .bloom_ns = converter.deltaNs(6, 7),
-                .tonemap_ns = converter.deltaNs(8, 9),
-                .hud_ns = converter.deltaNs(9, 10),
+                .tonemap_hud_ns = converter.deltaNs(8, 9),
             },
         },
     };
@@ -2206,21 +2314,18 @@ const RecordedQuadPass = struct {
     dropped_quad_count: u32 = 0,
 };
 
-fn recordQuadPass(
+/// Records batched 2D quad/text draws inside the caller's active Dynamic Rendering pass.
+fn recordQuadDraws(
     vk_device: vk.DeviceWrapper,
     command_buffer: vk.CommandBuffer,
-    image_view: vk.ImageView,
     extent: vk.Extent2D,
     frame_index: u32,
-    load_op: vk.AttachmentLoadOp,
-    clear_color_linear: [4]f32,
     quad_pipeline: *const QuadPipeline,
     quad_buffer: *const HostBuffer,
     quad_resources: QuadResources,
     frontend_commands: *const Renderer.CommandBuffer,
     draw_count_max: u32,
 ) RecordedQuadPass {
-    assert(image_view != .null);
     assert(extent.width > 0);
     assert(extent.height > 0);
     assert(frame_index < TextureTable.frames_in_flight_max);
@@ -2235,27 +2340,6 @@ fn recordQuadPass(
     const extent_height_u16: u16 = @intCast(extent.height);
     const frame_quads = quad_buffer.mappedSlice(GpuQuad, draw_count_max);
     const string_bytes = frontend_commands.string_bytes[0..frontend_commands.string_bytes_used];
-
-    const color_attachments = [_]vk.RenderingAttachmentInfo{.{
-        .image_view = image_view,
-        .image_layout = .color_attachment_optimal,
-        .resolve_mode = .{},
-        .resolve_image_view = .null,
-        .resolve_image_layout = .undefined,
-        .load_op = load_op,
-        .store_op = .store,
-        .clear_value = .{ .color = .{ .float_32 = clear_color_linear } },
-    }};
-    vk_device.cmdBeginRendering(command_buffer, &.{
-        .render_area = .{
-            .offset = .{ .x = 0, .y = 0 },
-            .extent = extent,
-        },
-        .layer_count = 1,
-        .view_mask = 0,
-        .color_attachment_count = color_attachments.len,
-        .p_color_attachments = &color_attachments,
-    });
 
     // Keep the Vulkan viewport full-screen; `CommandBuffer.screenFromWorld` outputs full-target
     // pixel coordinates and `set_view` clips each view via dynamic scissor rectangles.
@@ -2340,7 +2424,6 @@ fn recordQuadPass(
     }
 
     batch.flush();
-    vk_device.cmdEndRendering(command_buffer);
     return .{
         .stats = batch.stats,
         .dropped_quad_count = batch.dropped_quad_count,
@@ -2392,20 +2475,38 @@ fn recordQuadCommands(
         .p_image_memory_barriers = &to_color_barriers,
     });
 
-    const quad_result = recordQuadPass(
+    const color_attachments = [_]vk.RenderingAttachmentInfo{.{
+        .image_view = image_view,
+        .image_layout = .color_attachment_optimal,
+        .resolve_mode = .{},
+        .resolve_image_view = .null,
+        .resolve_image_layout = .undefined,
+        .load_op = .clear,
+        .store_op = .store,
+        .clear_value = .{ .color = .{ .float_32 = clear_color } },
+    }};
+    vk_device.cmdBeginRendering(command_buffer, &.{
+        .render_area = .{
+            .offset = .{ .x = 0, .y = 0 },
+            .extent = extent,
+        },
+        .layer_count = 1,
+        .view_mask = 0,
+        .color_attachment_count = color_attachments.len,
+        .p_color_attachments = &color_attachments,
+    });
+    const quad_result = recordQuadDraws(
         vk_device,
         command_buffer,
-        image_view,
         extent,
         frame_index,
-        .clear,
-        clear_color,
         quad_pipeline,
         quad_buffer,
         quad_resources,
         frontend_commands,
         draw_count_max,
     );
+    vk_device.cmdEndRendering(command_buffer);
 
     // Flush color attachment writes before transitioning to `present_src_khr`; the semaphore
     // signaled at `.all_commands` makes the layout transition visible to the presentation engine.
@@ -2467,7 +2568,7 @@ fn recordScene3DCommands(
         (commands_3d.debug_view == .lit or commands_3d.debug_view == .gi_irradiance);
     const offscreen_query_count: u32 = if (gi_active) 8 else 5;
     const present_first_query: u32 = offscreen_query_count;
-    const present_query_count: u32 = 3;
+    const present_query_count: u32 = 2;
     assert(present_first_query + present_query_count <= FrameSync.timestamp_query_count_max);
 
     // --- Submit 0 (offscreen): Shadow, MRT Mesh, Hi-Z, Radiance Cascades GI, and Bloom ---
@@ -2561,7 +2662,7 @@ fn recordScene3DCommands(
         offscreen_query_count - 1,
     );
 
-    // --- Submit 1 (swapchain): ToneMap, 2D HUD overlay, and present transition ---
+    // --- Submit 1 (swapchain): Single merged ToneMap + 2D HUD render pass and present ---
     try beginTimedCommandBuffer(
         vk_device,
         present_command_buffer,
@@ -2570,11 +2671,46 @@ fn recordScene3DCommands(
         present_query_count,
     );
 
-    pipeline_3d.post_process.recordToneMapPass(
+    const swapchain_to_color = [_]vk.ImageMemoryBarrier2{makeColorImageBarrier(image, .{
+        .source_stage_mask = .{ .color_attachment_output = true },
+        .source_access_mask = .{},
+        .target_stage_mask = .{ .color_attachment_output = true },
+        .target_access_mask = .{ .color_attachment_write = true },
+        .old_layout = .undefined,
+        .new_layout = .color_attachment_optimal,
+    })};
+    vk_device.cmdPipelineBarrier2(present_command_buffer, &.{
+        .image_memory_barrier_count = swapchain_to_color.len,
+        .p_image_memory_barriers = &swapchain_to_color,
+    });
+
+    // Fullscreen tone-map overwrites every pixel, so `.dont_care` skips an unnecessary clear;
+    // drawing any 2D HUD overlay in the same render pass relies on Vulkan rasterization order to
+    // blend directly against on-chip tile memory without a barrier or second render encoder.
+    const swapchain_attachments = [_]vk.RenderingAttachmentInfo{.{
+        .image_view = image_view,
+        .image_layout = .color_attachment_optimal,
+        .resolve_mode = .{},
+        .resolve_image_view = .null,
+        .resolve_image_layout = .undefined,
+        .load_op = .dont_care,
+        .store_op = .store,
+        .clear_value = .{ .color = .{ .float_32 = .{ 0.0, 0.0, 0.0, 1.0 } } },
+    }};
+    vk_device.cmdBeginRendering(present_command_buffer, &.{
+        .render_area = .{
+            .offset = .{ .x = 0, .y = 0 },
+            .extent = extent,
+        },
+        .layer_count = 1,
+        .view_mask = 0,
+        .color_attachment_count = swapchain_attachments.len,
+        .p_color_attachments = &swapchain_attachments,
+    });
+
+    pipeline_3d.post_process.recordToneMapDraw(
         device,
         present_command_buffer,
-        image,
-        image_view,
         extent,
         environment.post_process,
         bloom_enabled,
@@ -2591,38 +2727,14 @@ fn recordScene3DCommands(
             .albedo_ao_view = pipeline_3d.scene.albedo_ao_image.view,
         },
     );
-    writeTimestamp(
-        vk_device,
-        present_command_buffer,
-        timestamp_query_pool,
-        present_first_query + 1,
-    );
 
     var overlay_result: RecordedQuadPass = .{};
     if (commands_3d.hasOverlay2DDraws()) {
-        // Make tone-mapped color writes visible before the 2D HUD pass loads and blends on top.
-        const overlay_barriers = [_]vk.MemoryBarrier2{.{
-            .src_stage_mask = .{ .color_attachment_output = true },
-            .src_access_mask = .{ .color_attachment_write = true },
-            .dst_stage_mask = .{ .color_attachment_output = true },
-            .dst_access_mask = .{
-                .color_attachment_read = true,
-                .color_attachment_write = true,
-            },
-        }};
-        vk_device.cmdPipelineBarrier2(present_command_buffer, &.{
-            .memory_barrier_count = overlay_barriers.len,
-            .p_memory_barriers = &overlay_barriers,
-        });
-
-        overlay_result = recordQuadPass(
+        overlay_result = recordQuadDraws(
             vk_device,
             present_command_buffer,
-            image_view,
             extent,
             frame_index,
-            .load,
-            .{ 0.0, 0.0, 0.0, 1.0 },
             quad_pipeline,
             quad_buffer,
             quad_resources,
@@ -2630,6 +2742,8 @@ fn recordScene3DCommands(
             draw_count_max,
         );
     }
+
+    vk_device.cmdEndRendering(present_command_buffer);
 
     const to_present_barriers = [_]vk.ImageMemoryBarrier2{makeColorImageBarrier(image, .{
         .source_stage_mask = .{ .color_attachment_output = true },
@@ -2648,7 +2762,7 @@ fn recordScene3DCommands(
         vk_device,
         present_command_buffer,
         timestamp_query_pool,
-        present_first_query + 2,
+        present_first_query + 1,
     );
     return .{
         .stats = overlay_result.stats,
@@ -2669,7 +2783,7 @@ const FrameSync = struct {
     quad_buffer: HostBuffer,
 
     const count_max: u32 = 2;
-    const timestamp_query_count_max: u32 = 11;
+    const timestamp_query_count_max: u32 = 10;
 
     const TimestampMode = enum {
         none,
@@ -2681,8 +2795,8 @@ const FrameSync = struct {
             return switch (self) {
                 .none => 0,
                 .two_d => 2,
-                .three_d_without_gi => 8,
-                .three_d_with_gi => 11,
+                .three_d_without_gi => 7,
+                .three_d_with_gi => 10,
             };
         }
     };

@@ -5,6 +5,7 @@ const vk = @import("vulkan");
 
 const Renderer = @import("../renderer.zig");
 const Vertex3D = Renderer.Vertex3D;
+const SkinnedVertex3D = Renderer.SkinnedVertex3D;
 const ShadowResolution = Renderer.ShadowResolution;
 const Shadow3D = Renderer.Shadow3D;
 const math = @import("../math.zig");
@@ -43,6 +44,23 @@ pub const ResizeError =
 pub const LightFrustum = struct {
     view_projection: Mat4,
     texel_world_size: f32,
+};
+
+pub const DrawBatch = struct {
+    vertex_buffer: *const DeviceBuffer,
+    index_buffer: *const DeviceBuffer,
+    indirect_buffer: *const HostBuffer,
+    indirect_offset_bytes: vk.DeviceSize,
+    commands: []const vk.DrawIndexedIndirectCommand,
+};
+
+pub const PassInputs = struct {
+    uniform_buffer: *const HostBuffer,
+    instance_buffer: *const HostBuffer,
+    skinned_instance_buffer: *const HostBuffer,
+    joint_buffer: *const HostBuffer,
+    static_batch: DrawBatch,
+    skinned_batch: DrawBatch,
 };
 
 const shadow_shader_bytes align(@alignOf(u32)) = @embedFile("shadow_shader").*;
@@ -105,7 +123,8 @@ const ShadowSampler = struct {
 const ShadowPipeline = struct {
     descriptor_set_layout: vk.DescriptorSetLayout = .null,
     layout: vk.PipelineLayout = .null,
-    handle: vk.Pipeline = .null,
+    static_handle: vk.Pipeline = .null,
+    skinned_handle: vk.Pipeline = .null,
 
     const InitError =
         vk.DeviceWrapper.CreateShaderModuleError ||
@@ -139,6 +158,18 @@ const ShadowPipeline = struct {
                 .descriptor_count = 1,
                 .stage_flags = .{ .vertex = true },
             },
+            .{
+                .binding = 2,
+                .descriptor_type = .storage_buffer,
+                .descriptor_count = 1,
+                .stage_flags = .{ .vertex = true },
+            },
+            .{
+                .binding = 3,
+                .descriptor_type = .storage_buffer,
+                .descriptor_count = 1,
+                .stage_flags = .{ .vertex = true },
+            },
         };
         const descriptor_set_layout = try vk_device.createDescriptorSetLayout(logical_device, &.{
             .flags = .{ .push_descriptor = true },
@@ -159,30 +190,69 @@ const ShadowPipeline = struct {
         assert(layout != .null);
 
         // Depth-only pass: vertex stage only, no color attachments.
-        const shader_stages = [_]vk.PipelineShaderStageCreateInfo{.{
+        const static_shader_stages = [_]vk.PipelineShaderStageCreateInfo{.{
             .stage = .{ .vertex = true },
             .module = shader_module,
-            .p_name = "vertexMain",
+            .p_name = "vertexMainStatic",
+        }};
+        const skinned_shader_stages = [_]vk.PipelineShaderStageCreateInfo{.{
+            .stage = .{ .vertex = true },
+            .module = shader_module,
+            .p_name = "vertexMainSkinned",
         }};
 
-        // Reuse the shared `Vertex3D` buffer and fetch only `position` (location 0).
-        const vertex_bindings = [_]vk.VertexInputBindingDescription{.{
+        // Rigid meshes fetch only `position` (location 0) from `Vertex3D`.
+        const static_vertex_bindings = [_]vk.VertexInputBindingDescription{.{
             .binding = 0,
             .stride = @sizeOf(Vertex3D),
             .input_rate = .vertex,
         }};
-        const vertex_attributes = [_]vk.VertexInputAttributeDescription{.{
+        const static_vertex_attributes = [_]vk.VertexInputAttributeDescription{.{
             .location = 0,
             .binding = 0,
             .format = .r32g32b32_sfloat,
             .offset = @offsetOf(Vertex3D, "position"),
         }};
-        const vertex_input_state = vk.PipelineVertexInputStateCreateInfo{
-            .vertex_binding_description_count = vertex_bindings.len,
-            .p_vertex_binding_descriptions = &vertex_bindings,
-            .vertex_attribute_description_count = vertex_attributes.len,
-            .p_vertex_attribute_descriptions = &vertex_attributes,
+        const static_vertex_input_state = vk.PipelineVertexInputStateCreateInfo{
+            .vertex_binding_description_count = static_vertex_bindings.len,
+            .p_vertex_binding_descriptions = &static_vertex_bindings,
+            .vertex_attribute_description_count = static_vertex_attributes.len,
+            .p_vertex_attribute_descriptions = &static_vertex_attributes,
         };
+
+        // Skinned meshes fetch `position`, `joints`, and `weights` from `SkinnedVertex3D`.
+        const skinned_vertex_bindings = [_]vk.VertexInputBindingDescription{.{
+            .binding = 0,
+            .stride = @sizeOf(SkinnedVertex3D),
+            .input_rate = .vertex,
+        }};
+        const skinned_vertex_attributes = [_]vk.VertexInputAttributeDescription{
+            .{
+                .location = 0,
+                .binding = 0,
+                .format = .r32g32b32_sfloat,
+                .offset = @offsetOf(SkinnedVertex3D, "position"),
+            },
+            .{
+                .location = 4,
+                .binding = 0,
+                .format = .r16g16b16a16_uint,
+                .offset = @offsetOf(SkinnedVertex3D, "joints"),
+            },
+            .{
+                .location = 5,
+                .binding = 0,
+                .format = .r16g16b16a16_unorm,
+                .offset = @offsetOf(SkinnedVertex3D, "weights"),
+            },
+        };
+        const skinned_vertex_input_state = vk.PipelineVertexInputStateCreateInfo{
+            .vertex_binding_description_count = skinned_vertex_bindings.len,
+            .p_vertex_binding_descriptions = &skinned_vertex_bindings,
+            .vertex_attribute_description_count = skinned_vertex_attributes.len,
+            .p_vertex_attribute_descriptions = &skinned_vertex_attributes,
+        };
+
         const input_assembly_state = vk.PipelineInputAssemblyStateCreateInfo{
             .topology = .triangle_list,
             .primitive_restart_enable = .false,
@@ -247,25 +317,50 @@ const ShadowPipeline = struct {
             .stencil_attachment_format = .undefined,
         };
 
-        const create_infos = [_]vk.GraphicsPipelineCreateInfo{.{
-            .p_next = &rendering_info,
-            .stage_count = shader_stages.len,
-            .p_stages = &shader_stages,
-            .p_vertex_input_state = &vertex_input_state,
-            .p_input_assembly_state = &input_assembly_state,
-            .p_viewport_state = &viewport_state,
-            .p_rasterization_state = &rasterization_state,
-            .p_multisample_state = &multisample_state,
-            .p_depth_stencil_state = &depth_stencil_state,
-            .p_color_blend_state = null,
-            .p_dynamic_state = &dynamic_state,
-            .layout = layout,
-            .render_pass = .null,
-            .subpass = 0,
-            .base_pipeline_handle = .null,
-            .base_pipeline_index = -1,
-        }};
-        var pipelines = [_]vk.Pipeline{.null};
+        const create_infos = [_]vk.GraphicsPipelineCreateInfo{
+            .{
+                .p_next = &rendering_info,
+                .stage_count = static_shader_stages.len,
+                .p_stages = &static_shader_stages,
+                .p_vertex_input_state = &static_vertex_input_state,
+                .p_input_assembly_state = &input_assembly_state,
+                .p_viewport_state = &viewport_state,
+                .p_rasterization_state = &rasterization_state,
+                .p_multisample_state = &multisample_state,
+                .p_depth_stencil_state = &depth_stencil_state,
+                .p_color_blend_state = null,
+                .p_dynamic_state = &dynamic_state,
+                .layout = layout,
+                .render_pass = .null,
+                .subpass = 0,
+                .base_pipeline_handle = .null,
+                .base_pipeline_index = -1,
+            },
+            .{
+                .p_next = &rendering_info,
+                .stage_count = skinned_shader_stages.len,
+                .p_stages = &skinned_shader_stages,
+                .p_vertex_input_state = &skinned_vertex_input_state,
+                .p_input_assembly_state = &input_assembly_state,
+                .p_viewport_state = &viewport_state,
+                .p_rasterization_state = &rasterization_state,
+                .p_multisample_state = &multisample_state,
+                .p_depth_stencil_state = &depth_stencil_state,
+                .p_color_blend_state = null,
+                .p_dynamic_state = &dynamic_state,
+                .layout = layout,
+                .render_pass = .null,
+                .subpass = 0,
+                .base_pipeline_handle = .null,
+                .base_pipeline_index = -1,
+            },
+        };
+        var pipelines = [_]vk.Pipeline{ .null, .null };
+        errdefer {
+            for (pipelines) |handle| {
+                if (handle != .null) vk_device.destroyPipeline(logical_device, handle, null);
+            }
+        }
         const result = try vk_device.createGraphicsPipelines(
             logical_device,
             .null,
@@ -275,27 +370,32 @@ const ShadowPipeline = struct {
         );
         assert(result == .success);
         assert(pipelines[0] != .null);
+        assert(pipelines[1] != .null);
 
         return .{
             .descriptor_set_layout = descriptor_set_layout,
             .layout = layout,
-            .handle = pipelines[0],
+            .static_handle = pipelines[0],
+            .skinned_handle = pipelines[1],
         };
     }
 
     fn deinit(self: *ShadowPipeline, device: *const Device) void {
-        assert(self.handle != .null);
+        assert(self.static_handle != .null);
+        assert(self.skinned_handle != .null);
         assert(self.layout != .null);
         assert(self.descriptor_set_layout != .null);
 
         const vk_device = device.vk_device;
         const logical_device = device.logical_device;
-        vk_device.destroyPipeline(logical_device, self.handle, null);
+        vk_device.destroyPipeline(logical_device, self.skinned_handle, null);
+        vk_device.destroyPipeline(logical_device, self.static_handle, null);
         vk_device.destroyPipelineLayout(logical_device, self.layout, null);
         vk_device.destroyDescriptorSetLayout(logical_device, self.descriptor_set_layout, null);
         self.* = .{};
 
-        assert(self.handle == .null);
+        assert(self.static_handle == .null);
+        assert(self.skinned_handle == .null);
         assert(self.layout == .null);
         assert(self.descriptor_set_layout == .null);
     }
@@ -329,7 +429,8 @@ pub fn init(device: *const Device) InitError!Self {
 pub fn deinit(self: *Self, device: *const Device) void {
     assert(self.depth_image.image != .null);
     assert(self.sampler.handle != .null);
-    assert(self.pipeline.handle != .null);
+    assert(self.pipeline.static_handle != .null);
+    assert(self.pipeline.skinned_handle != .null);
 
     self.pipeline.deinit(device);
     self.sampler.deinit(device);
@@ -416,37 +517,29 @@ pub fn matchesResolution(self: *const Self, resolution: ShadowResolution) bool {
         self.depth_image.height == expected_resolution;
 }
 
-/// Records the depth-only shadow pass (or transitions the current target when disabled) and
-/// leaves `self.depth_image` in `.shader_read_only_optimal`. Returns the number of Vulkan draw
-/// calls issued (`1` under multi-draw indirect, or `commands.len` under fallback).
+/// Records the depth-only shadow pass for both rigid and skinned shadow casters (or transitions
+/// the current target when disabled) and leaves `self.depth_image` in `.shader_read_only_optimal`.
+/// Returns the total Vulkan draw calls issued (`0..2` under multi-draw indirect).
 pub fn recordShadowPass(
     self: *const Self,
     device: *const Device,
     command_buffer: vk.CommandBuffer,
-    vertex_buffer: *const DeviceBuffer,
-    index_buffer: *const DeviceBuffer,
-    instance_buffer: *const HostBuffer,
-    uniform_buffer: *const HostBuffer,
-    indirect_buffer: *const HostBuffer,
-    indirect_offset_bytes: vk.DeviceSize,
-    commands: []const vk.DrawIndexedIndirectCommand,
+    inputs: PassInputs,
     shadow: Shadow3D,
 ) u32 {
     assert(self.depth_image.image != .null);
     assert(self.depth_image.view != .null);
-    assert(self.pipeline.handle != .null);
+    assert(self.pipeline.static_handle != .null);
+    assert(self.pipeline.skinned_handle != .null);
     assert(self.active_resolution > 0);
     assert(self.depth_image.width == self.active_resolution);
     assert(self.depth_image.height == self.active_resolution);
-    assert(vertex_buffer.handle != .null);
-    assert(index_buffer.handle != .null);
-    assert(instance_buffer.handle != .null);
-    assert(uniform_buffer.handle != .null);
-    assert(indirect_buffer.handle != .null);
-    assert(indirect_offset_bytes <= indirect_buffer.size_bytes);
-    const commands_size_bytes: vk.DeviceSize =
-        @as(vk.DeviceSize, commands.len) * @sizeOf(vk.DrawIndexedIndirectCommand);
-    assert(commands_size_bytes <= indirect_buffer.size_bytes - indirect_offset_bytes);
+    assert(inputs.uniform_buffer.handle != .null);
+    assert(inputs.instance_buffer.handle != .null);
+    assert(inputs.skinned_instance_buffer.handle != .null);
+    assert(inputs.joint_buffer.handle != .null);
+    assertBatchValid(inputs.static_batch);
+    assertBatchValid(inputs.skinned_batch);
 
     const vk_device = device.vk_device;
 
@@ -526,7 +619,9 @@ pub fn recordShadowPass(
     });
 
     var draw_call_count: u32 = 0;
-    if (commands.len > 0) {
+    const has_any_draws = inputs.static_batch.commands.len > 0 or
+        inputs.skinned_batch.commands.len > 0;
+    if (has_any_draws) {
         const viewport = vk.Viewport{
             .x = 0.0,
             .y = 0.0,
@@ -539,7 +634,6 @@ pub fn recordShadowPass(
             .offset = .{ .x = 0, .y = 0 },
             .extent = shadow_extent,
         };
-        vk_device.cmdBindPipeline(command_buffer, .graphics, self.pipeline.handle);
         vk_device.cmdSetViewport(command_buffer, 0, &.{viewport});
         vk_device.cmdSetScissor(command_buffer, 0, &.{scissor});
         vk_device.cmdSetDepthBias(
@@ -550,14 +644,24 @@ pub fn recordShadowPass(
         );
 
         const instance_buffer_infos = [_]vk.DescriptorBufferInfo{.{
-            .buffer = instance_buffer.handle,
+            .buffer = inputs.instance_buffer.handle,
             .offset = 0,
-            .range = instance_buffer.size_bytes,
+            .range = inputs.instance_buffer.size_bytes,
         }};
         const uniform_buffer_infos = [_]vk.DescriptorBufferInfo{.{
-            .buffer = uniform_buffer.handle,
+            .buffer = inputs.uniform_buffer.handle,
             .offset = 0,
-            .range = uniform_buffer.size_bytes,
+            .range = inputs.uniform_buffer.size_bytes,
+        }};
+        const skinned_instance_buffer_infos = [_]vk.DescriptorBufferInfo{.{
+            .buffer = inputs.skinned_instance_buffer.handle,
+            .offset = 0,
+            .range = inputs.skinned_instance_buffer.size_bytes,
+        }};
+        const joint_buffer_infos = [_]vk.DescriptorBufferInfo{.{
+            .buffer = inputs.joint_buffer.handle,
+            .offset = 0,
+            .range = inputs.joint_buffer.size_bytes,
         }};
         vk_device.cmdPushDescriptorSet(command_buffer, .graphics, self.pipeline.layout, 0, &.{
             .{
@@ -576,37 +680,39 @@ pub fn recordShadowPass(
                 .descriptor_type = .uniform_buffer,
                 .p_buffer_info = &uniform_buffer_infos,
             },
+            .{
+                .dst_set = .null,
+                .dst_binding = 2,
+                .dst_array_element = 0,
+                .descriptor_count = 1,
+                .descriptor_type = .storage_buffer,
+                .p_buffer_info = &skinned_instance_buffer_infos,
+            },
+            .{
+                .dst_set = .null,
+                .dst_binding = 3,
+                .dst_array_element = 0,
+                .descriptor_count = 1,
+                .descriptor_type = .storage_buffer,
+                .p_buffer_info = &joint_buffer_infos,
+            },
         });
 
-        vk_device.cmdBindVertexBuffers(command_buffer, 0, &.{vertex_buffer.handle}, &.{0});
-        vk_device.cmdBindIndexBuffer(command_buffer, index_buffer.handle, 0, .uint32);
-
-        const can_multi_draw = device.selected_device.supports_multi_draw_indirect and
-            commands.len <= device.selected_device.max_draw_indirect_count;
-        if (can_multi_draw) {
-            vk_device.cmdDrawIndexedIndirect(
+        if (inputs.static_batch.commands.len > 0) {
+            draw_call_count += recordShadowBatch(
+                device,
                 command_buffer,
-                indirect_buffer.handle,
-                indirect_offset_bytes,
-                @intCast(commands.len),
-                @sizeOf(vk.DrawIndexedIndirectCommand),
+                self.pipeline.static_handle,
+                inputs.static_batch,
             );
-            draw_call_count = 1;
-        } else {
-            for (commands) |command| {
-                assert(command.index_count > 0);
-                assert(command.instance_count > 0);
-                assert(command.vertex_offset >= 0);
-                vk_device.cmdDrawIndexed(
-                    command_buffer,
-                    command.index_count,
-                    command.instance_count,
-                    command.first_index,
-                    command.vertex_offset,
-                    command.first_instance,
-                );
-            }
-            draw_call_count = @intCast(commands.len);
+        }
+        if (inputs.skinned_batch.commands.len > 0) {
+            draw_call_count += recordShadowBatch(
+                device,
+                command_buffer,
+                self.pipeline.skinned_handle,
+                inputs.skinned_batch,
+            );
         }
     }
 
@@ -631,6 +737,59 @@ pub fn recordShadowPass(
     });
 
     return draw_call_count;
+}
+
+fn assertBatchValid(batch: DrawBatch) void {
+    assert(batch.vertex_buffer.handle != .null);
+    assert(batch.index_buffer.handle != .null);
+    assert(batch.indirect_buffer.handle != .null);
+    assert(batch.indirect_offset_bytes <= batch.indirect_buffer.size_bytes);
+    const commands_size_bytes: vk.DeviceSize =
+        @as(vk.DeviceSize, batch.commands.len) * @sizeOf(vk.DrawIndexedIndirectCommand);
+    assert(commands_size_bytes <= batch.indirect_buffer.size_bytes - batch.indirect_offset_bytes);
+}
+
+fn recordShadowBatch(
+    device: *const Device,
+    command_buffer: vk.CommandBuffer,
+    pipeline: vk.Pipeline,
+    batch: DrawBatch,
+) u32 {
+    assert(pipeline != .null);
+    assert(batch.commands.len > 0);
+
+    const vk_device = device.vk_device;
+    vk_device.cmdBindPipeline(command_buffer, .graphics, pipeline);
+    vk_device.cmdBindVertexBuffers(command_buffer, 0, &.{batch.vertex_buffer.handle}, &.{0});
+    vk_device.cmdBindIndexBuffer(command_buffer, batch.index_buffer.handle, 0, .uint32);
+
+    const can_multi_draw = device.selected_device.supports_multi_draw_indirect and
+        batch.commands.len <= device.selected_device.max_draw_indirect_count;
+    if (can_multi_draw) {
+        vk_device.cmdDrawIndexedIndirect(
+            command_buffer,
+            batch.indirect_buffer.handle,
+            batch.indirect_offset_bytes,
+            @intCast(batch.commands.len),
+            @sizeOf(vk.DrawIndexedIndirectCommand),
+        );
+        return 1;
+    }
+
+    for (batch.commands) |command| {
+        assert(command.index_count > 0);
+        assert(command.instance_count > 0);
+        assert(command.vertex_offset >= 0);
+        vk_device.cmdDrawIndexed(
+            command_buffer,
+            command.index_count,
+            command.instance_count,
+            command.first_index,
+            command.vertex_offset,
+            command.first_instance,
+        );
+    }
+    return @intCast(batch.commands.len);
 }
 
 fn createShadowImage(device: *const Device, resolution: u32) GPUImage.InitError!GPUImage {

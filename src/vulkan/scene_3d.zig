@@ -26,18 +26,25 @@ const BrdfLut = @import("brdf_lut.zig");
 const ShadowMap = @import("shadow_map.zig");
 
 const Vertex3D = Renderer.Vertex3D;
+const SkinnedVertex3D = Renderer.SkinnedVertex3D;
 const MeshHandle = Renderer.MeshHandle;
+const SkinnedMeshHandle = Renderer.SkinnedMeshHandle;
 const TextureSRGB = Renderer.TextureSRGB;
 const TextureLinear = Renderer.TextureLinear;
 const ModelHandle = Renderer.ModelHandle;
+const SkinnedModelHandle = Renderer.SkinnedModelHandle;
+const SkinPoseSpan = Renderer.SkinPoseSpan;
 const Material = Renderer.Material;
 const View3D = Renderer.View3D;
 const Lighting3D = Renderer.Lighting3D;
 const Shadow3D = Renderer.Shadow3D;
 const GLBLoadOptions = Renderer.GLBLoadOptions;
+const SkinnedGLBLoadOptions = Renderer.SkinnedGLBLoadOptions;
 const DrawStats3D = Renderer.DrawStats3D;
 const DrawCommand3D = Renderer.DrawCommand3D;
+const SkinnedDrawCommand3D = Renderer.SkinnedDrawCommand3D;
 const CommandBuffer3D = Renderer.CommandBuffer3D;
+const skin_joint_count_max = Renderer.skin_joint_count_max;
 pub const Config = Renderer.Scene3DConfig;
 
 const Self = @This();
@@ -68,6 +75,13 @@ const unassigned_material_slot: u32 = std.math.maxInt(u32);
 const GPUInstance = extern struct {
     transform: Transform,
     material_index: u32,
+};
+
+// Scalar-layout match for `struct GPUSkinnedInstance` in `mesh.slang` and `shadow.slang`.
+const GPUSkinnedInstance = extern struct {
+    transform: Transform,
+    material_index: u32,
+    skin_offset: u32,
 };
 
 // Scalar-layout match for `struct GPUMaterial` in `assets/shaders/mesh.slang`.
@@ -118,6 +132,17 @@ const MeshRange = struct {
     first_index: u32,
     index_count: u32,
     vertex_offset: i32,
+    bounds: LocalBounds = .{},
+};
+
+const SkinnedMeshRange = struct {
+    first_index: u32,
+    index_count: u32,
+    vertex_offset: i32,
+    required_joint_count: u16,
+    /// Offset in GPU `joint_buffer` used for `.bind_pose` and release fallbacks: `0` (shared
+    /// identity block) for `createSkinnedMesh`, or the model's static rest-pose palette for GLB.
+    rest_skin_offset: u32 = 0,
     bounds: LocalBounds = .{},
 };
 
@@ -248,6 +273,17 @@ const ModelRecord = struct {
     bounds: AABB3,
 };
 
+const SkinnedModelPrimitive = struct {
+    mesh: SkinnedMeshHandle,
+    material: Material,
+};
+
+const SkinnedModelRecord = struct {
+    first_primitive: u32,
+    joint_count: u16,
+    bounds: AABB3,
+};
+
 const GLBTextureKey = struct {
     primary_image_index: ?u32,
     /// Non-null only for CPU-packed ORM textures combining separate metallic-roughness/occlusion.
@@ -258,19 +294,28 @@ const GLBTextureKey = struct {
 
 const FrameBuffers = struct {
     instance_buffer: HostBuffer = .{},
+    skinned_instance_buffer: HostBuffer = .{},
     material_buffer: HostBuffer = .{},
     indirect_buffer: HostBuffer = .{},
+    skinned_indirect_buffer: HostBuffer = .{},
+    joint_buffer: HostBuffer = .{},
     uniform_buffer: HostBuffer = .{},
 
     fn init(
         device: *const Device,
         instance_capacity: u32,
+        skinned_instance_capacity: u32,
         material_capacity_total: u32,
         mesh_capacity: u32,
+        skinned_mesh_capacity: u32,
+        joint_buffer_matrix_capacity: u32,
     ) HostBuffer.InitError!FrameBuffers {
         assert(instance_capacity > 0);
+        assert(skinned_instance_capacity > 0);
         assert(material_capacity_total >= 2);
         assert(mesh_capacity > 0);
+        assert(skinned_mesh_capacity > 0);
+        assert(joint_buffer_matrix_capacity > skin_joint_count_max);
 
         const instance_size_bytes: vk.DeviceSize =
             @as(vk.DeviceSize, instance_capacity) * @sizeOf(GPUInstance);
@@ -281,6 +326,16 @@ const FrameBuffers = struct {
             .prefer_device_local,
         );
         errdefer instance_buffer.deinit(device);
+
+        const skinned_instance_size_bytes: vk.DeviceSize =
+            @as(vk.DeviceSize, skinned_instance_capacity) * @sizeOf(GPUSkinnedInstance);
+        var skinned_instance_buffer = try HostBuffer.init(
+            device,
+            skinned_instance_size_bytes,
+            .{ .storage_buffer = true },
+            .prefer_device_local,
+        );
+        errdefer skinned_instance_buffer.deinit(device);
 
         const material_size_bytes: vk.DeviceSize =
             @as(vk.DeviceSize, material_capacity_total) * @sizeOf(GPUMaterial);
@@ -303,6 +358,32 @@ const FrameBuffers = struct {
         );
         errdefer indirect_buffer.deinit(device);
 
+        const skinned_indirect_size_bytes: vk.DeviceSize =
+            @as(vk.DeviceSize, skinned_mesh_capacity) * 2 * @sizeOf(vk.DrawIndexedIndirectCommand);
+        var skinned_indirect_buffer = try HostBuffer.init(
+            device,
+            skinned_indirect_size_bytes,
+            .{ .indirect_buffer = true },
+            .prefer_device_local,
+        );
+        errdefer skinned_indirect_buffer.deinit(device);
+
+        // GPU `joint_buffer` layout:
+        //   `[0..skin_joint_count_max)` shared identity block (`createSkinnedMesh`)
+        //   `[skin_joint_count_max..dynamic_end)` per-frame animated poses (`pushSkinPose`)
+        //   `[dynamic_end..joint_buffer_matrix_capacity)` static GLB rest-pose palettes.
+        // Pre-fill all slots with identity once at startup so unwritten slots never hold NaN.
+        const joint_size_bytes: vk.DeviceSize =
+            @as(vk.DeviceSize, joint_buffer_matrix_capacity) * @sizeOf(Mat4);
+        var joint_buffer = try HostBuffer.init(
+            device,
+            joint_size_bytes,
+            .{ .storage_buffer = true },
+            .prefer_device_local,
+        );
+        errdefer joint_buffer.deinit(device);
+        @memset(joint_buffer.mappedSlice(Mat4, joint_buffer_matrix_capacity), Mat4.identity);
+
         const uniform_buffer = try HostBuffer.init(
             device,
             @sizeOf(FrameUniforms),
@@ -312,21 +393,30 @@ const FrameBuffers = struct {
 
         return .{
             .instance_buffer = instance_buffer,
+            .skinned_instance_buffer = skinned_instance_buffer,
             .material_buffer = material_buffer,
             .indirect_buffer = indirect_buffer,
+            .skinned_indirect_buffer = skinned_indirect_buffer,
+            .joint_buffer = joint_buffer,
             .uniform_buffer = uniform_buffer,
         };
     }
 
     fn deinit(self: *FrameBuffers, device: *const Device) void {
         assert(self.instance_buffer.handle != .null);
+        assert(self.skinned_instance_buffer.handle != .null);
         assert(self.material_buffer.handle != .null);
         assert(self.indirect_buffer.handle != .null);
+        assert(self.skinned_indirect_buffer.handle != .null);
+        assert(self.joint_buffer.handle != .null);
         assert(self.uniform_buffer.handle != .null);
 
         self.uniform_buffer.deinit(device);
+        self.joint_buffer.deinit(device);
+        self.skinned_indirect_buffer.deinit(device);
         self.indirect_buffer.deinit(device);
         self.material_buffer.deinit(device);
+        self.skinned_instance_buffer.deinit(device);
         self.instance_buffer.deinit(device);
         self.* = .{};
     }
@@ -391,7 +481,8 @@ const MaterialSampler = struct {
 const MeshPipeline = struct {
     descriptor_set_layout: vk.DescriptorSetLayout = .null,
     layout: vk.PipelineLayout = .null,
-    handle: vk.Pipeline = .null,
+    static_handle: vk.Pipeline = .null,
+    skinned_handle: vk.Pipeline = .null,
     color_format: vk.Format = .undefined,
 
     const InitError =
@@ -468,6 +559,18 @@ const MeshPipeline = struct {
                 .descriptor_count = 1,
                 .stage_flags = .{ .fragment = true },
             },
+            .{
+                .binding = 8,
+                .descriptor_type = .storage_buffer,
+                .descriptor_count = 1,
+                .stage_flags = .{ .vertex = true },
+            },
+            .{
+                .binding = 9,
+                .descriptor_type = .storage_buffer,
+                .descriptor_count = 1,
+                .stage_flags = .{ .vertex = true },
+            },
         };
         const descriptor_set_layout = try vk_device.createDescriptorSetLayout(logical_device, &.{
             .flags = .{ .push_descriptor = true },
@@ -490,11 +593,23 @@ const MeshPipeline = struct {
         errdefer vk_device.destroyPipelineLayout(logical_device, layout, null);
         assert(layout != .null);
 
-        const shader_stages = [_]vk.PipelineShaderStageCreateInfo{
+        const static_shader_stages = [_]vk.PipelineShaderStageCreateInfo{
             .{
                 .stage = .{ .vertex = true },
                 .module = shader_module,
-                .p_name = "vertexMain",
+                .p_name = "vertexMainStatic",
+            },
+            .{
+                .stage = .{ .fragment = true },
+                .module = shader_module,
+                .p_name = "fragmentMain",
+            },
+        };
+        const skinned_shader_stages = [_]vk.PipelineShaderStageCreateInfo{
+            .{
+                .stage = .{ .vertex = true },
+                .module = shader_module,
+                .p_name = "vertexMainSkinned",
             },
             .{
                 .stage = .{ .fragment = true },
@@ -503,12 +618,12 @@ const MeshPipeline = struct {
             },
         };
 
-        const vertex_bindings = [_]vk.VertexInputBindingDescription{.{
+        const static_vertex_bindings = [_]vk.VertexInputBindingDescription{.{
             .binding = 0,
             .stride = @sizeOf(Vertex3D),
             .input_rate = .vertex,
         }};
-        const vertex_attributes = [_]vk.VertexInputAttributeDescription{
+        const static_vertex_attributes = [_]vk.VertexInputAttributeDescription{
             .{
                 .location = 0,
                 .binding = 0,
@@ -534,12 +649,63 @@ const MeshPipeline = struct {
                 .offset = @offsetOf(Vertex3D, "tangent"),
             },
         };
-        const vertex_input_state = vk.PipelineVertexInputStateCreateInfo{
-            .vertex_binding_description_count = vertex_bindings.len,
-            .p_vertex_binding_descriptions = &vertex_bindings,
-            .vertex_attribute_description_count = vertex_attributes.len,
-            .p_vertex_attribute_descriptions = &vertex_attributes,
+        const static_vertex_input_state = vk.PipelineVertexInputStateCreateInfo{
+            .vertex_binding_description_count = static_vertex_bindings.len,
+            .p_vertex_binding_descriptions = &static_vertex_bindings,
+            .vertex_attribute_description_count = static_vertex_attributes.len,
+            .p_vertex_attribute_descriptions = &static_vertex_attributes,
         };
+
+        const skinned_vertex_bindings = [_]vk.VertexInputBindingDescription{.{
+            .binding = 0,
+            .stride = @sizeOf(SkinnedVertex3D),
+            .input_rate = .vertex,
+        }};
+        const skinned_vertex_attributes = [_]vk.VertexInputAttributeDescription{
+            .{
+                .location = 0,
+                .binding = 0,
+                .format = .r32g32b32_sfloat,
+                .offset = @offsetOf(SkinnedVertex3D, "position"),
+            },
+            .{
+                .location = 1,
+                .binding = 0,
+                .format = .r32g32b32_sfloat,
+                .offset = @offsetOf(SkinnedVertex3D, "normal"),
+            },
+            .{
+                .location = 2,
+                .binding = 0,
+                .format = .r32g32_sfloat,
+                .offset = @offsetOf(SkinnedVertex3D, "uv"),
+            },
+            .{
+                .location = 3,
+                .binding = 0,
+                .format = .r32g32b32a32_sfloat,
+                .offset = @offsetOf(SkinnedVertex3D, "tangent"),
+            },
+            .{
+                .location = 4,
+                .binding = 0,
+                .format = .r16g16b16a16_uint,
+                .offset = @offsetOf(SkinnedVertex3D, "joints"),
+            },
+            .{
+                .location = 5,
+                .binding = 0,
+                .format = .r16g16b16a16_unorm,
+                .offset = @offsetOf(SkinnedVertex3D, "weights"),
+            },
+        };
+        const skinned_vertex_input_state = vk.PipelineVertexInputStateCreateInfo{
+            .vertex_binding_description_count = skinned_vertex_bindings.len,
+            .p_vertex_binding_descriptions = &skinned_vertex_bindings,
+            .vertex_attribute_description_count = skinned_vertex_attributes.len,
+            .p_vertex_attribute_descriptions = &skinned_vertex_attributes,
+        };
+
         const input_assembly_state = vk.PipelineInputAssemblyStateCreateInfo{
             .topology = .triangle_list,
             .primitive_restart_enable = .false,
@@ -549,6 +715,8 @@ const MeshPipeline = struct {
             .scissor_count = 1,
         };
         // Y-up CCW faces remain CCW in Y-down screen space because `perspectiveVulkan` flips Y.
+        // NOTE(mirrored-skinning): Negative-scale bones invert triangle winding on skinned meshes
+        // and will be back-face culled while `.back` culling is fixed (no dynamic cull mode yet).
         const rasterization_state = vk.PipelineRasterizationStateCreateInfo{
             .depth_clamp_enable = .false,
             .rasterizer_discard_enable = .false,
@@ -628,25 +796,50 @@ const MeshPipeline = struct {
             .stencil_attachment_format = .undefined,
         };
 
-        const create_infos = [_]vk.GraphicsPipelineCreateInfo{.{
-            .p_next = &rendering_info,
-            .stage_count = shader_stages.len,
-            .p_stages = &shader_stages,
-            .p_vertex_input_state = &vertex_input_state,
-            .p_input_assembly_state = &input_assembly_state,
-            .p_viewport_state = &viewport_state,
-            .p_rasterization_state = &rasterization_state,
-            .p_multisample_state = &multisample_state,
-            .p_depth_stencil_state = &depth_stencil_state,
-            .p_color_blend_state = &color_blend_state,
-            .p_dynamic_state = &dynamic_state,
-            .layout = layout,
-            .render_pass = .null,
-            .subpass = 0,
-            .base_pipeline_handle = .null,
-            .base_pipeline_index = -1,
-        }};
-        var pipelines = [_]vk.Pipeline{.null};
+        const create_infos = [_]vk.GraphicsPipelineCreateInfo{
+            .{
+                .p_next = &rendering_info,
+                .stage_count = static_shader_stages.len,
+                .p_stages = &static_shader_stages,
+                .p_vertex_input_state = &static_vertex_input_state,
+                .p_input_assembly_state = &input_assembly_state,
+                .p_viewport_state = &viewport_state,
+                .p_rasterization_state = &rasterization_state,
+                .p_multisample_state = &multisample_state,
+                .p_depth_stencil_state = &depth_stencil_state,
+                .p_color_blend_state = &color_blend_state,
+                .p_dynamic_state = &dynamic_state,
+                .layout = layout,
+                .render_pass = .null,
+                .subpass = 0,
+                .base_pipeline_handle = .null,
+                .base_pipeline_index = -1,
+            },
+            .{
+                .p_next = &rendering_info,
+                .stage_count = skinned_shader_stages.len,
+                .p_stages = &skinned_shader_stages,
+                .p_vertex_input_state = &skinned_vertex_input_state,
+                .p_input_assembly_state = &input_assembly_state,
+                .p_viewport_state = &viewport_state,
+                .p_rasterization_state = &rasterization_state,
+                .p_multisample_state = &multisample_state,
+                .p_depth_stencil_state = &depth_stencil_state,
+                .p_color_blend_state = &color_blend_state,
+                .p_dynamic_state = &dynamic_state,
+                .layout = layout,
+                .render_pass = .null,
+                .subpass = 0,
+                .base_pipeline_handle = .null,
+                .base_pipeline_index = -1,
+            },
+        };
+        var pipelines = [_]vk.Pipeline{ .null, .null };
+        errdefer {
+            for (pipelines) |handle| {
+                if (handle != .null) vk_device.destroyPipeline(logical_device, handle, null);
+            }
+        }
         const result = try vk_device.createGraphicsPipelines(
             logical_device,
             .null,
@@ -656,28 +849,33 @@ const MeshPipeline = struct {
         );
         assert(result == .success);
         assert(pipelines[0] != .null);
+        assert(pipelines[1] != .null);
 
         return .{
             .descriptor_set_layout = descriptor_set_layout,
             .layout = layout,
-            .handle = pipelines[0],
+            .static_handle = pipelines[0],
+            .skinned_handle = pipelines[1],
             .color_format = color_format,
         };
     }
 
     fn deinit(self: *MeshPipeline, device: *const Device) void {
-        assert(self.handle != .null);
+        assert(self.static_handle != .null);
+        assert(self.skinned_handle != .null);
         assert(self.layout != .null);
         assert(self.descriptor_set_layout != .null);
 
         const vk_device = device.vk_device;
         const logical_device = device.logical_device;
-        vk_device.destroyPipeline(logical_device, self.handle, null);
+        vk_device.destroyPipeline(logical_device, self.skinned_handle, null);
+        vk_device.destroyPipeline(logical_device, self.static_handle, null);
         vk_device.destroyPipelineLayout(logical_device, self.layout, null);
         vk_device.destroyDescriptorSetLayout(logical_device, self.descriptor_set_layout, null);
         self.* = .{};
 
-        assert(self.handle == .null);
+        assert(self.static_handle == .null);
+        assert(self.skinned_handle == .null);
         assert(self.layout == .null);
         assert(self.descriptor_set_layout == .null);
     }
@@ -689,6 +887,10 @@ comptime {
     assert(@sizeOf(GPUInstance) == 44);
     assert(@offsetOf(GPUInstance, "transform") == 0);
     assert(@offsetOf(GPUInstance, "material_index") == 40);
+    assert(@sizeOf(GPUSkinnedInstance) == 48);
+    assert(@offsetOf(GPUSkinnedInstance, "transform") == 0);
+    assert(@offsetOf(GPUSkinnedInstance, "material_index") == 40);
+    assert(@offsetOf(GPUSkinnedInstance, "skin_offset") == 44);
     assert(@sizeOf(GPUMaterial) == 64);
     assert(@offsetOf(GPUMaterial, "base_color") == 0);
     assert(@offsetOf(GPUMaterial, "emissive_factor") == 16);
@@ -735,6 +937,8 @@ brdf_lut: BrdfLut,
 // fixed-size GPU slabs) so small levels do not pay the peak VRAM budget of the largest level.
 vertex_buffer: DeviceBuffer,
 index_buffer: DeviceBuffer,
+skinned_vertex_buffer: DeviceBuffer,
+skinned_index_buffer: DeviceBuffer,
 frame_buffers: [frames_in_flight_max]FrameBuffers,
 
 meshes: []MeshRange,
@@ -744,13 +948,30 @@ vertex_count: u32,
 index_capacity: u32,
 index_count: u32,
 
+skinned_meshes: []SkinnedMeshRange,
+skinned_mesh_count: u32,
+skinned_vertex_capacity: u32,
+skinned_vertex_count: u32,
+skinned_index_capacity: u32,
+skinned_index_count: u32,
+
 models: []ModelRecord,
 model_primitive_counts: []u32,
 model_count: u32,
 model_primitives: []ModelPrimitive,
 model_primitive_count: u32,
 
+skinned_models: []SkinnedModelRecord,
+skinned_model_primitive_counts: []u32,
+skinned_model_count: u32,
+skinned_model_primitives: []SkinnedModelPrimitive,
+skinned_model_primitive_count: u32,
+
 instance_capacity: u32,
+skinned_instance_capacity: u32,
+joint_matrix_capacity: u32,
+rest_joint_matrix_capacity: u32,
+rest_joint_matrix_count: u32,
 material_capacity_total: u32,
 command_buffer: CommandBuffer3D,
 mesh_shadow_only_counts: []u32,
@@ -761,6 +982,14 @@ mesh_both_cursors: []u32,
 mesh_camera_only_cursors: []u32,
 instance_visibility: []InstanceVisibility,
 model_primitive_material_slots: []u32,
+skinned_mesh_shadow_only_counts: []u32,
+skinned_mesh_both_counts: []u32,
+skinned_mesh_camera_only_counts: []u32,
+skinned_mesh_shadow_only_cursors: []u32,
+skinned_mesh_both_cursors: []u32,
+skinned_mesh_camera_only_cursors: []u32,
+skinned_instance_visibility: []InstanceVisibility,
+skinned_model_primitive_material_slots: []u32,
 
 pub fn init(
     gpa: std.mem.Allocator,
@@ -778,17 +1007,42 @@ pub fn init(
         config.vertex_capacity > std.math.maxInt(i32) or
         config.index_capacity == 0 or
         config.mesh_capacity == 0 or
+        config.skinned_vertex_capacity == 0 or
+        config.skinned_vertex_capacity > std.math.maxInt(i32) or
+        config.skinned_index_capacity == 0 or
+        config.skinned_mesh_capacity == 0 or
         config.model_capacity == 0 or
         config.model_primitive_capacity == 0 or
+        config.skinned_model_capacity == 0 or
+        config.skinned_model_primitive_capacity == 0 or
         config.material_capacity < 2 or
-        config.instance_capacity == 0)
+        config.instance_capacity == 0 or
+        config.skinned_instance_capacity == 0 or
+        config.joint_matrix_capacity == 0 or
+        config.rest_joint_matrix_capacity == 0 or
+        config.skin_pose_capacity < 2)
     {
         return error.InvalidScene3DConfig;
     }
-    const material_capacity_total = std.math.add(
+    const dynamic_joint_end = std.math.add(
+        u32,
+        skin_joint_count_max,
+        config.joint_matrix_capacity,
+    ) catch return error.InvalidScene3DConfig;
+    const joint_buffer_matrix_capacity = std.math.add(
+        u32,
+        dynamic_joint_end,
+        config.rest_joint_matrix_capacity,
+    ) catch return error.InvalidScene3DConfig;
+    const rigid_material_capacity = std.math.add(
         u32,
         config.material_capacity,
         config.model_primitive_capacity,
+    ) catch return error.InvalidScene3DConfig;
+    const material_capacity_total = std.math.add(
+        u32,
+        rigid_material_capacity,
+        config.skinned_model_primitive_capacity,
     ) catch return error.InvalidScene3DConfig;
 
     var pipeline = try MeshPipeline.init(device, color_format, textures.bindless_set_layout);
@@ -871,6 +1125,24 @@ pub fn init(
     );
     errdefer index_buffer.deinit(device);
 
+    const skinned_vertex_bytes_max: vk.DeviceSize =
+        @as(vk.DeviceSize, config.skinned_vertex_capacity) * @sizeOf(SkinnedVertex3D);
+    var skinned_vertex_buffer = try DeviceBuffer.init(
+        device,
+        skinned_vertex_bytes_max,
+        .{ .transfer_dst = true, .vertex_buffer = true },
+    );
+    errdefer skinned_vertex_buffer.deinit(device);
+
+    const skinned_index_bytes_max: vk.DeviceSize =
+        @as(vk.DeviceSize, config.skinned_index_capacity) * @sizeOf(u32);
+    var skinned_index_buffer = try DeviceBuffer.init(
+        device,
+        skinned_index_bytes_max,
+        .{ .transfer_dst = true, .index_buffer = true },
+    );
+    errdefer skinned_index_buffer.deinit(device);
+
     var frame_buffers: [frames_in_flight_max]FrameBuffers = undefined;
     var frame_initialized_count: u32 = 0;
     errdefer {
@@ -884,14 +1156,23 @@ pub fn init(
         slot.* = try FrameBuffers.init(
             device,
             config.instance_capacity,
+            config.skinned_instance_capacity,
             material_capacity_total,
             config.mesh_capacity,
+            config.skinned_mesh_capacity,
+            joint_buffer_matrix_capacity,
         );
         frame_initialized_count += 1;
     }
 
     const meshes = try gpa.alloc(MeshRange, @as(usize, config.mesh_capacity));
     errdefer gpa.free(meshes);
+
+    const skinned_meshes = try gpa.alloc(
+        SkinnedMeshRange,
+        @as(usize, config.skinned_mesh_capacity),
+    );
+    errdefer gpa.free(skinned_meshes);
 
     const models = try gpa.alloc(ModelRecord, @as(usize, config.model_capacity));
     errdefer gpa.free(models);
@@ -905,11 +1186,41 @@ pub fn init(
     );
     errdefer gpa.free(model_primitives);
 
+    const skinned_models = try gpa.alloc(
+        SkinnedModelRecord,
+        @as(usize, config.skinned_model_capacity),
+    );
+    errdefer gpa.free(skinned_models);
+
+    const skinned_model_primitive_counts = try gpa.alloc(
+        u32,
+        @as(usize, config.skinned_model_capacity),
+    );
+    errdefer gpa.free(skinned_model_primitive_counts);
+
+    const skinned_model_primitives = try gpa.alloc(
+        SkinnedModelPrimitive,
+        @as(usize, config.skinned_model_primitive_capacity),
+    );
+    errdefer gpa.free(skinned_model_primitives);
+
     const draw_commands = try gpa.alloc(DrawCommand3D, @as(usize, config.instance_capacity));
     errdefer gpa.free(draw_commands);
 
+    const skinned_draw_commands = try gpa.alloc(
+        SkinnedDrawCommand3D,
+        @as(usize, config.skinned_instance_capacity),
+    );
+    errdefer gpa.free(skinned_draw_commands);
+
     const materials = try gpa.alloc(Material, @as(usize, config.material_capacity));
     errdefer gpa.free(materials);
+
+    const joint_matrices = try gpa.alloc(Mat4, @as(usize, config.joint_matrix_capacity));
+    errdefer gpa.free(joint_matrices);
+
+    const skin_poses = try gpa.alloc(SkinPoseSpan, @as(usize, config.skin_pose_capacity));
+    errdefer gpa.free(skin_poses);
 
     const mesh_shadow_only_counts = try gpa.alloc(u32, @as(usize, config.mesh_capacity));
     errdefer gpa.free(mesh_shadow_only_counts);
@@ -941,14 +1252,67 @@ pub fn init(
     );
     errdefer gpa.free(model_primitive_material_slots);
 
+    const skinned_mesh_shadow_only_counts = try gpa.alloc(
+        u32,
+        @as(usize, config.skinned_mesh_capacity),
+    );
+    errdefer gpa.free(skinned_mesh_shadow_only_counts);
+
+    const skinned_mesh_both_counts = try gpa.alloc(
+        u32,
+        @as(usize, config.skinned_mesh_capacity),
+    );
+    errdefer gpa.free(skinned_mesh_both_counts);
+
+    const skinned_mesh_camera_only_counts = try gpa.alloc(
+        u32,
+        @as(usize, config.skinned_mesh_capacity),
+    );
+    errdefer gpa.free(skinned_mesh_camera_only_counts);
+
+    const skinned_mesh_shadow_only_cursors = try gpa.alloc(
+        u32,
+        @as(usize, config.skinned_mesh_capacity),
+    );
+    errdefer gpa.free(skinned_mesh_shadow_only_cursors);
+
+    const skinned_mesh_both_cursors = try gpa.alloc(
+        u32,
+        @as(usize, config.skinned_mesh_capacity),
+    );
+    errdefer gpa.free(skinned_mesh_both_cursors);
+
+    const skinned_mesh_camera_only_cursors = try gpa.alloc(
+        u32,
+        @as(usize, config.skinned_mesh_capacity),
+    );
+    errdefer gpa.free(skinned_mesh_camera_only_cursors);
+
+    const skinned_instance_visibility = try gpa.alloc(
+        InstanceVisibility,
+        @as(usize, config.skinned_instance_capacity),
+    );
+    errdefer gpa.free(skinned_instance_visibility);
+
+    const skinned_model_primitive_material_slots = try gpa.alloc(
+        u32,
+        @as(usize, config.skinned_model_primitive_capacity),
+    );
+    errdefer gpa.free(skinned_model_primitive_material_slots);
+
     depth_image.logSummary("3D depth buffer");
     normal_roughness_image.logSummary("3D G-Buffer normal/roughness");
     albedo_ao_image.logSummary("3D G-Buffer albedo/AO");
-    vertex_buffer.logSummary("3D vertex mega-buffer");
-    index_buffer.logSummary("3D index mega-buffer");
-    frame_buffers[0].instance_buffer.logSummary("Per-frame 3D instance SSBO");
+    vertex_buffer.logSummary("3D rigid vertex mega-buffer");
+    index_buffer.logSummary("3D rigid index mega-buffer");
+    skinned_vertex_buffer.logSummary("3D skinned vertex mega-buffer");
+    skinned_index_buffer.logSummary("3D skinned index mega-buffer");
+    frame_buffers[0].instance_buffer.logSummary("Per-frame 3D rigid instance SSBO");
+    frame_buffers[0].skinned_instance_buffer.logSummary("Per-frame 3D skinned instance SSBO");
+    frame_buffers[0].joint_buffer.logSummary("Per-frame 3D joint matrix SSBO");
     frame_buffers[0].material_buffer.logSummary("Per-frame 3D material SSBO");
-    frame_buffers[0].indirect_buffer.logSummary("Per-frame 3D indirect draw buffer");
+    frame_buffers[0].indirect_buffer.logSummary("Per-frame 3D rigid indirect buffer");
+    frame_buffers[0].skinned_indirect_buffer.logSummary("Per-frame 3D skinned indirect buffer");
     frame_buffers[0].uniform_buffer.logSummary("Per-frame 3D uniform UBO");
 
     return .{
@@ -963,6 +1327,8 @@ pub fn init(
         .brdf_lut = brdf_lut,
         .vertex_buffer = vertex_buffer,
         .index_buffer = index_buffer,
+        .skinned_vertex_buffer = skinned_vertex_buffer,
+        .skinned_index_buffer = skinned_index_buffer,
         .frame_buffers = frame_buffers,
         .meshes = meshes,
         .mesh_count = 0,
@@ -970,16 +1336,34 @@ pub fn init(
         .vertex_count = 0,
         .index_capacity = config.index_capacity,
         .index_count = 0,
+        .skinned_meshes = skinned_meshes,
+        .skinned_mesh_count = 0,
+        .skinned_vertex_capacity = config.skinned_vertex_capacity,
+        .skinned_vertex_count = 0,
+        .skinned_index_capacity = config.skinned_index_capacity,
+        .skinned_index_count = 0,
         .models = models,
         .model_primitive_counts = model_primitive_counts,
         .model_count = 0,
         .model_primitives = model_primitives,
         .model_primitive_count = 0,
+        .skinned_models = skinned_models,
+        .skinned_model_primitive_counts = skinned_model_primitive_counts,
+        .skinned_model_count = 0,
+        .skinned_model_primitives = skinned_model_primitives,
+        .skinned_model_primitive_count = 0,
         .instance_capacity = config.instance_capacity,
+        .skinned_instance_capacity = config.skinned_instance_capacity,
+        .joint_matrix_capacity = config.joint_matrix_capacity,
+        .rest_joint_matrix_capacity = config.rest_joint_matrix_capacity,
+        .rest_joint_matrix_count = 0,
         .material_capacity_total = material_capacity_total,
         .command_buffer = .{
             .draws = draw_commands,
+            .skinned_draws = skinned_draw_commands,
             .materials = materials,
+            .joint_matrices = joint_matrices,
+            .skin_poses = skin_poses,
         },
         .mesh_shadow_only_counts = mesh_shadow_only_counts,
         .mesh_both_counts = mesh_both_counts,
@@ -989,15 +1373,32 @@ pub fn init(
         .mesh_camera_only_cursors = mesh_camera_only_cursors,
         .instance_visibility = instance_visibility,
         .model_primitive_material_slots = model_primitive_material_slots,
+        .skinned_mesh_shadow_only_counts = skinned_mesh_shadow_only_counts,
+        .skinned_mesh_both_counts = skinned_mesh_both_counts,
+        .skinned_mesh_camera_only_counts = skinned_mesh_camera_only_counts,
+        .skinned_mesh_shadow_only_cursors = skinned_mesh_shadow_only_cursors,
+        .skinned_mesh_both_cursors = skinned_mesh_both_cursors,
+        .skinned_mesh_camera_only_cursors = skinned_mesh_camera_only_cursors,
+        .skinned_instance_visibility = skinned_instance_visibility,
+        .skinned_model_primitive_material_slots = skinned_model_primitive_material_slots,
     };
 }
 
 pub fn deinit(self: *Self, gpa: std.mem.Allocator, device: *const Device) void {
-    assert(self.pipeline.handle != .null);
+    assert(self.pipeline.static_handle != .null);
+    assert(self.pipeline.skinned_handle != .null);
     assert(self.depth_image.image != .null);
     assert(self.normal_roughness_image.image != .null);
     assert(self.albedo_ao_image.image != .null);
 
+    gpa.free(self.skinned_model_primitive_material_slots);
+    gpa.free(self.skinned_instance_visibility);
+    gpa.free(self.skinned_mesh_camera_only_cursors);
+    gpa.free(self.skinned_mesh_both_cursors);
+    gpa.free(self.skinned_mesh_shadow_only_cursors);
+    gpa.free(self.skinned_mesh_camera_only_counts);
+    gpa.free(self.skinned_mesh_both_counts);
+    gpa.free(self.skinned_mesh_shadow_only_counts);
     gpa.free(self.model_primitive_material_slots);
     gpa.free(self.instance_visibility);
     gpa.free(self.mesh_camera_only_cursors);
@@ -1006,11 +1407,18 @@ pub fn deinit(self: *Self, gpa: std.mem.Allocator, device: *const Device) void {
     gpa.free(self.mesh_camera_only_counts);
     gpa.free(self.mesh_both_counts);
     gpa.free(self.mesh_shadow_only_counts);
+    gpa.free(self.command_buffer.skin_poses);
+    gpa.free(self.command_buffer.joint_matrices);
     gpa.free(self.command_buffer.materials);
+    gpa.free(self.command_buffer.skinned_draws);
     gpa.free(self.command_buffer.draws);
+    gpa.free(self.skinned_model_primitives);
+    gpa.free(self.skinned_model_primitive_counts);
+    gpa.free(self.skinned_models);
     gpa.free(self.model_primitives);
     gpa.free(self.model_primitive_counts);
     gpa.free(self.models);
+    gpa.free(self.skinned_meshes);
     gpa.free(self.meshes);
 
     var frame_index: u32 = frames_in_flight_max;
@@ -1019,6 +1427,8 @@ pub fn deinit(self: *Self, gpa: std.mem.Allocator, device: *const Device) void {
         self.frame_buffers[@as(usize, frame_index)].deinit(device);
     }
 
+    self.skinned_index_buffer.deinit(device);
+    self.skinned_vertex_buffer.deinit(device);
     self.index_buffer.deinit(device);
     self.vertex_buffer.deinit(device);
     self.brdf_lut.deinit(device);
@@ -1073,12 +1483,14 @@ pub fn beginFrame(
     assert(width > 0);
     assert(height > 0);
     assert(self.model_count <= self.model_primitive_counts.len);
+    assert(self.skinned_model_count <= self.skinned_model_primitive_counts.len);
     self.command_buffer.reset(
         width,
         height,
         clear_color,
         view,
         self.model_primitive_counts[0..@as(usize, self.model_count)],
+        self.skinned_model_primitive_counts[0..@as(usize, self.skinned_model_count)],
         overlay_2d,
     );
     return &self.command_buffer;
@@ -1198,6 +1610,203 @@ pub fn createMesh(
     return @fromBackingInt(mesh_index);
 }
 
+/// Uploads skinned mesh geometry incrementally into the preallocated `DEVICE_LOCAL` skinned
+/// mega-buffers via a single staged transfer submission.
+pub fn createSkinnedMesh(
+    self: *Self,
+    device: *const Device,
+    transfer: *TransferContext,
+    vertices: []const SkinnedVertex3D,
+    indices: []const u32,
+    joint_count: u32,
+) !SkinnedMeshHandle {
+    assert(vertices.len > 0);
+    assert(indices.len > 0);
+    assert(indices.len % 3 == 0);
+    assert(joint_count > 0);
+    assert(joint_count <= skin_joint_count_max);
+
+    try validateSkinnedVertices(vertices, joint_count);
+
+    const bind_aabb = computeSkinnedBindAABB(vertices);
+    const padded_bounds = padBoundsForSkinning(bind_aabb, 1.25);
+    return self.uploadSkinnedMesh(
+        device,
+        transfer,
+        vertices,
+        indices,
+        joint_count,
+        0,
+        padded_bounds,
+    );
+}
+
+fn validateSkinnedVertices(
+    vertices: []const SkinnedVertex3D,
+    joint_count: u32,
+) error{ SkinJointIndexOutOfRange, InvalidSkinWeights }!void {
+    assert(vertices.len > 0);
+    assert(joint_count > 0);
+    assert(joint_count <= skin_joint_count_max);
+
+    for (vertices) |vertex| {
+        for (vertex.position) |component| assert(std.math.isFinite(component));
+        for (vertex.normal) |component| assert(std.math.isFinite(component));
+        for (vertex.uv) |component| assert(std.math.isFinite(component));
+        for (vertex.tangent) |component| assert(std.math.isFinite(component));
+
+        var weight_sum: u32 = 0;
+        for (vertex.joints, vertex.weights) |joint_index, weight| {
+            // Shaders load all 4 `joint_matrices[base + joint]` lanes unconditionally before
+            // multiplying by weight, so even zero-weight lanes must index `[0, joint_count)` to
+            // prevent OOB SSBO reads and `0 * NaN` corruption.
+            if (joint_index >= joint_count) {
+                return error.SkinJointIndexOutOfRange;
+            }
+            weight_sum += weight;
+        }
+        if (weight_sum != std.math.maxInt(u16)) {
+            return error.InvalidSkinWeights;
+        }
+    }
+}
+
+fn uploadSkinnedMesh(
+    self: *Self,
+    device: *const Device,
+    transfer: *TransferContext,
+    vertices: []const SkinnedVertex3D,
+    indices: []const u32,
+    joint_count: u32,
+    rest_skin_offset: u32,
+    bounds: LocalBounds,
+) !SkinnedMeshHandle {
+    assert(vertices.len > 0);
+    assert(indices.len > 0);
+    assert(indices.len % 3 == 0);
+    assert(joint_count > 0);
+    assert(joint_count <= skin_joint_count_max);
+    const rest_base: u32 = skin_joint_count_max + self.joint_matrix_capacity;
+    const joint_buffer_capacity: u32 = rest_base + self.rest_joint_matrix_capacity;
+    assert(
+        rest_skin_offset == 0 or
+            (rest_skin_offset >= rest_base and
+                rest_skin_offset + joint_count <= joint_buffer_capacity),
+    );
+    assert(self.skinned_vertex_count <= self.skinned_vertex_capacity);
+    assert(self.skinned_index_count <= self.skinned_index_capacity);
+    // Pair consumer-side check with `validateSkinnedVertices` / `packSkinnedWeights` so bad joint
+    // indices or unnormalized weights can never reach GPU vertex buffers in safety-checked builds.
+    if (std.debug.runtime_safety) {
+        for (vertices) |vertex| {
+            var weight_sum: u32 = 0;
+            for (vertex.joints, vertex.weights) |joint_index, weight| {
+                assert(joint_index < joint_count);
+                weight_sum += weight;
+            }
+            assert(weight_sum == std.math.maxInt(u16));
+        }
+    }
+
+    if (self.skinned_mesh_count >= self.skinned_meshes.len) return error.SkinnedMeshTableFull;
+    if (vertices.len > self.skinned_vertex_capacity - self.skinned_vertex_count) {
+        return error.SkinnedVertexBufferCapacityExceeded;
+    }
+    if (indices.len > self.skinned_index_capacity - self.skinned_index_count) {
+        return error.SkinnedIndexBufferCapacityExceeded;
+    }
+
+    const vertex_count: u32 = @intCast(vertices.len);
+    const index_count: u32 = @intCast(indices.len);
+    for (indices) |index| {
+        if (index >= vertex_count) return error.MeshIndexOutOfBounds;
+    }
+
+    const vertex_bytes = std.mem.sliceAsBytes(vertices);
+    const index_bytes = std.mem.sliceAsBytes(indices);
+    const vertex_size_bytes: vk.DeviceSize = @intCast(vertex_bytes.len);
+    const index_size_bytes: vk.DeviceSize = @intCast(index_bytes.len);
+    const staging_index_offset: vk.DeviceSize =
+        std.mem.alignForward(vk.DeviceSize, vertex_size_bytes, @alignOf(u32));
+    const staging_total_bytes = staging_index_offset + index_size_bytes;
+
+    var staging = try HostBuffer.init(
+        device,
+        staging_total_bytes,
+        .{ .transfer_src = true },
+        .prefer_host_local,
+    );
+    defer staging.deinit(device);
+
+    @memcpy(staging.mappedBytes(0, vertex_size_bytes), vertex_bytes);
+    @memcpy(staging.mappedBytes(staging_index_offset, index_size_bytes), index_bytes);
+
+    const target_vertex_offset_bytes: vk.DeviceSize =
+        @as(vk.DeviceSize, self.skinned_vertex_count) * @sizeOf(SkinnedVertex3D);
+    const target_index_offset_bytes: vk.DeviceSize =
+        @as(vk.DeviceSize, self.skinned_index_count) * @sizeOf(u32);
+
+    const command_buffer = try transfer.begin(device);
+    errdefer transfer.cancel();
+
+    self.skinned_vertex_buffer.recordCopyFrom(device, command_buffer, &staging, .{
+        .source_offset_bytes = 0,
+        .target_offset_bytes = target_vertex_offset_bytes,
+        .size_bytes = vertex_size_bytes,
+    });
+    self.skinned_index_buffer.recordCopyFrom(device, command_buffer, &staging, .{
+        .source_offset_bytes = staging_index_offset,
+        .target_offset_bytes = target_index_offset_bytes,
+        .size_bytes = index_size_bytes,
+    });
+
+    const buffer_barriers = [_]vk.BufferMemoryBarrier2{
+        .{
+            .src_stage_mask = .{ .copy = true },
+            .src_access_mask = .{ .transfer_write = true },
+            .dst_stage_mask = .{ .vertex_attribute_input = true },
+            .dst_access_mask = .{ .vertex_attribute_read = true },
+            .src_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
+            .dst_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
+            .buffer = self.skinned_vertex_buffer.handle,
+            .offset = target_vertex_offset_bytes,
+            .size = vertex_size_bytes,
+        },
+        .{
+            .src_stage_mask = .{ .copy = true },
+            .src_access_mask = .{ .transfer_write = true },
+            .dst_stage_mask = .{ .index_input = true },
+            .dst_access_mask = .{ .index_read = true },
+            .src_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
+            .dst_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
+            .buffer = self.skinned_index_buffer.handle,
+            .offset = target_index_offset_bytes,
+            .size = index_size_bytes,
+        },
+    };
+    device.vk_device.cmdPipelineBarrier2(command_buffer, &.{
+        .buffer_memory_barrier_count = buffer_barriers.len,
+        .p_buffer_memory_barriers = &buffer_barriers,
+    });
+
+    try transfer.submitAndWait(device);
+
+    const mesh_index = self.skinned_mesh_count;
+    self.skinned_meshes[@as(usize, mesh_index)] = .{
+        .first_index = self.skinned_index_count,
+        .index_count = index_count,
+        .vertex_offset = @intCast(self.skinned_vertex_count),
+        .required_joint_count = @intCast(joint_count),
+        .rest_skin_offset = rest_skin_offset,
+        .bounds = bounds,
+    };
+    self.skinned_vertex_count += vertex_count;
+    self.skinned_index_count += index_count;
+    self.skinned_mesh_count += 1;
+
+    return @fromBackingInt(mesh_index);
+}
+
 // @TODO(adi): Replace the arenas with an arena pool
 pub fn loadGLB(
     self: *Self,
@@ -1210,7 +1819,6 @@ pub fn loadGLB(
     options: GLBLoadOptions,
 ) !ModelHandle {
     assert(file_path.len > 0);
-    if (self.model_count >= self.models.len) return error.ModelTableFull;
 
     const file = try std.Io.Dir.cwd().openFile(io, file_path, .{});
     defer file.close(io);
@@ -1218,16 +1826,50 @@ pub fn loadGLB(
     var glb_arena = std.heap.ArenaAllocator.init(gpa);
     defer glb_arena.deinit();
 
-    var png_arena = std.heap.ArenaAllocator.init(gpa);
-    defer png_arena.deinit();
-
-    const scratch = glb_arena.allocator();
     var diagnostic: ?[]const u8 = null;
     errdefer if (diagnostic) |message| {
         std.log.err("Failed to load GLB {s}: {s}", .{ file_path, message });
     };
 
-    const document = try glb.fromFile(file, io, scratch, &diagnostic, .default);
+    const document = try glb.fromFile(file, io, glb_arena.allocator(), &diagnostic, .default);
+    return self.loadGLBDocument(
+        gpa,
+        device,
+        transfer,
+        textures,
+        &document,
+        file_path,
+        options,
+    );
+}
+
+/// Uploads rigid primitives from an already-parsed `glb.Document`. Skips skinned nodes and fails
+/// loudly with `error.SkinnedGLBRequiresSkinnedLoader` if a document contains only skinned meshes.
+pub fn loadGLBDocument(
+    self: *Self,
+    gpa: std.mem.Allocator,
+    device: *const Device,
+    transfer: *TransferContext,
+    textures: *TextureTable,
+    document: *const glb.Document,
+    label: []const u8,
+    options: GLBLoadOptions,
+) !ModelHandle {
+    assert(label.len > 0);
+    if (self.model_count >= self.models.len) return error.ModelTableFull;
+
+    var scratch_arena = std.heap.ArenaAllocator.init(gpa);
+    defer scratch_arena.deinit();
+
+    var png_arena = std.heap.ArenaAllocator.init(gpa);
+    defer png_arena.deinit();
+
+    const scratch = scratch_arena.allocator();
+    var diagnostic: ?[]const u8 = null;
+    errdefer if (diagnostic) |message| {
+        std.log.err("Failed to load GLB {s}: {s}", .{ label, message });
+    };
+
     const raw_bounds = (try document.sceneAABB(null, &diagnostic)) orelse {
         return error.EmptyGLBModel;
     };
@@ -1272,18 +1914,27 @@ pub fn loadGLB(
 
     var total_vertices: u32 = 0;
     var total_indices: u32 = 0;
+    var skipped_skinned_nodes: u32 = 0;
 
     var walker = document.sceneWalker(null);
     while (try walker.next(&diagnostic)) |visited| {
         const node = document.nodes[@as(usize, visited.node_index)];
         const mesh_index = node.mesh orelse continue;
+        if (node.skin != null) {
+            skipped_skinned_nodes += 1;
+            std.log.warn(
+                "Skipping skinned node {d} in rigid GLB load {s}",
+                .{ visited.node_index, label },
+            );
+            continue;
+        }
         const mesh = document.meshes[@as(usize, mesh_index)];
 
         for (mesh.primitives) |primitive| {
             if (primitive.mode != .triangles) {
                 std.log.warn(
                     "Skipping non-triangle primitive ({t}) in {s}",
-                    .{ primitive.mode, file_path },
+                    .{ primitive.mode, label },
                 );
                 continue;
             }
@@ -1294,11 +1945,11 @@ pub fn loadGLB(
             const attributes = primitive.attributes;
             // Normal maps are baked against the exporter's MikkTSpace tangents; tangents
             // rebuilt here would not match them, so require the exported TANGENT attribute.
-            if (attributes.tangent == null and primitiveHasNormalMap(&document, primitive)) {
+            if (attributes.tangent == null and primitiveHasNormalMap(document, primitive)) {
                 std.log.err(
                     "GLB {s}: primitive uses a normalTexture but has no TANGENT attribute; " ++
                         "re-export with tangents enabled",
-                    .{file_path},
+                    .{label},
                 );
                 return error.GLBNormalMapMissingTangents;
             }
@@ -1393,25 +2044,13 @@ pub fn loadGLB(
                 };
             }
 
-            const indices = if (primitive.indices) |indices_accessor_index| blk: {
-                const index_count =
-                    document.accessors[@as(usize, indices_accessor_index)].count;
-                const buffer = try scratch.alloc(u32, @as(usize, index_count));
-                var index_writer = std.Io.Writer.fixed(std.mem.sliceAsBytes(buffer));
-                try document.writeIndicesU32(
-                    indices_accessor_index,
-                    vertex_count,
-                    &index_writer,
-                    &diagnostic,
-                );
-                assert(index_writer.buffered().len == buffer.len * @sizeOf(u32));
-                break :blk buffer;
-            } else blk: {
-                const buffer = try scratch.alloc(u32, @as(usize, vertex_count));
-                for (buffer, 0..) |*slot, index| slot.* = @intCast(index);
-                break :blk buffer;
-            };
-
+            const indices = try loadGLBPrimitiveIndices(
+                document,
+                scratch,
+                primitive,
+                vertex_count,
+                &diagnostic,
+            );
             if (visited.is_mirrored) {
                 var triangle_start: usize = 0;
                 while (triangle_start + 2 < indices.len) : (triangle_start += 3) {
@@ -1431,162 +2070,19 @@ pub fn loadGLB(
             total_vertices += vertex_count;
             total_indices += @intCast(indices.len);
 
-            var material: Material = .{
-                .base_color = .{ 1.0, 1.0, 1.0, 1.0 },
-                .emissive_factor = .{ 0.0, 0.0, 0.0 },
-                .roughness = 1.0,
-                .metallic = 1.0,
-                .normal_scale = 0.0,
-                .occlusion_strength = 0.0,
-            };
-
-            if (primitive.material) |material_index| {
-                const glb_material = document.materials[@as(usize, material_index)];
-                if (!warned_materials[@as(usize, material_index)]) {
-                    warnUnsupportedMaterialFeatures(file_path, &document, glb_material);
-                    warned_materials[@as(usize, material_index)] = true;
-                }
-                const pbr = glb_material.pbr_metallic_roughness;
-                material.base_color = pbr.base_color_factor;
-                material.emissive_factor = .{
-                    @max(glb_material.emissive_factor[0], 0.0),
-                    @max(glb_material.emissive_factor[1], 0.0),
-                    @max(glb_material.emissive_factor[2], 0.0),
-                };
-                material.roughness = pbr.roughness_factor;
-                material.metallic = pbr.metallic_factor;
-
-                if (pbr.base_color_texture) |texture_ref| {
-                    if (document.textures[@as(usize, texture_ref.index)].source) |image_index| {
-                        const slot_index = try getOrUploadGLBTextureSlot(
-                            &texture_cache,
-                            &texture_cache_count,
-                            &document,
-                            image_index,
-                            .r8g8b8a8_srgb,
-                            gpa,
-                            &png_arena,
-                            device,
-                            transfer,
-                            textures,
-                            file_path,
-                        );
-                        material.base_color_texture = @fromBackingInt(slot_index);
-                    }
-                }
-
-                const metallic_roughness_image: ?u32 =
-                    if (pbr.metallic_roughness_texture) |texture_ref|
-                        document.textures[@as(usize, texture_ref.index)].source
-                    else
-                        null;
-                const occlusion_image: ?u32 = if (glb_material.occlusion_texture) |occlusion_ref|
-                    document.textures[@as(usize, occlusion_ref.index)].source
-                else
-                    null;
-
-                if (occlusion_image) |occlusion_image_index| {
-                    const occlusion_ref = glb_material.occlusion_texture.?;
-                    const orm_slot_index = if (metallic_roughness_image) |primary_index| blk: {
-                        if (primary_index == occlusion_image_index) {
-                            break :blk try getOrUploadGLBTextureSlot(
-                                &texture_cache,
-                                &texture_cache_count,
-                                &document,
-                                primary_index,
-                                .r8g8b8a8_unorm,
-                                gpa,
-                                &png_arena,
-                                device,
-                                transfer,
-                                textures,
-                                file_path,
-                            );
-                        }
-                        break :blk try getOrUploadPackedORMTextureSlot(
-                            &texture_cache,
-                            &texture_cache_count,
-                            &document,
-                            primary_index,
-                            occlusion_image_index,
-                            gpa,
-                            &png_arena,
-                            device,
-                            transfer,
-                            textures,
-                            file_path,
-                        );
-                    } else try getOrUploadPackedORMTextureSlot(
-                        &texture_cache,
-                        &texture_cache_count,
-                        &document,
-                        null,
-                        occlusion_image_index,
-                        gpa,
-                        &png_arena,
-                        device,
-                        transfer,
-                        textures,
-                        file_path,
-                    );
-                    material.orm_texture = @fromBackingInt(orm_slot_index);
-                    material.occlusion_strength = std.math.clamp(occlusion_ref.strength, 0.0, 1.0);
-                } else if (metallic_roughness_image) |primary_index| {
-                    const slot_index = try getOrUploadGLBTextureSlot(
-                        &texture_cache,
-                        &texture_cache_count,
-                        &document,
-                        primary_index,
-                        .r8g8b8a8_unorm,
-                        gpa,
-                        &png_arena,
-                        device,
-                        transfer,
-                        textures,
-                        file_path,
-                    );
-                    material.orm_texture = @fromBackingInt(slot_index);
-                    material.occlusion_strength = 0.0;
-                }
-
-                if (glb_material.normal_texture) |normal_ref| {
-                    if (document.textures[@as(usize, normal_ref.index)].source) |image_index| {
-                        const slot_index = try getOrUploadGLBTextureSlot(
-                            &texture_cache,
-                            &texture_cache_count,
-                            &document,
-                            image_index,
-                            .r8g8b8a8_unorm,
-                            gpa,
-                            &png_arena,
-                            device,
-                            transfer,
-                            textures,
-                            file_path,
-                        );
-                        material.normal_texture = @fromBackingInt(slot_index);
-                        material.normal_scale = normal_ref.scale;
-                    }
-                }
-                if (glb_material.emissive_texture) |texture_ref| {
-                    if (document.textures[@as(usize, texture_ref.index)].source) |image_index| {
-                        const slot_index = try getOrUploadGLBTextureSlot(
-                            &texture_cache,
-                            &texture_cache_count,
-                            &document,
-                            image_index,
-                            .r8g8b8a8_srgb,
-                            gpa,
-                            &png_arena,
-                            device,
-                            transfer,
-                            textures,
-                            file_path,
-                        );
-                        material.emissive_texture = @fromBackingInt(slot_index);
-                    }
-                }
-            }
+            const material = try buildGLBPrimitiveMaterial(
+                document,
+                primitive,
+                warned_materials,
+                &texture_cache,
+                &texture_cache_count,
+                gpa,
+                &png_arena,
+                device,
+                transfer,
+                textures,
+                label,
+            );
 
             self.model_primitives[@as(usize, self.model_primitive_count)] = .{
                 .mesh = mesh_handle,
@@ -1597,7 +2093,10 @@ pub fn loadGLB(
     }
 
     const primitive_count = self.model_primitive_count - saved_primitive_count;
-    if (primitive_count == 0) return error.EmptyGLBModel;
+    if (primitive_count == 0) {
+        if (skipped_skinned_nodes > 0) return error.SkinnedGLBRequiresSkinnedLoader;
+        return error.EmptyGLBModel;
+    }
 
     const model_index = self.model_count;
     self.models[@as(usize, model_index)] = .{
@@ -1608,10 +2107,10 @@ pub fn loadGLB(
     self.model_count += 1;
 
     std.log.info(
-        "Loaded GLB {s}: {d} primitive(s), {d} vertices, {d} indices, {d} texture(s), " ++
+        "Loaded rigid GLB {s}: {d} primitive(s), {d} vertices, {d} indices, {d} texture(s), " ++
             "extent=({d:.3}, {d:.3}, {d:.3})",
         .{
-            file_path,
+            label,
             primitive_count,
             total_vertices,
             total_indices,
@@ -1619,6 +2118,361 @@ pub fn loadGLB(
             extent.x,
             extent.y,
             extent.z,
+        },
+    );
+    return @fromBackingInt(model_index);
+}
+
+pub fn loadSkinnedGLB(
+    self: *Self,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    device: *const Device,
+    transfer: *TransferContext,
+    textures: *TextureTable,
+    file_path: []const u8,
+    options: SkinnedGLBLoadOptions,
+) !SkinnedModelHandle {
+    assert(file_path.len > 0);
+
+    const file = try std.Io.Dir.cwd().openFile(io, file_path, .{});
+    defer file.close(io);
+
+    var glb_arena = std.heap.ArenaAllocator.init(gpa);
+    defer glb_arena.deinit();
+
+    var diagnostic: ?[]const u8 = null;
+    errdefer if (diagnostic) |message| {
+        std.log.err("Failed to load skinned GLB {s}: {s}", .{ file_path, message });
+    };
+
+    const document = try glb.fromFile(file, io, glb_arena.allocator(), &diagnostic, .default);
+    return self.loadSkinnedGLBDocument(
+        gpa,
+        device,
+        transfer,
+        textures,
+        &document,
+        file_path,
+        options,
+    );
+}
+
+/// Uploads skinned primitives bound to `options.skin_index` from an already-parsed `glb.Document`.
+/// Preserves raw bind-pose vertices (ignoring the mesh node's transform per glTF 2.0) and pads
+/// rest-pose skinned bounds conservatively for camera and shadow OBB frustum culling.
+pub fn loadSkinnedGLBDocument(
+    self: *Self,
+    gpa: std.mem.Allocator,
+    device: *const Device,
+    transfer: *TransferContext,
+    textures: *TextureTable,
+    document: *const glb.Document,
+    label: []const u8,
+    options: SkinnedGLBLoadOptions,
+) !SkinnedModelHandle {
+    assert(label.len > 0);
+    if (self.skinned_model_count >= self.skinned_models.len) return error.SkinnedModelTableFull;
+    if (!std.math.isFinite(options.bounds_padding_factor) or options.bounds_padding_factor < 1.0) {
+        return error.InvalidSkinnedGLBOptions;
+    }
+    if (options.skin_index >= document.skins.len) return error.SkinIndexOutOfRange;
+
+    const skin = document.skins[@as(usize, options.skin_index)];
+    if (skin.joints.len == 0) return error.EmptySkinnedGLBModel;
+    if (skin.joints.len > skin_joint_count_max) return error.SkinnedJointCountExceeded;
+    const joint_count: u32 = @intCast(skin.joints.len);
+    if (joint_count > self.rest_joint_matrix_capacity - self.rest_joint_matrix_count) {
+        return error.SkinnedRestJointCapacityExceeded;
+    }
+    const rest_base: u32 = skin_joint_count_max + self.joint_matrix_capacity;
+    const rest_skin_offset: u32 = rest_base + self.rest_joint_matrix_count;
+
+    var scratch_arena = std.heap.ArenaAllocator.init(gpa);
+    defer scratch_arena.deinit();
+
+    var png_arena = std.heap.ArenaAllocator.init(gpa);
+    defer png_arena.deinit();
+
+    const scratch = scratch_arena.allocator();
+    var diagnostic: ?[]const u8 = null;
+    errdefer if (diagnostic) |message| {
+        std.log.err("Failed to load skinned GLB {s}: {s}", .{ label, message });
+    };
+
+    const rest_skin_matrices: []const Mat4 = if (options.rest_skin_matrices) |provided| blk: {
+        if (provided.len != skin.joints.len) return error.RestSkinMatrixCountMismatch;
+        break :blk provided;
+    } else try computeGLBRestSkinMatrices(document, skin, scratch, &diagnostic);
+    assert(rest_skin_matrices.len == joint_count);
+    for (rest_skin_matrices) |matrix| {
+        for (matrix.columns) |column| {
+            for (column) |entry| {
+                if (!std.math.isFinite(entry)) return error.NonFiniteRestSkinMatrix;
+            }
+        }
+    }
+
+    const saved_vertex_count = self.skinned_vertex_count;
+    const saved_index_count = self.skinned_index_count;
+    const saved_mesh_count = self.skinned_mesh_count;
+    const saved_texture_count = textures.count;
+    const saved_primitive_count = self.skinned_model_primitive_count;
+    errdefer {
+        textures.rollbackToCount(device, saved_texture_count);
+        self.skinned_model_primitive_count = saved_primitive_count;
+        self.skinned_mesh_count = saved_mesh_count;
+        self.skinned_index_count = saved_index_count;
+        self.skinned_vertex_count = saved_vertex_count;
+    }
+
+    const warned_materials = try scratch.alloc(bool, document.materials.len);
+    @memset(warned_materials, false);
+
+    var texture_cache: [glb_texture_dedup_max]GLBTextureKey = undefined;
+    var texture_cache_count: u32 = 0;
+
+    var total_vertices: u32 = 0;
+    var total_indices: u32 = 0;
+    var has_model_bounds = false;
+    var model_rest_bounds: AABB3 = undefined;
+
+    var walker = document.sceneWalker(null);
+    while (try walker.next(&diagnostic)) |visited| {
+        const node = document.nodes[@as(usize, visited.node_index)];
+        const mesh_index = node.mesh orelse continue;
+        const node_skin_index = node.skin orelse {
+            std.log.warn(
+                "Skipping unskinned rigid node {d} in skinned GLB {s}",
+                .{ visited.node_index, label },
+            );
+            continue;
+        };
+        if (node_skin_index != options.skin_index) {
+            std.log.warn(
+                "Skipping node {d} bound to skin {d} (requested skin {d}) in {s}",
+                .{ visited.node_index, node_skin_index, options.skin_index, label },
+            );
+            continue;
+        }
+        const mesh = document.meshes[@as(usize, mesh_index)];
+
+        for (mesh.primitives) |primitive| {
+            if (primitive.mode != .triangles) {
+                std.log.warn(
+                    "Skipping non-triangle primitive ({t}) in {s}",
+                    .{ primitive.mode, label },
+                );
+                continue;
+            }
+            if (self.skinned_model_primitive_count >= self.skinned_model_primitives.len) {
+                return error.SkinnedModelPrimitiveTableFull;
+            }
+
+            const attributes = primitive.attributes;
+            const joints_accessor = attributes.joints_0 orelse {
+                return error.SkinnedGLBMissingJointAttributes;
+            };
+            const weights_accessor = attributes.weights_0 orelse {
+                return error.SkinnedGLBMissingJointAttributes;
+            };
+            if (attributes.tangent == null and primitiveHasNormalMap(document, primitive)) {
+                std.log.err(
+                    "GLB {s}: primitive uses a normalTexture but has no TANGENT attribute; " ++
+                        "re-export with tangents enabled",
+                    .{label},
+                );
+                return error.GLBNormalMapMissingTangents;
+            }
+
+            const vertex_count = document.accessors[@as(usize, attributes.position)].count;
+            const vertices = try scratch.alloc(SkinnedVertex3D, @as(usize, vertex_count));
+
+            const fast_positions = document.accessorSlice(attributes.position, [3]f32);
+            const fast_normals = if (attributes.normal) |normal_index|
+                document.accessorSlice(normal_index, [3]f32)
+            else
+                null;
+            const fast_texcoords = if (attributes.texcoord_0) |uv_index|
+                document.accessorSlice(uv_index, [2]f32)
+            else
+                null;
+            const fast_tangents = if (attributes.tangent) |tangent_index|
+                document.accessorSlice(tangent_index, [4]f32)
+            else
+                null;
+            const fast_joints_u16 = document.accessorSlice(joints_accessor, [4]u16);
+            const fast_weights_f32 = document.accessorSlice(weights_accessor, [4]f32);
+
+            for (0..vertex_count) |vertex_index_usize| {
+                const vertex_index: u32 = @intCast(vertex_index_usize);
+                const position = if (fast_positions) |slice|
+                    slice[vertex_index_usize]
+                else
+                    try document.readElement(
+                        attributes.position,
+                        [3]f32,
+                        vertex_index,
+                        &diagnostic,
+                    );
+                for (position) |component| {
+                    if (!std.math.isFinite(component)) return error.NonFiniteGLBVertex;
+                }
+
+                const normal = if (fast_normals) |slice|
+                    normalizeRawNormal(slice[vertex_index_usize])
+                else if (attributes.normal) |normal_index|
+                    normalizeRawNormal(try document.readElement(
+                        normal_index,
+                        [3]f32,
+                        vertex_index,
+                        &diagnostic,
+                    ))
+                else
+                    [3]f32{ 0.0, 0.0, 0.0 };
+
+                const texcoord = if (fast_texcoords) |slice|
+                    slice[vertex_index_usize]
+                else if (attributes.texcoord_0) |uv_index|
+                    try document.readElement(uv_index, [2]f32, vertex_index, &diagnostic)
+                else
+                    [2]f32{ 0.0, 0.0 };
+
+                const tangent = if (fast_tangents) |slice|
+                    orthogonalizeRawTangent(normal, slice[vertex_index_usize])
+                else if (attributes.tangent) |tangent_index|
+                    orthogonalizeRawTangent(
+                        normal,
+                        try document.readElement(
+                            tangent_index,
+                            [4]f32,
+                            vertex_index,
+                            &diagnostic,
+                        ),
+                    )
+                else
+                    [4]f32{ 0.0, 0.0, 0.0, 1.0 };
+
+                const raw_joints = if (fast_joints_u16) |slice|
+                    slice[vertex_index_usize]
+                else
+                    try document.readElement(joints_accessor, [4]u16, vertex_index, &diagnostic);
+                const raw_weights = if (fast_weights_f32) |slice|
+                    slice[vertex_index_usize]
+                else
+                    try document.readElement(weights_accessor, [4]f32, vertex_index, &diagnostic);
+                const packed_skin = try packSkinnedWeights(raw_joints, raw_weights, joint_count);
+
+                vertices[vertex_index_usize] = .{
+                    .position = position,
+                    .normal = normal,
+                    .uv = texcoord,
+                    .tangent = tangent,
+                    .joints = packed_skin.joints,
+                    .weights = packed_skin.weights,
+                };
+            }
+
+            const indices = try loadGLBPrimitiveIndices(
+                document,
+                scratch,
+                primitive,
+                vertex_count,
+                &diagnostic,
+            );
+            if (attributes.normal == null) {
+                synthesizeSmoothNormalsSkinned(vertices, indices);
+            }
+
+            const primitive_rest_aabb = computeSkinnedRestAABB(vertices, rest_skin_matrices);
+            if (!has_model_bounds) {
+                model_rest_bounds = primitive_rest_aabb;
+                has_model_bounds = true;
+            } else {
+                model_rest_bounds.expandPoint(primitive_rest_aabb.min);
+                model_rest_bounds.expandPoint(primitive_rest_aabb.max);
+            }
+
+            const padded_bounds = padBoundsForSkinning(
+                primitive_rest_aabb,
+                options.bounds_padding_factor,
+            );
+            const mesh_handle = try self.uploadSkinnedMesh(
+                device,
+                transfer,
+                vertices,
+                indices,
+                joint_count,
+                rest_skin_offset,
+                padded_bounds,
+            );
+            total_vertices += vertex_count;
+            total_indices += @intCast(indices.len);
+
+            const material = try buildGLBPrimitiveMaterial(
+                document,
+                primitive,
+                warned_materials,
+                &texture_cache,
+                &texture_cache_count,
+                gpa,
+                &png_arena,
+                device,
+                transfer,
+                textures,
+                label,
+            );
+
+            self.skinned_model_primitives[@as(usize, self.skinned_model_primitive_count)] = .{
+                .mesh = mesh_handle,
+                .material = material,
+            };
+            self.skinned_model_primitive_count += 1;
+        }
+    }
+
+    const primitive_count = self.skinned_model_primitive_count - saved_primitive_count;
+    if (primitive_count == 0) return error.EmptySkinnedGLBModel;
+    assert(has_model_bounds);
+
+    // Commit this model's static rest-pose palette into every frame-in-flight `joint_buffer` tail
+    // only after all fallible primitive uploads succeed, so `.bind_pose` and release fallbacks
+    // render in the exact same space as `computeSkinnedRestAABB` with zero per-frame copy cost.
+    const joint_buffer_capacity: u32 = rest_base + self.rest_joint_matrix_capacity;
+    assert(rest_skin_offset + joint_count <= joint_buffer_capacity);
+    for (&self.frame_buffers) |*frame| {
+        const frame_joints = frame.joint_buffer.mappedSlice(Mat4, joint_buffer_capacity);
+        @memcpy(
+            frame_joints[@as(usize, rest_skin_offset)..][0..rest_skin_matrices.len],
+            rest_skin_matrices,
+        );
+    }
+    self.rest_joint_matrix_count += joint_count;
+
+    const model_index = self.skinned_model_count;
+    self.skinned_models[@as(usize, model_index)] = .{
+        .first_primitive = saved_primitive_count,
+        .joint_count = @intCast(joint_count),
+        .bounds = model_rest_bounds,
+    };
+    self.skinned_model_primitive_counts[@as(usize, model_index)] = primitive_count;
+    self.skinned_model_count += 1;
+
+    const rest_extent = model_rest_bounds.extent();
+    std.log.info(
+        "Loaded skinned GLB {s}: skin={d} ({d} joints), {d} primitive(s), {d} vertices, " ++
+            "{d} indices, {d} texture(s), rest_extent=({d:.3}, {d:.3}, {d:.3})",
+        .{
+            label,
+            options.skin_index,
+            joint_count,
+            primitive_count,
+            total_vertices,
+            total_indices,
+            textures.count - saved_texture_count,
+            rest_extent.x,
+            rest_extent.y,
+            rest_extent.z,
         },
     );
     return @fromBackingInt(model_index);
@@ -1636,6 +2490,26 @@ pub fn modelPrimitiveCount(self: *const Self, model: ModelHandle) u32 {
     const primitive_count = self.model_primitive_counts[@as(usize, model_index)];
     assert(primitive_count > 0);
     return primitive_count;
+}
+
+pub fn skinnedModelBounds(self: *const Self, model: SkinnedModelHandle) AABB3 {
+    const model_index: u32 = @backingInt(model);
+    assert(model_index < self.skinned_model_count);
+    return self.skinned_models[@as(usize, model_index)].bounds;
+}
+
+pub fn skinnedModelPrimitiveCount(self: *const Self, model: SkinnedModelHandle) u32 {
+    const model_index: u32 = @backingInt(model);
+    assert(model_index < self.skinned_model_count);
+    const primitive_count = self.skinned_model_primitive_counts[@as(usize, model_index)];
+    assert(primitive_count > 0);
+    return primitive_count;
+}
+
+pub fn skinnedModelJointCount(self: *const Self, model: SkinnedModelHandle) u32 {
+    const model_index: u32 = @backingInt(model);
+    assert(model_index < self.skinned_model_count);
+    return self.skinned_models[@as(usize, model_index)].joint_count;
 }
 
 /// Uploads per-frame uniforms & batched instances into `frame_index`'s host buffers, runs the
@@ -1719,6 +2593,10 @@ pub fn recordMeshPass(
     };
 
     const frame_instances = frame.instance_buffer.mappedSlice(GPUInstance, self.instance_capacity);
+    const frame_skinned_instances = frame.skinned_instance_buffer.mappedSlice(
+        GPUSkinnedInstance,
+        self.skinned_instance_capacity,
+    );
     const frame_materials = frame.material_buffer.mappedSlice(
         GPUMaterial,
         self.material_capacity_total,
@@ -1732,6 +2610,29 @@ pub fn recordMeshPass(
     const shadow_indirect_storage = all_indirect_commands[self.meshes.len .. self.meshes.len * 2];
     const shadow_indirect_offset_bytes: vk.DeviceSize =
         @as(vk.DeviceSize, self.meshes.len) * @sizeOf(vk.DrawIndexedIndirectCommand);
+
+    const skinned_mesh_capacity: u32 = @intCast(self.skinned_meshes.len);
+    const all_skinned_indirect_commands = frame.skinned_indirect_buffer.mappedSlice(
+        vk.DrawIndexedIndirectCommand,
+        skinned_mesh_capacity * 2,
+    );
+    const skinned_main_indirect_storage =
+        all_skinned_indirect_commands[0..self.skinned_meshes.len];
+    const skinned_shadow_indirect_storage =
+        all_skinned_indirect_commands[self.skinned_meshes.len .. self.skinned_meshes.len * 2];
+    const skinned_shadow_indirect_offset_bytes: vk.DeviceSize =
+        @as(vk.DeviceSize, self.skinned_meshes.len) * @sizeOf(vk.DrawIndexedIndirectCommand);
+
+    const active_joint_matrices = commands.jointMatrixSlice();
+    assert(active_joint_matrices.len <= self.joint_matrix_capacity);
+    if (active_joint_matrices.len > 0) {
+        const dynamic_joint_end: u32 = skin_joint_count_max + self.joint_matrix_capacity;
+        const frame_joints = frame.joint_buffer.mappedSlice(Mat4, dynamic_joint_end);
+        @memcpy(
+            frame_joints[@as(usize, skin_joint_count_max)..][0..active_joint_matrices.len],
+            active_joint_matrices,
+        );
+    }
 
     const user_materials = commands.materialSlice();
     const camera_frustum = Frustum.fromViewProjection(view.view_projection, true);
@@ -1784,7 +2685,70 @@ pub fn recordMeshPass(
     assert(batch_result.camera_instance_count <= batch_result.emitted_instance_count);
     assert(batch_result.main_command_count <= self.mesh_count);
     assert(batch_result.shadow_command_count <= self.mesh_count);
-    assert(batch_result.gpu_material_count <= self.material_capacity_total);
+
+    const skinned_batch_result = buildSkinnedIndirectBatches(
+        .{
+            .meshes = self.skinned_meshes[0..@as(usize, self.skinned_mesh_count)],
+            .models = self.skinned_models[0..@as(usize, self.skinned_model_count)],
+            .model_primitive_counts = self.skinned_model_primitive_counts[0..@as(
+                usize,
+                self.skinned_model_count,
+            )],
+            .model_primitives = self.skinned_model_primitives[0..@as(
+                usize,
+                self.skinned_model_primitive_count,
+            )],
+            .user_materials = user_materials,
+            .skin_poses = commands.skinPoseSlice(),
+            .draws = commands.skinnedDrawSlice(),
+            .initial_material_slot = batch_result.gpu_material_count,
+            .camera_frustum = camera_frustum,
+            .shadow_frustum = shadow_frustum,
+        },
+        .{
+            .mesh_shadow_only_counts = self.skinned_mesh_shadow_only_counts[0..@as(
+                usize,
+                self.skinned_mesh_count,
+            )],
+            .mesh_both_counts = self.skinned_mesh_both_counts[0..@as(
+                usize,
+                self.skinned_mesh_count,
+            )],
+            .mesh_camera_only_counts = self.skinned_mesh_camera_only_counts[0..@as(
+                usize,
+                self.skinned_mesh_count,
+            )],
+            .mesh_shadow_only_cursors = self.skinned_mesh_shadow_only_cursors[0..@as(
+                usize,
+                self.skinned_mesh_count,
+            )],
+            .mesh_both_cursors = self.skinned_mesh_both_cursors[0..@as(
+                usize,
+                self.skinned_mesh_count,
+            )],
+            .mesh_camera_only_cursors = self.skinned_mesh_camera_only_cursors[0..@as(
+                usize,
+                self.skinned_mesh_count,
+            )],
+            .instance_visibility = self.skinned_instance_visibility,
+            .model_primitive_material_slots = self.skinned_model_primitive_material_slots[0..@as(
+                usize,
+                self.skinned_model_primitive_count,
+            )],
+        },
+        .{
+            .frame_instances = frame_skinned_instances,
+            .main_commands = skinned_main_indirect_storage,
+            .shadow_commands = skinned_shadow_indirect_storage,
+        },
+    );
+    assert(skinned_batch_result.emitted_instance_count <= commands.skinned_instance_count);
+    assert(
+        skinned_batch_result.camera_instance_count <= skinned_batch_result.emitted_instance_count,
+    );
+    assert(skinned_batch_result.main_command_count <= self.skinned_mesh_count);
+    assert(skinned_batch_result.shadow_command_count <= self.skinned_mesh_count);
+    assert(skinned_batch_result.gpu_material_count <= self.material_capacity_total);
 
     for (user_materials, 0..) |material, material_usize| {
         frame_materials[material_usize] = self.packGPUMaterial(textures, material);
@@ -1796,21 +2760,48 @@ pub fn recordMeshPass(
         assert(gpu_slot < batch_result.gpu_material_count);
         frame_materials[@as(usize, gpu_slot)] = self.packGPUMaterial(textures, primitive.material);
     }
+    for (
+        self.skinned_model_primitives[0..@as(usize, self.skinned_model_primitive_count)],
+        0..,
+    ) |primitive, index| {
+        const gpu_slot = self.skinned_model_primitive_material_slots[index];
+        if (gpu_slot == unassigned_material_slot) continue;
+        assert(gpu_slot >= batch_result.gpu_material_count);
+        assert(gpu_slot < skinned_batch_result.gpu_material_count);
+        frame_materials[@as(usize, gpu_slot)] = self.packGPUMaterial(textures, primitive.material);
+    }
 
     const main_commands = main_indirect_storage[0..@as(usize, batch_result.main_command_count)];
     const shadow_commands =
         shadow_indirect_storage[0..@as(usize, batch_result.shadow_command_count)];
+    const skinned_main_commands =
+        skinned_main_indirect_storage[0..@as(usize, skinned_batch_result.main_command_count)];
+    const skinned_shadow_commands =
+        skinned_shadow_indirect_storage[0..@as(usize, skinned_batch_result.shadow_command_count)];
 
     const shadow_draw_call_count = shadow_map.recordShadowPass(
         device,
         command_buffer,
-        &self.vertex_buffer,
-        &self.index_buffer,
-        &frame.instance_buffer,
-        &frame.uniform_buffer,
-        &frame.indirect_buffer,
-        shadow_indirect_offset_bytes,
-        shadow_commands,
+        .{
+            .uniform_buffer = &frame.uniform_buffer,
+            .instance_buffer = &frame.instance_buffer,
+            .skinned_instance_buffer = &frame.skinned_instance_buffer,
+            .joint_buffer = &frame.joint_buffer,
+            .static_batch = .{
+                .vertex_buffer = &self.vertex_buffer,
+                .index_buffer = &self.index_buffer,
+                .indirect_buffer = &frame.indirect_buffer,
+                .indirect_offset_bytes = shadow_indirect_offset_bytes,
+                .commands = shadow_commands,
+            },
+            .skinned_batch = .{
+                .vertex_buffer = &self.skinned_vertex_buffer,
+                .index_buffer = &self.skinned_index_buffer,
+                .indirect_buffer = &frame.skinned_indirect_buffer,
+                .indirect_offset_bytes = skinned_shadow_indirect_offset_bytes,
+                .commands = skinned_shadow_commands,
+            },
+        },
         effective_shadow,
     );
 
@@ -1934,7 +2925,7 @@ pub fn recordMeshPass(
     });
 
     var draw_call_count: u32 = 0;
-    if (main_commands.len > 0) {
+    if (main_commands.len > 0 or skinned_main_commands.len > 0) {
         const bindless_set = textures.bindless_sets[@as(usize, frame_index)];
         assert(bindless_set != .null);
 
@@ -1950,7 +2941,6 @@ pub fn recordMeshPass(
             .offset = .{ .x = 0, .y = 0 },
             .extent = extent,
         };
-        vk_device.cmdBindPipeline(command_buffer, .graphics, self.pipeline.handle);
         vk_device.cmdSetViewport(command_buffer, 0, &.{viewport});
         vk_device.cmdSetScissor(command_buffer, 0, &.{scissor});
 
@@ -1993,6 +2983,16 @@ pub fn recordMeshPass(
             .sampler = self.brdf_lut.sampler.handle,
             .image_view = .null,
             .image_layout = .undefined,
+        }};
+        const skinned_instance_buffer_infos = [_]vk.DescriptorBufferInfo{.{
+            .buffer = frame.skinned_instance_buffer.handle,
+            .offset = 0,
+            .range = frame.skinned_instance_buffer.size_bytes,
+        }};
+        const joint_buffer_infos = [_]vk.DescriptorBufferInfo{.{
+            .buffer = frame.joint_buffer.handle,
+            .offset = 0,
+            .range = frame.joint_buffer.size_bytes,
         }};
         vk_device.cmdPushDescriptorSet(command_buffer, .graphics, self.pipeline.layout, 0, &.{
             .{
@@ -2059,6 +3059,22 @@ pub fn recordMeshPass(
                 .descriptor_type = .sampler,
                 .p_image_info = &brdf_lut_sampler_infos,
             },
+            .{
+                .dst_set = .null,
+                .dst_binding = 8,
+                .dst_array_element = 0,
+                .descriptor_count = 1,
+                .descriptor_type = .storage_buffer,
+                .p_buffer_info = &skinned_instance_buffer_infos,
+            },
+            .{
+                .dst_set = .null,
+                .dst_binding = 9,
+                .dst_array_element = 0,
+                .descriptor_count = 1,
+                .descriptor_type = .storage_buffer,
+                .p_buffer_info = &joint_buffer_infos,
+            },
         });
         vk_device.cmdBindDescriptorSets(
             command_buffer,
@@ -2069,46 +3085,33 @@ pub fn recordMeshPass(
             null,
         );
 
-        vk_device.cmdBindVertexBuffers(
-            command_buffer,
-            0,
-            &.{self.vertex_buffer.handle},
-            &.{0},
-        );
-        vk_device.cmdBindIndexBuffer(command_buffer, self.index_buffer.handle, 0, .uint32);
-
-        const can_multi_draw = device.selected_device.supports_multi_draw_indirect and
-            main_commands.len <= device.selected_device.max_draw_indirect_count;
-        if (can_multi_draw) {
-            vk_device.cmdDrawIndexedIndirect(
+        if (main_commands.len > 0) {
+            draw_call_count += recordMainBatch(
+                device,
                 command_buffer,
-                frame.indirect_buffer.handle,
-                0,
-                @intCast(main_commands.len),
-                @sizeOf(vk.DrawIndexedIndirectCommand),
+                self.pipeline.static_handle,
+                &self.vertex_buffer,
+                &self.index_buffer,
+                &frame.indirect_buffer,
+                main_commands,
+                self.vertex_count,
+                self.index_count,
+                batch_result.emitted_instance_count,
             );
-            draw_call_count = 1;
-        } else {
-            for (main_commands) |command| {
-                assert(command.index_count > 0);
-                assert(command.first_index <= self.index_count);
-                assert(command.index_count <= self.index_count - command.first_index);
-                assert(command.vertex_offset >= 0);
-                assert(@as(u32, @intCast(command.vertex_offset)) < self.vertex_count);
-                assert(command.instance_count > 0);
-                assert(command.first_instance <= batch_result.emitted_instance_count);
-                assert(command.instance_count <=
-                    batch_result.emitted_instance_count - command.first_instance);
-                vk_device.cmdDrawIndexed(
-                    command_buffer,
-                    command.index_count,
-                    command.instance_count,
-                    command.first_index,
-                    command.vertex_offset,
-                    command.first_instance,
-                );
-            }
-            draw_call_count = @intCast(main_commands.len);
+        }
+        if (skinned_main_commands.len > 0) {
+            draw_call_count += recordMainBatch(
+                device,
+                command_buffer,
+                self.pipeline.skinned_handle,
+                &self.skinned_vertex_buffer,
+                &self.skinned_index_buffer,
+                &frame.skinned_indirect_buffer,
+                skinned_main_commands,
+                self.skinned_vertex_count,
+                self.skinned_index_count,
+                skinned_batch_result.emitted_instance_count,
+            );
         }
     }
 
@@ -2139,16 +3142,76 @@ pub fn recordMeshPass(
         .p_image_memory_barriers = &post_gbuffer_barriers,
     });
 
+    const total_shadow_batches: u32 = if (effective_shadow.enabled)
+        batch_result.shadow_command_count + skinned_batch_result.shadow_command_count
+    else
+        0;
     return .{
         .instance_count = batch_result.camera_instance_count,
+        .skinned_instance_count = skinned_batch_result.camera_instance_count,
         .draw_call_count = draw_call_count,
-        .indirect_batch_count = batch_result.main_command_count,
+        .indirect_batch_count = batch_result.main_command_count +
+            skinned_batch_result.main_command_count,
         .shadow_draw_call_count = shadow_draw_call_count,
-        .shadow_indirect_batch_count = if (effective_shadow.enabled)
-            batch_result.shadow_command_count
-        else
-            0,
+        .shadow_indirect_batch_count = total_shadow_batches,
     };
+}
+
+fn recordMainBatch(
+    device: *const Device,
+    command_buffer: vk.CommandBuffer,
+    pipeline: vk.Pipeline,
+    vertex_buffer: *const DeviceBuffer,
+    index_buffer: *const DeviceBuffer,
+    indirect_buffer: *const HostBuffer,
+    commands: []const vk.DrawIndexedIndirectCommand,
+    vertex_count: u32,
+    index_count: u32,
+    emitted_instance_count: u32,
+) u32 {
+    assert(pipeline != .null);
+    assert(vertex_buffer.handle != .null);
+    assert(index_buffer.handle != .null);
+    assert(indirect_buffer.handle != .null);
+    assert(commands.len > 0);
+
+    const vk_device = device.vk_device;
+    vk_device.cmdBindPipeline(command_buffer, .graphics, pipeline);
+    vk_device.cmdBindVertexBuffers(command_buffer, 0, &.{vertex_buffer.handle}, &.{0});
+    vk_device.cmdBindIndexBuffer(command_buffer, index_buffer.handle, 0, .uint32);
+
+    const can_multi_draw = device.selected_device.supports_multi_draw_indirect and
+        commands.len <= device.selected_device.max_draw_indirect_count;
+    if (can_multi_draw) {
+        vk_device.cmdDrawIndexedIndirect(
+            command_buffer,
+            indirect_buffer.handle,
+            0,
+            @intCast(commands.len),
+            @sizeOf(vk.DrawIndexedIndirectCommand),
+        );
+        return 1;
+    }
+
+    for (commands) |command| {
+        assert(command.index_count > 0);
+        assert(command.first_index <= index_count);
+        assert(command.index_count <= index_count - command.first_index);
+        assert(command.vertex_offset >= 0);
+        assert(@as(u32, @intCast(command.vertex_offset)) < vertex_count);
+        assert(command.instance_count > 0);
+        assert(command.first_instance <= emitted_instance_count);
+        assert(command.instance_count <= emitted_instance_count - command.first_instance);
+        vk_device.cmdDrawIndexed(
+            command_buffer,
+            command.index_count,
+            command.instance_count,
+            command.first_index,
+            command.vertex_offset,
+            command.first_instance,
+        );
+    }
+    return @intCast(commands.len);
 }
 
 const IndirectBatchInput = struct {
@@ -2478,6 +3541,324 @@ fn buildIndirectBatches(
                     output.frame_instances[@as(usize, slot)] = .{
                         .transform = entry.transform,
                         .material_index = material_index,
+                    };
+                }
+            },
+        }
+    }
+    assert(scatter_index == expanded_index);
+
+    var verify_offset: u32 = 0;
+    for (0..mesh_count) |mesh_usize| {
+        const shadow_only = scratch.mesh_shadow_only_counts[mesh_usize];
+        const both = scratch.mesh_both_counts[mesh_usize];
+        const camera_only = scratch.mesh_camera_only_counts[mesh_usize];
+        const total = shadow_only + both + camera_only;
+        if (total == 0) continue;
+        assert(scratch.mesh_shadow_only_cursors[mesh_usize] == verify_offset + shadow_only);
+        assert(scratch.mesh_both_cursors[mesh_usize] == verify_offset + shadow_only + both);
+        assert(scratch.mesh_camera_only_cursors[mesh_usize] == verify_offset + total);
+        verify_offset += total;
+    }
+    assert(verify_offset == emitted_instance_count);
+
+    return .{
+        .emitted_instance_count = emitted_instance_count,
+        .camera_instance_count = camera_instance_count,
+        .main_command_count = main_command_count,
+        .shadow_command_count = shadow_command_count,
+        .gpu_material_count = gpu_material_count,
+    };
+}
+
+const SkinnedIndirectBatchInput = struct {
+    meshes: []const SkinnedMeshRange,
+    models: []const SkinnedModelRecord,
+    model_primitive_counts: []const u32,
+    model_primitives: []const SkinnedModelPrimitive,
+    user_materials: []const Material,
+    skin_poses: []const SkinPoseSpan,
+    draws: []const SkinnedDrawCommand3D,
+    initial_material_slot: u32,
+    camera_frustum: Frustum,
+    shadow_frustum: ?Frustum,
+};
+
+const SkinnedIndirectBatchOutput = struct {
+    frame_instances: []GPUSkinnedInstance,
+    main_commands: []vk.DrawIndexedIndirectCommand,
+    shadow_commands: []vk.DrawIndexedIndirectCommand,
+};
+
+fn resolveSkinOffsetForMesh(
+    skin_poses: []const SkinPoseSpan,
+    skin_slot: u32,
+    required_joint_count: u16,
+    rest_skin_offset: u32,
+) u32 {
+    assert(skin_poses.len >= 1);
+    assert(skin_slot < skin_poses.len);
+    assert(required_joint_count > 0);
+    assert(required_joint_count <= skin_joint_count_max);
+
+    if (skin_slot == 0) return rest_skin_offset;
+    const span = skin_poses[@as(usize, skin_slot)];
+    if (span.joint_count < required_joint_count) {
+        if (builtin.mode == .debug) {
+            @panic("SkinPose joint count is smaller than skinned mesh required joint count");
+        }
+        return rest_skin_offset;
+    }
+    return span.first_matrix;
+}
+
+/// Two-pass O(N + M) counting-sort batcher for skinned meshes, mirroring `buildIndirectBatches`
+/// while chaining `.glb` primitive material slots after `input.initial_material_slot` and pairing
+/// each surviving instance with its validated GPU `skin_offset`.
+fn buildSkinnedIndirectBatches(
+    input: SkinnedIndirectBatchInput,
+    scratch: IndirectBatchScratch,
+    output: SkinnedIndirectBatchOutput,
+) IndirectBatchResult {
+    const mesh_count = input.meshes.len;
+    assert(input.models.len == input.model_primitive_counts.len);
+    assert(input.user_materials.len >= 1);
+    assert(input.skin_poses.len >= 1);
+    assert(input.initial_material_slot >= input.user_materials.len);
+    assert(scratch.mesh_shadow_only_counts.len == mesh_count);
+    assert(scratch.mesh_both_counts.len == mesh_count);
+    assert(scratch.mesh_camera_only_counts.len == mesh_count);
+    assert(scratch.mesh_shadow_only_cursors.len == mesh_count);
+    assert(scratch.mesh_both_cursors.len == mesh_count);
+    assert(scratch.mesh_camera_only_cursors.len == mesh_count);
+    assert(scratch.instance_visibility.len >= output.frame_instances.len);
+    assert(scratch.model_primitive_material_slots.len == input.model_primitives.len);
+    assert(output.main_commands.len >= mesh_count);
+    assert(output.shadow_commands.len >= mesh_count);
+
+    @memset(scratch.mesh_shadow_only_counts, 0);
+    @memset(scratch.mesh_both_counts, 0);
+    @memset(scratch.mesh_camera_only_counts, 0);
+    @memset(scratch.model_primitive_material_slots, unassigned_material_slot);
+
+    const shadow_frustum_ptr: ?*const Frustum = if (input.shadow_frustum) |*frustum|
+        frustum
+    else
+        null;
+
+    var expanded_index: usize = 0;
+    var emitted_instance_count: u32 = 0;
+    var camera_instance_count: u32 = 0;
+    var gpu_material_count: u32 = input.initial_material_slot;
+
+    for (input.draws) |draw| {
+        switch (draw) {
+            .mesh => |entry| {
+                const mesh_usize: usize = @intCast(@backingInt(entry.mesh));
+                const material_usize: usize = @intCast(entry.material_index);
+                assert(mesh_usize < mesh_count);
+                assert(material_usize < input.user_materials.len);
+                assert(entry.skin_slot < input.skin_poses.len);
+                assert(expanded_index < scratch.instance_visibility.len);
+
+                const basis = ScaledBasis.fromTransform(entry.transform);
+                const visibility = classifyInstanceVisibility(
+                    entry.transform,
+                    basis,
+                    input.meshes[mesh_usize].bounds,
+                    input.user_materials[material_usize].cast_shadows,
+                    &input.camera_frustum,
+                    shadow_frustum_ptr,
+                );
+                scratch.instance_visibility[expanded_index] = visibility;
+                expanded_index += 1;
+
+                switch (visibility) {
+                    .culled => {},
+                    .shadow_only => {
+                        scratch.mesh_shadow_only_counts[mesh_usize] += 1;
+                        emitted_instance_count += 1;
+                    },
+                    .both => {
+                        scratch.mesh_both_counts[mesh_usize] += 1;
+                        emitted_instance_count += 1;
+                        camera_instance_count += 1;
+                    },
+                    .camera_only => {
+                        scratch.mesh_camera_only_counts[mesh_usize] += 1;
+                        emitted_instance_count += 1;
+                        camera_instance_count += 1;
+                    },
+                }
+            },
+            .model => |entry| {
+                const model_usize: usize = @intCast(@backingInt(entry.model));
+                assert(model_usize < input.models.len);
+                assert(entry.skin_slot < input.skin_poses.len);
+                const record = input.models[model_usize];
+                const primitive_count = input.model_primitive_counts[model_usize];
+                assert(primitive_count > 0);
+                const primitive_start: usize = @intCast(record.first_primitive);
+                const primitive_len: usize = @intCast(primitive_count);
+                assert(primitive_start + primitive_len <= input.model_primitives.len);
+
+                const basis = ScaledBasis.fromTransform(entry.transform);
+                for (primitive_start..primitive_start + primitive_len) |primitive_usize| {
+                    const primitive = input.model_primitives[primitive_usize];
+                    const mesh_usize: usize = @intCast(@backingInt(primitive.mesh));
+                    assert(mesh_usize < mesh_count);
+                    assert(expanded_index < scratch.instance_visibility.len);
+
+                    const visibility = classifyInstanceVisibility(
+                        entry.transform,
+                        basis,
+                        input.meshes[mesh_usize].bounds,
+                        primitive.material.cast_shadows,
+                        &input.camera_frustum,
+                        shadow_frustum_ptr,
+                    );
+                    scratch.instance_visibility[expanded_index] = visibility;
+                    expanded_index += 1;
+
+                    if (visibility == .culled) continue;
+                    if (scratch.model_primitive_material_slots[primitive_usize] ==
+                        unassigned_material_slot)
+                    {
+                        scratch.model_primitive_material_slots[primitive_usize] =
+                            gpu_material_count;
+                        gpu_material_count += 1;
+                    }
+                    switch (visibility) {
+                        .culled => unreachable,
+                        .shadow_only => {
+                            scratch.mesh_shadow_only_counts[mesh_usize] += 1;
+                            emitted_instance_count += 1;
+                        },
+                        .both => {
+                            scratch.mesh_both_counts[mesh_usize] += 1;
+                            emitted_instance_count += 1;
+                            camera_instance_count += 1;
+                        },
+                        .camera_only => {
+                            scratch.mesh_camera_only_counts[mesh_usize] += 1;
+                            emitted_instance_count += 1;
+                            camera_instance_count += 1;
+                        },
+                    }
+                }
+            },
+        }
+    }
+    assert(emitted_instance_count <= output.frame_instances.len);
+
+    var running_instance_offset: u32 = 0;
+    var main_command_count: u32 = 0;
+    var shadow_command_count: u32 = 0;
+    for (0..mesh_count) |mesh_usize| {
+        const shadow_only = scratch.mesh_shadow_only_counts[mesh_usize];
+        const both = scratch.mesh_both_counts[mesh_usize];
+        const camera_only = scratch.mesh_camera_only_counts[mesh_usize];
+        const total = shadow_only + both + camera_only;
+        if (total == 0) continue;
+
+        scratch.mesh_shadow_only_cursors[mesh_usize] = running_instance_offset;
+        scratch.mesh_both_cursors[mesh_usize] = running_instance_offset + shadow_only;
+        scratch.mesh_camera_only_cursors[mesh_usize] = running_instance_offset + shadow_only + both;
+
+        const mesh_range = input.meshes[mesh_usize];
+        assert(mesh_range.index_count > 0);
+        assert(mesh_range.vertex_offset >= 0);
+
+        const camera_count = both + camera_only;
+        if (camera_count > 0) {
+            output.main_commands[@as(usize, main_command_count)] = .{
+                .index_count = mesh_range.index_count,
+                .instance_count = camera_count,
+                .first_index = mesh_range.first_index,
+                .vertex_offset = mesh_range.vertex_offset,
+                .first_instance = running_instance_offset + shadow_only,
+            };
+            main_command_count += 1;
+        }
+
+        const shadow_count = shadow_only + both;
+        if (shadow_count > 0) {
+            output.shadow_commands[@as(usize, shadow_command_count)] = .{
+                .index_count = mesh_range.index_count,
+                .instance_count = shadow_count,
+                .first_index = mesh_range.first_index,
+                .vertex_offset = mesh_range.vertex_offset,
+                .first_instance = running_instance_offset,
+            };
+            shadow_command_count += 1;
+        }
+        running_instance_offset += total;
+    }
+    assert(running_instance_offset == emitted_instance_count);
+
+    var scatter_index: usize = 0;
+    for (input.draws) |draw| {
+        switch (draw) {
+            .mesh => |entry| {
+                const visibility = scratch.instance_visibility[scatter_index];
+                scatter_index += 1;
+                if (visibility == .culled) continue;
+
+                const mesh_usize: usize = @intCast(@backingInt(entry.mesh));
+                const skin_offset = resolveSkinOffsetForMesh(
+                    input.skin_poses,
+                    entry.skin_slot,
+                    input.meshes[mesh_usize].required_joint_count,
+                    input.meshes[mesh_usize].rest_skin_offset,
+                );
+                const cursor = switch (visibility) {
+                    .culled => unreachable,
+                    .shadow_only => &scratch.mesh_shadow_only_cursors[mesh_usize],
+                    .both => &scratch.mesh_both_cursors[mesh_usize],
+                    .camera_only => &scratch.mesh_camera_only_cursors[mesh_usize],
+                };
+                const slot = cursor.*;
+                cursor.* += 1;
+                output.frame_instances[@as(usize, slot)] = .{
+                    .transform = entry.transform,
+                    .material_index = entry.material_index,
+                    .skin_offset = skin_offset,
+                };
+            },
+            .model => |entry| {
+                const model_usize: usize = @intCast(@backingInt(entry.model));
+                const record = input.models[model_usize];
+                const primitive_count = input.model_primitive_counts[model_usize];
+                const primitive_start: usize = @intCast(record.first_primitive);
+                const primitive_len: usize = @intCast(primitive_count);
+                for (primitive_start..primitive_start + primitive_len) |primitive_usize| {
+                    const visibility = scratch.instance_visibility[scatter_index];
+                    scatter_index += 1;
+                    if (visibility == .culled) continue;
+
+                    const primitive = input.model_primitives[primitive_usize];
+                    const mesh_usize: usize = @intCast(@backingInt(primitive.mesh));
+                    const material_index = scratch.model_primitive_material_slots[primitive_usize];
+                    assert(material_index >= input.initial_material_slot);
+                    assert(material_index < gpu_material_count);
+                    const skin_offset = resolveSkinOffsetForMesh(
+                        input.skin_poses,
+                        entry.skin_slot,
+                        input.meshes[mesh_usize].required_joint_count,
+                        input.meshes[mesh_usize].rest_skin_offset,
+                    );
+                    const cursor = switch (visibility) {
+                        .culled => unreachable,
+                        .shadow_only => &scratch.mesh_shadow_only_cursors[mesh_usize],
+                        .both => &scratch.mesh_both_cursors[mesh_usize],
+                        .camera_only => &scratch.mesh_camera_only_cursors[mesh_usize],
+                    };
+                    const slot = cursor.*;
+                    cursor.* += 1;
+                    output.frame_instances[@as(usize, slot)] = .{
+                        .transform = entry.transform,
+                        .material_index = material_index,
+                        .skin_offset = skin_offset,
                     };
                 }
             },
@@ -3050,6 +4431,455 @@ fn warnUnsupportedTextureRef(
     }
 }
 
+fn loadGLBPrimitiveIndices(
+    document: *const glb.Document,
+    scratch: std.mem.Allocator,
+    primitive: glb.Primitive,
+    vertex_count: u32,
+    diagnostic: *?[]const u8,
+) ![]u32 {
+    assert(vertex_count > 0);
+    if (primitive.indices) |indices_accessor_index| {
+        const index_count = document.accessors[@as(usize, indices_accessor_index)].count;
+        const buffer = try scratch.alloc(u32, @as(usize, index_count));
+        var index_writer = std.Io.Writer.fixed(std.mem.sliceAsBytes(buffer));
+        try document.writeIndicesU32(
+            indices_accessor_index,
+            vertex_count,
+            &index_writer,
+            diagnostic,
+        );
+        assert(index_writer.buffered().len == buffer.len * @sizeOf(u32));
+        return buffer;
+    }
+    const buffer = try scratch.alloc(u32, @as(usize, vertex_count));
+    for (buffer, 0..) |*slot, index| slot.* = @intCast(index);
+    return buffer;
+}
+
+fn buildGLBPrimitiveMaterial(
+    document: *const glb.Document,
+    primitive: glb.Primitive,
+    warned_materials: []bool,
+    texture_cache: *[glb_texture_dedup_max]GLBTextureKey,
+    texture_cache_count: *u32,
+    gpa: std.mem.Allocator,
+    png_arena: *std.heap.ArenaAllocator,
+    device: *const Device,
+    transfer: *TransferContext,
+    textures: *TextureTable,
+    label: []const u8,
+) !Material {
+    assert(label.len > 0);
+    assert(warned_materials.len == document.materials.len);
+
+    var material: Material = .{
+        .base_color = .{ 1.0, 1.0, 1.0, 1.0 },
+        .emissive_factor = .{ 0.0, 0.0, 0.0 },
+        .roughness = 1.0,
+        .metallic = 1.0,
+        .normal_scale = 0.0,
+        .occlusion_strength = 0.0,
+    };
+
+    const material_index = primitive.material orelse return material;
+    const glb_material = document.materials[@as(usize, material_index)];
+    if (!warned_materials[@as(usize, material_index)]) {
+        warnUnsupportedMaterialFeatures(label, document, glb_material);
+        warned_materials[@as(usize, material_index)] = true;
+    }
+    const pbr = glb_material.pbr_metallic_roughness;
+    material.base_color = pbr.base_color_factor;
+    material.emissive_factor = .{
+        @max(glb_material.emissive_factor[0], 0.0),
+        @max(glb_material.emissive_factor[1], 0.0),
+        @max(glb_material.emissive_factor[2], 0.0),
+    };
+    material.roughness = pbr.roughness_factor;
+    material.metallic = pbr.metallic_factor;
+
+    if (pbr.base_color_texture) |texture_ref| {
+        if (document.textures[@as(usize, texture_ref.index)].source) |image_index| {
+            const slot_index = try getOrUploadGLBTextureSlot(
+                texture_cache,
+                texture_cache_count,
+                document,
+                image_index,
+                .r8g8b8a8_srgb,
+                gpa,
+                png_arena,
+                device,
+                transfer,
+                textures,
+                label,
+            );
+            material.base_color_texture = @fromBackingInt(slot_index);
+        }
+    }
+
+    const metallic_roughness_image: ?u32 = if (pbr.metallic_roughness_texture) |texture_ref|
+        document.textures[@as(usize, texture_ref.index)].source
+    else
+        null;
+    const occlusion_image: ?u32 = if (glb_material.occlusion_texture) |occlusion_ref|
+        document.textures[@as(usize, occlusion_ref.index)].source
+    else
+        null;
+
+    if (occlusion_image) |occlusion_image_index| {
+        const occlusion_ref = glb_material.occlusion_texture.?;
+        const orm_slot_index = if (metallic_roughness_image) |primary_index| blk: {
+            if (primary_index == occlusion_image_index) {
+                break :blk try getOrUploadGLBTextureSlot(
+                    texture_cache,
+                    texture_cache_count,
+                    document,
+                    primary_index,
+                    .r8g8b8a8_unorm,
+                    gpa,
+                    png_arena,
+                    device,
+                    transfer,
+                    textures,
+                    label,
+                );
+            }
+            break :blk try getOrUploadPackedORMTextureSlot(
+                texture_cache,
+                texture_cache_count,
+                document,
+                primary_index,
+                occlusion_image_index,
+                gpa,
+                png_arena,
+                device,
+                transfer,
+                textures,
+                label,
+            );
+        } else try getOrUploadPackedORMTextureSlot(
+            texture_cache,
+            texture_cache_count,
+            document,
+            null,
+            occlusion_image_index,
+            gpa,
+            png_arena,
+            device,
+            transfer,
+            textures,
+            label,
+        );
+        material.orm_texture = @fromBackingInt(orm_slot_index);
+        material.occlusion_strength = std.math.clamp(occlusion_ref.strength, 0.0, 1.0);
+    } else if (metallic_roughness_image) |primary_index| {
+        const slot_index = try getOrUploadGLBTextureSlot(
+            texture_cache,
+            texture_cache_count,
+            document,
+            primary_index,
+            .r8g8b8a8_unorm,
+            gpa,
+            png_arena,
+            device,
+            transfer,
+            textures,
+            label,
+        );
+        material.orm_texture = @fromBackingInt(slot_index);
+        material.occlusion_strength = 0.0;
+    }
+
+    if (glb_material.normal_texture) |normal_ref| {
+        if (document.textures[@as(usize, normal_ref.index)].source) |image_index| {
+            const slot_index = try getOrUploadGLBTextureSlot(
+                texture_cache,
+                texture_cache_count,
+                document,
+                image_index,
+                .r8g8b8a8_unorm,
+                gpa,
+                png_arena,
+                device,
+                transfer,
+                textures,
+                label,
+            );
+            material.normal_texture = @fromBackingInt(slot_index);
+            material.normal_scale = normal_ref.scale;
+        }
+    }
+    if (glb_material.emissive_texture) |texture_ref| {
+        if (document.textures[@as(usize, texture_ref.index)].source) |image_index| {
+            const slot_index = try getOrUploadGLBTextureSlot(
+                texture_cache,
+                texture_cache_count,
+                document,
+                image_index,
+                .r8g8b8a8_srgb,
+                gpa,
+                png_arena,
+                device,
+                transfer,
+                textures,
+                label,
+            );
+            material.emissive_texture = @fromBackingInt(slot_index);
+        }
+    }
+    return material;
+}
+
+/// Computes `global[joint_node] * inverse_bind[joint]` directly from the glTF default scene
+/// graph so `Scene3D` derives accurate rest-pose skinned bounds without importing `animation.zig`.
+fn computeGLBRestSkinMatrices(
+    document: *const glb.Document,
+    skin: glb.Skin,
+    scratch: std.mem.Allocator,
+    diagnostic: *?[]const u8,
+) ![]Mat4 {
+    assert(skin.joints.len > 0);
+    assert(skin.joints.len <= skin_joint_count_max);
+
+    const node_globals = try scratch.alloc(Mat4, document.nodes.len);
+    @memset(node_globals, Mat4.identity);
+
+    var walker = document.sceneWalker(null);
+    while (try walker.next(diagnostic)) |visited| {
+        node_globals[@as(usize, visited.node_index)] =
+            Mat4.fromColumnMajorArray(visited.world_matrix);
+    }
+
+    const rest_matrices = try scratch.alloc(Mat4, skin.joints.len);
+    for (skin.joints, 0..) |joint_node_index, joint_usize| {
+        const inverse_bind: Mat4 = if (skin.inverse_bind_matrices) |accessor_index|
+            Mat4.fromColumnMajorArray(try document.readElement(
+                accessor_index,
+                [16]f32,
+                @intCast(joint_usize),
+                diagnostic,
+            ))
+        else
+            Mat4.identity;
+        rest_matrices[joint_usize] = node_globals[@as(usize, joint_node_index)].mul(inverse_bind);
+    }
+    return rest_matrices;
+}
+
+const PackedSkinWeights = struct {
+    joints: [4]u16,
+    weights: [4]u16,
+};
+
+/// Validates joint indices for active weights, zeroes unused joint lanes (glTF allows arbitrary
+/// indices when weight == 0), normalizes weights, and quantizes to UNORM16 with exact sum `65535`.
+fn packSkinnedWeights(
+    raw_joints: [4]u16,
+    raw_weights: [4]f32,
+    joint_count: u32,
+) error{ InvalidSkinWeight, SkinJointIndexOutOfRange }!PackedSkinWeights {
+    assert(joint_count > 0);
+    assert(joint_count <= skin_joint_count_max);
+
+    var sanitized_joints = [4]u16{ 0, 0, 0, 0 };
+    var sanitized_weights = [4]f32{ 0.0, 0.0, 0.0, 0.0 };
+    var weight_sum: f32 = 0.0;
+    for (0..4) |lane| {
+        const weight = raw_weights[lane];
+        if (!std.math.isFinite(weight) or weight < 0.0) return error.InvalidSkinWeight;
+        if (weight == 0.0) {
+            sanitized_joints[lane] = 0;
+            sanitized_weights[lane] = 0.0;
+        } else {
+            if (raw_joints[lane] >= joint_count) return error.SkinJointIndexOutOfRange;
+            sanitized_joints[lane] = raw_joints[lane];
+            sanitized_weights[lane] = weight;
+            weight_sum += weight;
+        }
+    }
+
+    if (weight_sum <= 1e-6) {
+        return .{
+            .joints = .{ 0, 0, 0, 0 },
+            .weights = .{ 65535, 0, 0, 0 },
+        };
+    }
+
+    const inverse_sum = 1.0 / weight_sum;
+    assert(std.math.isFinite(inverse_sum));
+
+    var quantized = [4]u16{ 0, 0, 0, 0 };
+    var quantized_sum: i32 = 0;
+    var max_lane: usize = 0;
+    var max_weight: f32 = -1.0;
+    for (0..4) |lane| {
+        const normalized = sanitized_weights[lane] * inverse_sum;
+        if (normalized > max_weight) {
+            max_weight = normalized;
+            max_lane = lane;
+        }
+        const scaled = std.math.clamp(@round(normalized * 65535.0), 0.0, 65535.0);
+        const value: u16 = @intFromFloat(scaled);
+        quantized[lane] = value;
+        quantized_sum += @as(i32, value);
+    }
+
+    const drift: i32 = 65535 - quantized_sum;
+    const adjusted = @as(i32, quantized[max_lane]) + drift;
+    assert(adjusted >= 0);
+    assert(adjusted <= 65535);
+    quantized[max_lane] = @intCast(adjusted);
+
+    // If rounding pushed a tiny non-zero lane to 0, zero its joint index too.
+    for (0..4) |lane| {
+        if (quantized[lane] == 0) sanitized_joints[lane] = 0;
+    }
+
+    assert(
+        @as(u32, quantized[0]) +
+            @as(u32, quantized[1]) +
+            @as(u32, quantized[2]) +
+            @as(u32, quantized[3]) == 65535,
+    );
+    return .{
+        .joints = sanitized_joints,
+        .weights = quantized,
+    };
+}
+
+fn normalizeRawNormal(raw: [3]f32) [3]f32 {
+    const length_sq = raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2];
+    if (length_sq <= 1e-20 or !std.math.isFinite(length_sq)) {
+        return .{ 0.0, 1.0, 0.0 };
+    }
+    const inverse_length = 1.0 / @sqrt(length_sq);
+    return .{
+        raw[0] * inverse_length,
+        raw[1] * inverse_length,
+        raw[2] * inverse_length,
+    };
+}
+
+fn orthogonalizeRawTangent(normal: [3]f32, raw_tangent: [4]f32) [4]f32 {
+    const dot_normal =
+        raw_tangent[0] * normal[0] + raw_tangent[1] * normal[1] + raw_tangent[2] * normal[2];
+    const orthogonal = [3]f32{
+        raw_tangent[0] - normal[0] * dot_normal,
+        raw_tangent[1] - normal[1] * dot_normal,
+        raw_tangent[2] - normal[2] * dot_normal,
+    };
+    const length_sq =
+        orthogonal[0] * orthogonal[0] +
+        orthogonal[1] * orthogonal[1] +
+        orthogonal[2] * orthogonal[2];
+    const handedness: f32 = if (raw_tangent[3] < 0.0) -1.0 else 1.0;
+    if (length_sq <= 1e-20 or !std.math.isFinite(length_sq)) {
+        return .{ 0.0, 0.0, 0.0, handedness };
+    }
+    const inverse_length = 1.0 / @sqrt(length_sq);
+    return .{
+        orthogonal[0] * inverse_length,
+        orthogonal[1] * inverse_length,
+        orthogonal[2] * inverse_length,
+        handedness,
+    };
+}
+
+fn synthesizeSmoothNormalsSkinned(vertices: []SkinnedVertex3D, indices: []const u32) void {
+    assert(indices.len % 3 == 0);
+
+    var triangle_start: usize = 0;
+    while (triangle_start + 2 < indices.len) : (triangle_start += 3) {
+        const index_a: usize = @intCast(indices[triangle_start]);
+        const index_b: usize = @intCast(indices[triangle_start + 1]);
+        const index_c: usize = @intCast(indices[triangle_start + 2]);
+        const face_normal = glb.computeFlatNormal(
+            vertices[index_a].position,
+            vertices[index_b].position,
+            vertices[index_c].position,
+        );
+        for ([_]usize{ index_a, index_b, index_c }) |vertex_index| {
+            vertices[vertex_index].normal[0] += face_normal[0];
+            vertices[vertex_index].normal[1] += face_normal[1];
+            vertices[vertex_index].normal[2] += face_normal[2];
+        }
+    }
+    for (vertices) |*vertex| {
+        vertex.normal = normalizeRawNormal(vertex.normal);
+    }
+}
+
+fn computeSkinnedBindAABB(vertices: []const SkinnedVertex3D) AABB3 {
+    assert(vertices.len > 0);
+    var bounds = AABB3.init(
+        Vec3.fromArray(vertices[0].position),
+        Vec3.fromArray(vertices[0].position),
+    );
+    for (vertices[1..]) |vertex| {
+        bounds.expandPoint(Vec3.fromArray(vertex.position));
+    }
+    return bounds;
+}
+
+fn computeSkinnedRestAABB(
+    vertices: []const SkinnedVertex3D,
+    rest_skin_matrices: []const Mat4,
+) AABB3 {
+    assert(vertices.len > 0);
+    assert(rest_skin_matrices.len > 0);
+
+    var bounds: AABB3 = undefined;
+    for (vertices, 0..) |vertex, vertex_index| {
+        const point = skinPointCPU(
+            vertex.position,
+            vertex.joints,
+            vertex.weights,
+            rest_skin_matrices,
+        );
+        if (vertex_index == 0) {
+            bounds = AABB3.init(point, point);
+        } else {
+            bounds.expandPoint(point);
+        }
+    }
+    return bounds;
+}
+
+fn skinPointCPU(
+    position: [3]f32,
+    joints: [4]u16,
+    weights_unorm16: [4]u16,
+    skin_matrices: []const Mat4,
+) Vec3 {
+    const inv_65535: f32 = 1.0 / 65535.0;
+    var result = Vec3.zero;
+    for (0..4) |lane| {
+        if (weights_unorm16[lane] == 0) continue;
+        const weight = @as(f32, @floatFromInt(weights_unorm16[lane])) * inv_65535;
+        const matrix = skin_matrices[@as(usize, joints[lane])];
+        const transformed = matrix.mulVec4(.{ position[0], position[1], position[2], 1.0 });
+        result.x += transformed[0] * weight;
+        result.y += transformed[1] * weight;
+        result.z += transformed[2] * weight;
+    }
+    return result;
+}
+
+/// Expands a rest-pose AABB into an isotropic sphere-enclosing cube scaled by `padding_factor`
+/// so animated limbs, tails, and swings stay inside camera and shadow OBB frustum tests.
+fn padBoundsForSkinning(rest_aabb: AABB3, padding_factor: f32) LocalBounds {
+    assert(std.math.isFinite(padding_factor));
+    assert(padding_factor >= 1.0);
+
+    const rest_half = rest_aabb.extent().scale(0.5);
+    const padded_radius = @max(rest_half.length() * padding_factor, 1e-4);
+    assert(std.math.isFinite(padded_radius));
+    return .{
+        .center = rest_aabb.center(),
+        .half_extents = Vec3.splat(padded_radius),
+    };
+}
+
 fn transformPointMatrix4(matrix: [16]f32, point: [3]f32) [3]f32 {
     return .{
         matrix[0] * point[0] + matrix[4] * point[1] + matrix[8] * point[2] + matrix[12],
@@ -3457,4 +5287,310 @@ test "buildIndirectBatches 3-way frustum culling splits shadow_only, both, and c
     try std.testing.expectEqual(@as(u32, 4), frame_instances[1].material_index);
     try std.testing.expectEqual(@as(u32, 1), frame_instances[2].material_index);
     try std.testing.expectEqual(@as(u32, 2), frame_instances[3].material_index);
+}
+
+test "packSkinnedWeights sanitizes unused lanes, normalizes, and sums exactly to 65535" {
+    // Lane 3 has weight 0.0 with an out-of-range joint index (legal in glTF); must zero cleanly.
+    const packed_ok = try packSkinnedWeights(
+        .{ 2, 5, 1, 999 },
+        .{ 0.3, 0.3, 0.3, 0.0 },
+        8,
+    );
+    try std.testing.expectEqual(@as(u16, 2), packed_ok.joints[0]);
+    try std.testing.expectEqual(@as(u16, 5), packed_ok.joints[1]);
+    try std.testing.expectEqual(@as(u16, 1), packed_ok.joints[2]);
+    try std.testing.expectEqual(@as(u16, 0), packed_ok.joints[3]);
+    try std.testing.expectEqual(@as(u16, 0), packed_ok.weights[3]);
+    const sum: u32 =
+        @as(u32, packed_ok.weights[0]) +
+        @as(u32, packed_ok.weights[1]) +
+        @as(u32, packed_ok.weights[2]) +
+        @as(u32, packed_ok.weights[3]);
+    try std.testing.expectEqual(@as(u32, 65535), sum);
+
+    // All-zero weights fall back cleanly to joint 0 with full weight.
+    const fallback = try packSkinnedWeights(.{ 7, 8, 9, 10 }, .{ 0.0, 0.0, 0.0, 0.0 }, 4);
+    try std.testing.expectEqual([4]u16{ 0, 0, 0, 0 }, fallback.joints);
+    try std.testing.expectEqual([4]u16{ 65535, 0, 0, 0 }, fallback.weights);
+
+    // Active weight on out-of-range joint or negative weight fails loudly.
+    try std.testing.expectError(
+        error.SkinJointIndexOutOfRange,
+        packSkinnedWeights(.{ 4, 0, 0, 0 }, .{ 1.0, 0.0, 0.0, 0.0 }, 4),
+    );
+    try std.testing.expectError(
+        error.InvalidSkinWeight,
+        packSkinnedWeights(.{ 0, 0, 0, 0 }, .{ -0.5, 1.0, 0.0, 0.0 }, 4),
+    );
+}
+
+test "computeSkinnedRestAABB scales by rest skin matrices and pads isotropically" {
+    const rest_matrices = [_]Mat4{
+        Mat4.fromTRS(Vec3.zero, math.Quaternion.identity, Vec3.splat(0.01)),
+    };
+    const vertices = [_]SkinnedVertex3D{
+        .{
+            .position = .{ -100.0, 0.0, -100.0 },
+            .normal = .{ 0.0, 1.0, 0.0 },
+            .uv = .{ 0.0, 0.0 },
+            .tangent = .{ 0.0, 0.0, 0.0, 1.0 },
+            .joints = .{ 0, 0, 0, 0 },
+            .weights = .{ 65535, 0, 0, 0 },
+        },
+        .{
+            .position = .{ 100.0, 200.0, 100.0 },
+            .normal = .{ 0.0, 1.0, 0.0 },
+            .uv = .{ 1.0, 1.0 },
+            .tangent = .{ 0.0, 0.0, 0.0, 1.0 },
+            .joints = .{ 0, 0, 0, 0 },
+            .weights = .{ 65535, 0, 0, 0 },
+        },
+    };
+    const rest_aabb = computeSkinnedRestAABB(&vertices, &rest_matrices);
+    try std.testing.expectApproxEqAbs(@as(f32, -1.0), rest_aabb.min.x, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), rest_aabb.min.y, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), rest_aabb.max.x, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), rest_aabb.max.y, 1e-5);
+
+    const padded = padBoundsForSkinning(rest_aabb, 1.25);
+    const expected_radius = @sqrt(@as(f32, 3.0)) * 1.25;
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), padded.center.x, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), padded.center.y, 1e-5);
+    try std.testing.expectApproxEqAbs(expected_radius, padded.half_extents.x, 1e-5);
+    try std.testing.expectApproxEqAbs(expected_radius, padded.half_extents.y, 1e-5);
+    try std.testing.expectApproxEqAbs(expected_radius, padded.half_extents.z, 1e-5);
+}
+
+test "validateSkinnedVertices rejects out-of-range zero-weight joints and unnormalized weights" {
+    const valid_vertex: SkinnedVertex3D = .{
+        .position = .{ 0.0, 1.0, 0.0 },
+        .normal = .{ 0.0, 1.0, 0.0 },
+        .uv = .{ 0.5, 0.5 },
+        .tangent = .{ 1.0, 0.0, 0.0, 1.0 },
+        .joints = .{ 0, 1, 2, 3 },
+        .weights = .{ 32768, 32767, 0, 0 },
+    };
+    try validateSkinnedVertices(&.{valid_vertex}, 4);
+
+    // Zero-weight lane still gets read by the vertex shader, so out-of-range joints must fail.
+    var bad_zero_weight_joint = valid_vertex;
+    bad_zero_weight_joint.joints = .{ 0, 300, 0, 0 };
+    bad_zero_weight_joint.weights = .{ 65535, 0, 0, 0 };
+    try std.testing.expectError(
+        error.SkinJointIndexOutOfRange,
+        validateSkinnedVertices(&.{bad_zero_weight_joint}, 4),
+    );
+
+    var bad_active_joint = valid_vertex;
+    bad_active_joint.joints = .{ 4, 0, 0, 0 };
+    bad_active_joint.weights = .{ 65535, 0, 0, 0 };
+    try std.testing.expectError(
+        error.SkinJointIndexOutOfRange,
+        validateSkinnedVertices(&.{bad_active_joint}, 4),
+    );
+
+    var zero_weights = valid_vertex;
+    zero_weights.weights = .{ 0, 0, 0, 0 };
+    try std.testing.expectError(
+        error.InvalidSkinWeights,
+        validateSkinnedVertices(&.{zero_weights}, 4),
+    );
+
+    var under_sum_weights = valid_vertex;
+    under_sum_weights.weights = .{ 65534, 0, 0, 0 };
+    try std.testing.expectError(
+        error.InvalidSkinWeights,
+        validateSkinnedVertices(&.{under_sum_weights}, 4),
+    );
+
+    var over_sum_weights = valid_vertex;
+    over_sum_weights.weights = .{ 40000, 40000, 0, 0 };
+    try std.testing.expectError(
+        error.InvalidSkinWeights,
+        validateSkinnedVertices(&.{over_sum_weights}, 4),
+    );
+}
+
+test "resolveSkinOffsetForMesh routes bind_pose and release fallbacks to rest_skin_offset" {
+    const rest_offset: u32 = skin_joint_count_max + 4096;
+    const skin_poses = [_]SkinPoseSpan{
+        .{ .first_matrix = 0, .joint_count = @intCast(skin_joint_count_max) },
+        .{ .first_matrix = skin_joint_count_max, .joint_count = 12 },
+        .{ .first_matrix = skin_joint_count_max + 12, .joint_count = 24 },
+    };
+
+    try std.testing.expectEqual(@as(u32, 0), resolveSkinOffsetForMesh(&skin_poses, 0, 24, 0));
+    try std.testing.expectEqual(
+        rest_offset,
+        resolveSkinOffsetForMesh(&skin_poses, 0, 24, rest_offset),
+    );
+    try std.testing.expectEqual(
+        skin_joint_count_max + 12,
+        resolveSkinOffsetForMesh(&skin_poses, 2, 24, rest_offset),
+    );
+    if (builtin.mode != .debug) {
+        try std.testing.expectEqual(
+            rest_offset,
+            resolveSkinOffsetForMesh(&skin_poses, 1, 24, rest_offset),
+        );
+    }
+}
+
+test "buildSkinnedIndirectBatches propagates skin offsets, 3-way culls, and chains material slots" {
+    const unit_bounds: LocalBounds = .{
+        .center = Vec3.zero,
+        .half_extents = Vec3.splat(0.5),
+    };
+    const glb_rest_skin_offset: u32 = skin_joint_count_max + 4096;
+    const meshes = [_]SkinnedMeshRange{
+        .{
+            .first_index = 0,
+            .index_count = 36,
+            .vertex_offset = 0,
+            .required_joint_count = 24,
+            .rest_skin_offset = glb_rest_skin_offset,
+            .bounds = unit_bounds,
+        },
+    };
+    const model_primitives = [_]SkinnedModelPrimitive{
+        .{
+            .mesh = @fromBackingInt(0),
+            .material = .{ .base_color = .{ 1.0, 0.5, 0.2, 1.0 }, .cast_shadows = true },
+        },
+    };
+    const models = [_]SkinnedModelRecord{
+        .{
+            .first_primitive = 0,
+            .joint_count = 24,
+            .bounds = .{ .min = Vec3.splat(-0.5), .max = Vec3.splat(0.5) },
+        },
+    };
+    const model_primitive_counts = [_]u32{1};
+    const user_materials = [_]Material{
+        .{ .cast_shadows = true },
+    };
+    const skin_poses = [_]SkinPoseSpan{
+        .{ .first_matrix = 0, .joint_count = @intCast(skin_joint_count_max) },
+        .{ .first_matrix = skin_joint_count_max, .joint_count = 24 },
+        .{ .first_matrix = skin_joint_count_max + 24, .joint_count = 45 },
+    };
+
+    const camera_frustum = Frustum.fromViewProjection(
+        Mat4.orthographicVulkan(-5.0, 5.0, -5.0, 5.0, -5.0, 5.0),
+        true,
+    );
+    const shadow_frustum = Frustum.fromViewProjection(
+        Mat4.orthographicVulkan(-15.0, 0.0, -5.0, 5.0, -5.0, 5.0),
+        false,
+    );
+
+    const draws = [_]SkinnedDrawCommand3D{
+        .{
+            .model = .{
+                .model = @fromBackingInt(0),
+                .transform = Transform.init(
+                    Vec3.init(3.0, 0.0, 0.0),
+                    math.Quaternion.identity,
+                    Vec3.one,
+                ),
+                .skin_slot = 2, // camera_only
+            },
+        },
+        .{
+            .mesh = .{
+                .mesh = @fromBackingInt(0),
+                .transform = Transform.init(
+                    Vec3.init(-2.0, 0.0, 0.0),
+                    math.Quaternion.identity,
+                    Vec3.one,
+                ),
+                .material_index = 0,
+                .skin_slot = 1, // both
+            },
+        },
+        .{
+            .model = .{
+                .model = @fromBackingInt(0),
+                .transform = Transform.init(
+                    Vec3.init(-10.0, 0.0, 0.0),
+                    math.Quaternion.identity,
+                    Vec3.one,
+                ),
+                .skin_slot = 0, // shadow_only (.bind_pose)
+            },
+        },
+        .{
+            .model = .{
+                .model = @fromBackingInt(0),
+                .transform = Transform.init(
+                    Vec3.init(30.0, 0.0, 0.0),
+                    math.Quaternion.identity,
+                    Vec3.one,
+                ),
+                .skin_slot = 1, // culled
+            },
+        },
+    };
+
+    var shadow_only_counts: [1]u32 = undefined;
+    var both_counts: [1]u32 = undefined;
+    var camera_only_counts: [1]u32 = undefined;
+    var shadow_only_cursors: [1]u32 = undefined;
+    var both_cursors: [1]u32 = undefined;
+    var camera_only_cursors: [1]u32 = undefined;
+    var visibility: [4]InstanceVisibility = undefined;
+    var primitive_material_slots: [1]u32 = undefined;
+    var frame_instances: [4]GPUSkinnedInstance = undefined;
+    var main_commands: [1]vk.DrawIndexedIndirectCommand = undefined;
+    var shadow_commands: [1]vk.DrawIndexedIndirectCommand = undefined;
+
+    const result = buildSkinnedIndirectBatches(
+        .{
+            .meshes = &meshes,
+            .models = &models,
+            .model_primitive_counts = &model_primitive_counts,
+            .model_primitives = &model_primitives,
+            .user_materials = &user_materials,
+            .skin_poses = &skin_poses,
+            .draws = &draws,
+            .initial_material_slot = 5,
+            .camera_frustum = camera_frustum,
+            .shadow_frustum = shadow_frustum,
+        },
+        .{
+            .mesh_shadow_only_counts = &shadow_only_counts,
+            .mesh_both_counts = &both_counts,
+            .mesh_camera_only_counts = &camera_only_counts,
+            .mesh_shadow_only_cursors = &shadow_only_cursors,
+            .mesh_both_cursors = &both_cursors,
+            .mesh_camera_only_cursors = &camera_only_cursors,
+            .instance_visibility = &visibility,
+            .model_primitive_material_slots = &primitive_material_slots,
+        },
+        .{
+            .frame_instances = &frame_instances,
+            .main_commands = &main_commands,
+            .shadow_commands = &shadow_commands,
+        },
+    );
+
+    try std.testing.expectEqual(@as(u32, 3), result.emitted_instance_count);
+    try std.testing.expectEqual(@as(u32, 2), result.camera_instance_count);
+    try std.testing.expectEqual(@as(u32, 1), result.main_command_count);
+    try std.testing.expectEqual(@as(u32, 1), result.shadow_command_count);
+    try std.testing.expectEqual(@as(u32, 6), result.gpu_material_count);
+    try std.testing.expectEqual(@as(u32, 5), primitive_material_slots[0]);
+
+    // Shadow covers `[shadow_only | both]` (0..2); Main covers `[both | camera_only]` (1..3).
+    try std.testing.expectEqual(@as(u32, 0), shadow_commands[0].first_instance);
+    try std.testing.expectEqual(@as(u32, 2), shadow_commands[0].instance_count);
+    try std.testing.expectEqual(@as(u32, 1), main_commands[0].first_instance);
+    try std.testing.expectEqual(@as(u32, 2), main_commands[0].instance_count);
+
+    try std.testing.expectEqual(glb_rest_skin_offset, frame_instances[0].skin_offset);
+    try std.testing.expectEqual(@as(u32, 5), frame_instances[0].material_index);
+    try std.testing.expectEqual(skin_joint_count_max, frame_instances[1].skin_offset);
+    try std.testing.expectEqual(@as(u32, 0), frame_instances[1].material_index);
+    try std.testing.expectEqual(skin_joint_count_max + 24, frame_instances[2].skin_offset);
+    try std.testing.expectEqual(@as(u32, 5), frame_instances[2].material_index);
 }
