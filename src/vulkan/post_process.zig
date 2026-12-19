@@ -761,8 +761,10 @@ pub fn recordToneMapDraw(
     assert(self.bloom_chain.image.image != .null);
     assert(self.linear_clamp_sampler.handle != .null);
     assert(self.tonemap_pipeline.handle != .null);
-    assert(extent.width == self.hdr_image.width);
-    assert(extent.height == self.hdr_image.height);
+    // `extent` is the swapchain; `hdr_image` may be smaller or larger (`render_scale`), and the
+    // shader resamples it by UV.
+    assert(extent.width > 0);
+    assert(extent.height > 0);
     assert(debug_inspect.hiz_view != .null);
     assert(debug_inspect.hiz_mip_count >= 1);
     assert(debug_inspect.normal_roughness_view != .null);

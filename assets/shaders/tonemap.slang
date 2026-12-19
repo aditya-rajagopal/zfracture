@@ -1,7 +1,8 @@
 // Minimal AgX display transform with ASC-CDL look grading (Troy Sobotka / Benjamin Wrensch),
 // plus post-pass inspection views for the stored MRT G-Buffer and linear Hi-Z depth pyramid.
-// Reads 1:1 linear HDR radiance via texel Load, optionally composites half-res bloom before
-// exposure/AgX, and outputs linear Rec.709/sRGB for the hardware sRGB swapchain.
+// Resamples linear HDR radiance to the swapchain (the 3D targets may render at a different size,
+// `Environment3D.render_scale`), optionally composites half-res bloom before exposure/AgX, and
+// outputs linear Rec.709/sRGB for the hardware sRGB swapchain.
 
 struct ToneMapPushConstants {
     float exposure_scale;
@@ -11,7 +12,8 @@ struct ToneMapPushConstants {
     float3 power;
     float bloom_intensity; // 0.0 skips sampling bloom_texture.
     // Matches `Renderer.DebugView`: 0 = lit, 1..3 = mesh bypass, 4 = G-Buf norm|rough,
-    // 5 = G-Buf albedo|AO, 6 = Hi-Z min depth, 7 = Hi-Z max depth, 8 = GI irradiance.
+    // 5 = G-Buf albedo|AO, 6 = Hi-Z min depth, 7 = Hi-Z max depth, 8 = GI irradiance,
+    // 9 = GI Cascade 0 mask.
     uint debug_view;
     uint hiz_mip;
     float clip_near;
@@ -172,9 +174,17 @@ VertexOutput vertexMain(uint vertex_id : SV_VertexID) {
     return output;
 }
 
+// The 3D render-target texel under a swapchain UV, for point-sampled debug views.
+int2 renderTargetPixel(float2 uv) {
+    uint width = 0;
+    uint height = 0;
+    hdr_texture.GetDimensions(width, height);
+    return min(int2(uv * float2(float(width), float(height))), int2(width, height) - 1);
+}
+
 [shader("fragment")]
 float4 fragmentMain(VertexOutput input) : SV_Target {
-    int2 pixel = int2(input.position.xy);
+    int2 pixel = renderTargetPixel(input.uv);
     if (push.debug_view == 4) {
         return debugNormalRoughness(pixel, input.uv.x);
     }
@@ -188,11 +198,13 @@ float4 fragmentMain(VertexOutput input) : SV_Target {
         return debugHiZDepth(input.uv, true);
     }
 
-    if (push.debug_view == 8 && push.gi_active == 0) {
+    if ((push.debug_view == 8 || push.debug_view == 9) && push.gi_active == 0) {
         return float4(0.25, 0.25, 0.25, 1.0);
     }
 
-    float3 hdr = hdr_texture.Load(int3(pixel, 0)).rgb;
+    // View 9 (GI C0 mask) writes raw occlusion fractions and returns below without tone mapping.
+    // Bilinear: exact at `render_scale = 1` (every UV is a texel centre), a soft upscale below.
+    float3 hdr = hdr_texture.SampleLevel(linear_sampler, input.uv, 0.0).rgb;
     if (push.debug_view != 0 && push.debug_view != 8) {
         return float4(hdr, 1.0);
     }

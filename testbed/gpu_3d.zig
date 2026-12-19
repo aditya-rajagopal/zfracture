@@ -128,7 +128,8 @@ pub fn main(init: std.process.Init) !void {
     std.log.info(
         "Controls: ESDF ground pan, Scroll zoom, C ARPG/Orbit (Orbit: LMB orbit, RMB pan), " ++
             "R reset camera, 1/2/3 Fox clip (Survey/Walk/Run), N sun on/off, L sun orbit, " ++
-            "V debug view, ,/. Hi-Z mip, G GI on/off, P GI probe spacing, H shadows, " ++
+            "V debug view, ,/. Hi-Z mip, G GI on/off, P GI probe spacing, U render scale, " ++
+            "J GI march step, O GI distance scale, I GI directions, H shadows, " ++
             "T AgX look, B bloom, [/] exposure EV, K hot-swap floor texture, M GPU timestamps, " ++
             "Space pause, Alt+Enter fullscreen, Esc quit",
         .{},
@@ -162,6 +163,10 @@ pub fn main(init: std.process.Init) !void {
     var shadow_quality: ShadowQuality = .high;
     var gi_enabled = true;
     var gi_probe_spacing: GIProbeSpacing = .auto;
+    var render_scale_index: u32 = 0;
+    var march_step_index: u32 = 0;
+    var distance_scale_index: u32 = 0;
+    var direction_multiplier: u32 = 1;
     var use_punchy_look = true;
     var bloom_enabled = true;
     var gpu_timestamps_enabled = renderer.gpuTimestampsEnabled();
@@ -216,6 +221,32 @@ pub fn main(init: std.process.Init) !void {
         if (action.toggle_gi) {
             gi_enabled = !gi_enabled;
             std.log.info("GI: {s}", .{if (gi_enabled) "on" else "off"});
+        }
+        if (action.cycle_direction_multiplier) {
+            direction_multiplier = if (direction_multiplier >= GI3D.direction_multiplier_max)
+                1
+            else
+                direction_multiplier * 2;
+            std.log.info("GI direction multiplier: {d}x", .{direction_multiplier});
+        }
+        if (action.cycle_distance_scale) {
+            distance_scale_index =
+                (distance_scale_index + 1) % @as(u32, distance_scale_steps.len);
+            std.log.info(
+                "GI cascade 0 distance scale: {d:.1}",
+                .{distance_scale_steps[distance_scale_index]},
+            );
+        }
+        if (action.cycle_march_step) {
+            march_step_index = (march_step_index + 1) % @as(u32, march_step_pixels_steps.len);
+            std.log.info(
+                "GI march step max: {d}px",
+                .{march_step_pixels_steps[march_step_index]},
+            );
+        }
+        if (action.cycle_render_scale) {
+            render_scale_index = (render_scale_index + 1) % @as(u32, render_scale_steps.len);
+            std.log.info("Render scale: {d:.2}", .{render_scale_steps[render_scale_index]});
         }
         if (action.cycle_gi_probe_spacing) {
             gi_probe_spacing = gi_probe_spacing.next();
@@ -341,13 +372,16 @@ pub fn main(init: std.process.Init) !void {
         const gi: GI3D = .{
             .enabled = gi_enabled,
             .probe_spacing = gi_probe_spacing,
-            .temporal_blend_alpha = 0.7,
+            .march_step_pixels_max = march_step_pixels_steps[march_step_index],
+            .cascade_zero_distance_scale = distance_scale_steps[distance_scale_index],
+            .direction_multiplier = direction_multiplier,
         };
         const environment: Environment3D = .{
             .lighting = buildSceneLighting(light_elapsed_seconds, sun_enabled),
             .shadow = shadow,
             .gi = gi,
             .post_process = post_process,
+            .render_scale = render_scale_steps[render_scale_index],
         };
         const clear_color = if (sun_enabled) background_clear_srgb else fr.Color.black;
         const command_buffer = renderer.beginDrawing3D(
@@ -406,6 +440,10 @@ pub fn main(init: std.process.Init) !void {
             shadow_quality,
             gi_enabled,
             gi_probe_spacing,
+            march_step_pixels_steps[march_step_index],
+            distance_scale_steps[distance_scale_index],
+            direction_multiplier,
+            render_scale_steps[render_scale_index],
             use_punchy_look,
             bloom_enabled,
             gpu_timestamps_enabled,
@@ -441,12 +479,26 @@ pub fn main(init: std.process.Init) !void {
                 .high_4096 => .ultra,
             } else .off;
         }
+        if (report.render_scale_rejected) |rejection| {
+            std.log.warn(
+                "Render scale {d:.2} rejected ({t}); keeping {d:.2}",
+                .{ rejection.requested, rejection.reason, rejection.active },
+            );
+            for (render_scale_steps, 0..) |step, index| {
+                if (step == rejection.active) render_scale_index = @intCast(index);
+            }
+        }
         if (report.gi_rejected) |rejection| {
             std.log.warn(
-                "GI resize rejected ({t}); reverting probe spacing to {s}",
-                .{ rejection.reason, rejection.active.label() },
+                "GI resize rejected ({t}); reverting to probe spacing {s} with {d}x directions",
+                .{
+                    rejection.reason,
+                    rejection.active.label(),
+                    rejection.active_direction_multiplier,
+                },
             );
             gi_probe_spacing = rejection.active;
+            direction_multiplier = rejection.active_direction_multiplier;
         }
         if (report.dropped_quad_count > 0 or
             report.dropped_text_byte_count > 0 or
@@ -1121,6 +1173,21 @@ fn recordDungeonScene(
     );
     command_buffer.pushSkinnedModel(assets.character_large, character_transform, .bind_pose);
 
+    // South Fox Garden free-floating emitter: no fox body to occlude it, so any flicker in its
+    // floor pool comes from GI sampling rather than shadowing.
+    const wandering_emitter_material = command_buffer.pushMaterial(.{
+        .base_color = .{ 0.10, 0.10, 0.10, 1.0 },
+        .emissive_factor = .{ 9.0, 9.0, 6.5 }, // Warm white
+        .roughness = 0.25,
+        .metallic = 0.0,
+        .cast_shadows = false,
+    });
+    command_buffer.pushMesh(
+        assets.cube,
+        wanderingEmitterTransform(elapsed_seconds),
+        wandering_emitter_material,
+    );
+
     for (skinned_frame.roaming_foxes) |roaming_fox| {
         command_buffer.pushSkinnedModel(assets.fox_model, roaming_fox.transform, roaming_fox.skin);
         if (roaming_fox.head_model_matrix) |head_model_matrix| {
@@ -1140,6 +1207,31 @@ fn recordDungeonScene(
             command_buffer.pushMesh(assets.cube, socket_transform, emitter_material);
         }
     }
+}
+
+/// Free-floating 0.2 m emitter cube tracing a figure-eight inside the South Fox Garden pen
+/// (`x in [-4.5, 4.5], z in [8.2, 12.8]`), roughly at fox running speed, bobbing between 0.35 m
+/// and 1.15 m and spinning slowly.
+fn wanderingEmitterTransform(elapsed_seconds: f32) Transform {
+    assert(std.math.isFinite(elapsed_seconds));
+    assert(elapsed_seconds >= 0.0);
+
+    const path_angular_speed_rad_per_s: f32 = 0.55;
+    const bob_angular_speed_rad_per_s: f32 = 2.3;
+    const spin_angular_speed_rad_per_s: f32 = 0.9;
+    const path_phase = elapsed_seconds * path_angular_speed_rad_per_s;
+    const position = Vec3.init(
+        4.5 * @sin(path_phase),
+        0.75 + 0.40 * @sin(elapsed_seconds * bob_angular_speed_rad_per_s),
+        10.5 + 2.3 * @sin(2.0 * path_phase),
+    );
+    assert(position.y >= 0.35 - 1e-4);
+    assert(position.y <= 1.15 + 1e-4);
+    return Transform.init(
+        position,
+        Quaternion.rotateY(elapsed_seconds * spin_angular_speed_rad_per_s),
+        Vec3.splat(0.20),
+    );
 }
 
 /// Autonomous roaming fox in the South Fox Garden (`x in [-5.4, 5.4], z in [7.6, 13.4]`).
@@ -1564,6 +1656,18 @@ fn composeSocketTransform(
     return Transform.init(world_position, world_rotation, socket_scale);
 }
 
+/// `Environment3D.render_scale` steps cycled with `U`. Half scale on a high-DPI screen renders the
+/// 3D scene at about the window's point size, a quarter of the native pixels.
+const render_scale_steps = [_]f32{ 1.0, 0.75, 0.5 };
+
+/// `GI3D.march_step_pixels_max` steps cycled with `J`: the 4 px default, 1 px (the
+/// full-resolution reference, ~1.6x the GPU time at 1280x720), and the cheaper 16 px (~11% less).
+const march_step_pixels_steps = [_]u32{ 4, 1, 16 };
+
+/// `GI3D.cascade_zero_distance_scale` steps cycled with `O`: longer intervals stop the cascade
+/// merge from leaking light into shadows, at more GPU time and more popping of moving emitters.
+const distance_scale_steps = [_]f32{ 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0 };
+
 fn recordHudOverlay(
     command_buffer: *CommandBuffer3D,
     drawable_size: fr.Platform.PixelSize,
@@ -1575,6 +1679,10 @@ fn recordHudOverlay(
     shadow_quality: ShadowQuality,
     gi_enabled: bool,
     gi_probe_spacing: GIProbeSpacing,
+    march_step_pixels_max: u32,
+    cascade_zero_distance_scale: f32,
+    direction_multiplier: u32,
+    render_scale: f32,
     use_punchy_look: bool,
     bloom_enabled: bool,
     gpu_timestamps_enabled: bool,
@@ -1611,7 +1719,7 @@ fn recordHudOverlay(
         std.fmt.bufPrint(
             &probe_buffer,
             "auto({d}px)",
-            .{gi_probe_spacing.resolvePixels(drawable_size.height)},
+            .{gi_probe_spacing.resolvePixels()},
         ) catch "auto"
     else
         gi_probe_spacing.label();
@@ -1636,6 +1744,10 @@ fn recordHudOverlay(
             .{ timings.cpu_ms, timings.cpu_ms },
         ) catch "";
 
+    const render_extent = Renderer.renderExtent(
+        .{ .width = drawable_size.width, .height = drawable_size.height },
+        render_scale,
+    );
     var text_buffer: [512]u8 = undefined;
     const exposure_sign = if (exposure_ev >= 0.0) "+" else "";
     const hud_text = std.fmt.bufPrint(
@@ -1643,7 +1755,8 @@ fn recordHudOverlay(
         "{s}\n" ++
             "Cam[C]: {s} | View[V]: {s}{s}\n" ++
             "Sun[N]: {s} | Orbit[L]: {s} | Shadow[H]: {s}\n" ++
-            "GI[G]: {s} | Probe[P]: {s}\n" ++
+            "GI[G]: {s} | Probe[P]: {s} | Step[J]: {d}px\n" ++
+            "GI Dist[O]: {d:.1} | Dirs[I]: {d}x | Scale[U]: {d:.2} ({d}x{d})\n" ++
             "Look[T]: {s} | Bloom[B]: {s} | EV[[/]]: {s}{d:.2} | Anim[Spc]: {s}\n" ++
             "Fox[1/2/3]: {s} | 3D: {d}+{d}skin / {d} draws ({d} batches) | shadow: {d} ({d})",
         .{
@@ -1656,6 +1769,12 @@ fn recordHudOverlay(
             shadow_quality.label(),
             if (gi_enabled) "on" else "off",
             probe_label,
+            march_step_pixels_max,
+            cascade_zero_distance_scale,
+            direction_multiplier,
+            render_scale,
+            render_extent.width,
+            render_extent.height,
             if (use_punchy_look) "punchy" else "default",
             if (bloom_enabled) "on" else "off",
             exposure_sign,
@@ -1702,7 +1821,7 @@ fn recordHudOverlay(
         // On Apple Silicon / KosmicKrisp, Metal samples counters at encoder boundaries and batches
         // consecutive compute passes (`Hi-Z`, `GI Trace`/`GI Gather`, and `Bloom` when GI is off)
         // into the preceding encoder's span.
-        const gi_active = gi_enabled and (debug_view == .lit or debug_view == .gi_irradiance);
+        const gi_active = gi_enabled and debug_view.usesGI();
         const bloom_active = bloom_enabled and debug_view == .lit;
         const compute_batched = builtin.os.tag == .macos and
             passes.hiz_ms == 0.0 and
@@ -1723,7 +1842,7 @@ fn recordHudOverlay(
                     "Shadow       {d:>5.2}ms\n" ++
                     "Mesh (+comp) {d:>5.2}ms\n" ++
                     "Hi-Z       (batched)\n" ++
-                    "GI Mip+Tr  {s}\n" ++
+                    "GI Down+Tr {s}\n" ++
                     "GI Gather  {s}\n" ++
                     "GI Upsample  {d:>5.2}ms\n" ++
                     "Bloom      {s}\n" ++
@@ -1747,7 +1866,7 @@ fn recordHudOverlay(
                 "Shadow      {d:>5.2}ms\n" ++
                 "Mesh        {d:>5.2}ms\n" ++
                 "Hi-Z        {d:>5.2}ms\n" ++
-                "GI Mip+Tr   {d:>5.2}ms\n" ++
+                "GI Down+Tr  {d:>5.2}ms\n" ++
                 "GI Gather   {d:>5.2}ms\n" ++
                 "GI Upsample {d:>5.2}ms\n" ++
                 "Bloom       {d:>5.2}ms\n" ++
@@ -1856,6 +1975,10 @@ const SceneInput = struct {
         cycle_shadow_quality: bool = false,
         toggle_gi: bool = false,
         cycle_gi_probe_spacing: bool = false,
+        cycle_render_scale: bool = false,
+        cycle_march_step: bool = false,
+        cycle_distance_scale: bool = false,
+        cycle_direction_multiplier: bool = false,
         toggle_look_preset: bool = false,
         toggle_bloom: bool = false,
         toggle_gpu_timestamps: bool = false,
@@ -1924,6 +2047,18 @@ const SceneInput = struct {
                         },
                         .p => {
                             if (event == .key_pressed) action.cycle_gi_probe_spacing = true;
+                        },
+                        .u => {
+                            if (event == .key_pressed) action.cycle_render_scale = true;
+                        },
+                        .j => {
+                            if (event == .key_pressed) action.cycle_march_step = true;
+                        },
+                        .o => {
+                            if (event == .key_pressed) action.cycle_distance_scale = true;
+                        },
+                        .i => {
+                            if (event == .key_pressed) action.cycle_direction_multiplier = true;
                         },
                         .t => {
                             if (event == .key_pressed) action.toggle_look_preset = true;

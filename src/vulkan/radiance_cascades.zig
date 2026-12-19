@@ -1,3 +1,9 @@
+//! Screen-plane radiance cascades with 128-bit latitude occlusion masks: screen-space diffuse
+//! GI for the top-down ARPG camera (`docs/gi_screen_plane_cascades.md`). Each frame downsamples
+//! radiance and depth to half resolution, traces and merges every cascade top-down into two parity
+//! ping-pong atlases, projects Cascade 0 probes onto L2 SH, gathers them at half resolution, and
+//! composites the result additively onto `hdr_image`.
+
 const std = @import("std");
 const assert = std.debug.assert;
 const vk = @import("vulkan");
@@ -26,24 +32,35 @@ const Self = @This();
 // `extent: vk.Extent2D`, not `swapchain.extent`), or add a texel-snapped top-down 2.5D world
 // emissive/height capture around the player.
 
-atlases: CascadeAtlases,
-radiance_pyramid: RadiancePyramid,
+atlas: CascadeAtlas,
+downsampled: DownsampledScene,
+downsampled_depth_format: DownsampledDepthFormat,
 linear_clamp_sampler: LinearClampSampler,
-history: HistoryBuffers,
+half_resolution: HalfResolutionIrradiance,
 pipelines: RadianceCascadesPipelines,
 uniform_buffers: [frames_in_flight_max]HostBuffer,
 active_probe_spacing: GIProbeSpacing,
-previous_view_matrix: Mat4 = Mat4.identity,
-previous_view_projection: Mat4 = Mat4.identity,
-history_valid: bool = false,
-history_write_index: u1 = 0,
+active_direction_multiplier: u32,
+probe_grid_pan: ProbeGridPan = .{},
 
 pub const format: vk.Format = .r16g16b16a16_sfloat;
-pub const normal_history_format: vk.Format = .r8g8b8a8_snorm;
+pub const half_normal_format: vk.Format = .r8g8b8a8_snorm;
+pub const mask_format: vk.Format = .r32g32b32a32_uint;
+pub const latitude_band_count: u32 = 4;
+pub const trace_workgroup_width: u32 = 4;
+pub const trace_workgroup_height: u32 = 16;
+/// Matches `march_step_count_max` in `radiance_cascades.slang`. Enough for 1 px steps over every
+/// interval of an 8 px grid (`GI3D.march_step_pixels_max = 1`); longer intervals stretch their
+/// steps to fit.
+pub const march_step_count_max: u32 = 1024;
+/// Cascade cap (`docs/gi_screen_plane_cascades.md` section 4).
+pub const cascade_count_max: u32 = 8;
+/// Render heights above this count as high DPI: cascades `N >= 1` take steps twice as long.
+pub const high_dpi_height_min: u32 = 1600;
+/// L2 spherical-harmonic texels per Cascade 0 probe; matches `probe_sh_texel_count`.
+pub const probe_sh_texel_count: u32 = 9;
 pub const frames_in_flight_max: u32 = 2;
 pub const workgroup_size: u32 = 8;
-pub const cascade_count: u32 = 5;
-pub const base_angular_dim: u32 = 4;
 
 pub const gbuffer_read_stage: vk.PipelineStageFlags2 = .{
     .compute_shader = true,
@@ -55,8 +72,8 @@ pub const hiz_read_stage: vk.PipelineStageFlags2 = .{
 };
 pub const hdr_read_stage: vk.PipelineStageFlags2 = .{ .compute_shader = true };
 
-/// Optional GPU timestamp queries separating the prefiltered radiance pyramid build + 5-cascade
-/// trace/merge loop, half-resolution temporal gather, and fullscreen additive upsample inside
+/// Optional GPU timestamp queries separating the downsample + cascade trace/merge + SH
+/// projection, the half-resolution gather, and the fullscreen additive upsample inside
 /// `recordPass`.
 pub const PassTimestamps = struct {
     query_pool: vk.QueryPool = .null,
@@ -67,7 +84,6 @@ pub const PassTimestamps = struct {
 pub const PassInputs = struct {
     hdr_image: *const GPUImage,
     hiz_view: vk.ImageView,
-    hiz_mip_count: u32,
     normal_roughness_view: vk.ImageView,
     albedo_ao_view: vk.ImageView,
     frame_index: u32,
@@ -75,57 +91,53 @@ pub const PassInputs = struct {
     lighting: Lighting3D,
     gi: GI3D,
     debug_irradiance_only: bool,
+    /// Replace irradiance with the merged Cascade 0 latitude mask visualization.
+    debug_cascade_mask: bool = false,
     pass_timestamps: PassTimestamps = .{},
 };
 
 pub const InitError =
-    CascadeAtlases.InitError ||
-    RadiancePyramid.InitError ||
+    CascadeAtlas.InitError ||
+    DownsampledScene.InitError ||
     LinearClampSampler.InitError ||
-    HistoryBuffers.InitError ||
+    HalfResolutionIrradiance.InitError ||
     RadianceCascadesPipelines.InitError ||
     HostBuffer.InitError;
-pub const SwapchainError = RadiancePyramid.InitError;
-pub const ResizeError = CascadeAtlases.InitError || vk.DeviceWrapper.DeviceWaitIdleError;
+pub const SwapchainError =
+    CascadeAtlas.InitError ||
+    DownsampledScene.InitError ||
+    HalfResolutionIrradiance.InitError;
+pub const ResizeError =
+    CascadeAtlas.InitError ||
+    vk.DeviceWrapper.DeviceWaitIdleError ||
+    error{ProbeGridTooLarge};
 
 const shader_bytes align(@alignOf(u32)) = @embedFile("radiance_cascades_shader").*;
 const push_constant_size_max: u32 = 128;
 const fullscreen_triangle_vertex_count: u32 = 3;
 
-// 16-byte-aligned scalar-layout match for `struct GIUniforms` in `radiance_cascades.slang`.
+// Scalar-layout match for `struct GIUniforms` in `radiance_cascades.slang`.
 const GIUniforms = extern struct {
     view_matrix: Mat4,
     inverse_view_matrix: Mat4,
     projection_matrix: Mat4,
-    previous_view_matrix: Mat4,
-    previous_view_projection: Mat4,
     sky_ambient: [3]f32,
-    clip_near: f32,
-    ground_ambient: [3]f32,
-    clip_far: f32,
-    screen_extent: [2]u32,
-    history_extent: [2]u32,
-    atlas_extent: [2]u32,
-    cascade0_probe_count: [2]u32,
-    base_probe_spacing: u32,
-    hiz_mip_count: u32,
     gi_intensity: f32,
-    surface_thickness: f32,
+    ground_ambient: [3]f32,
     max_bounce_radiance: f32,
+    screen_extent: [2]u32,
+    half_extent: [2]u32,
+    base_probe_spacing: u32,
     is_orthographic: u32,
     debug_irradiance_only: u32,
-    history_valid: u32,
-    temporal_blend_alpha: f32,
-    radiance_mip_count: u32,
-    _pad0: u32 = 0,
-    _pad1: u32 = 0,
-};
-
-// Scalar-layout match for `struct DownsamplePushConstants` in `radiance_cascades.slang`.
-const DownsamplePushConstants = extern struct {
-    source_extent: [2]u32,
-    target_extent: [2]u32,
-    is_first_pass: u32,
+    longitude_count: u32,
+    probe_count: [2]u32,
+    occluder_thickness: f32,
+    debug_cascade_mask: u32,
+    emitter_depth_weight: f32,
+    probe_offset: [2]i32,
+    downsample_offset: [2]i32,
+    downsample_extent: [2]u32,
 };
 
 // Scalar-layout match for `struct CascadePushConstants` in `radiance_cascades.slang`.
@@ -134,245 +146,473 @@ const CascadePushConstants = extern struct {
     probe_count_x: u32,
     probe_count_y: u32,
     probe_spacing: u32,
-    angular_dim: u32,
-    t_start: f32,
-    t_end: f32,
+    longitude_count: u32,
+    interval_start_pixels: f32,
+    interval_end_pixels: f32,
+    step_count: u32,
+    parent_probe_count_x: u32,
+    parent_probe_count_y: u32,
+    step_pixels: u32,
     is_top_cascade: u32,
+    probe_offset: [2]i32,
+    parent_probe_offset: [2]i32,
 };
 
-const AtlasLayout = struct {
-    screen_extent: vk.Extent2D,
-    atlas_extent: vk.Extent2D,
-    base_probe_spacing: u32,
-    coarse_probe_count: vk.Extent2D,
+/// Pins the probe grids to the world under camera pans. Screen-anchored probes start their rays
+/// from a different surface point every frame the camera moves, so all bounce light shimmers
+/// while panning. This tracks how far the ground under the screen centre moved on screen and
+/// slides every grid by that many whole pixels, so probes ride along with the scene. With the
+/// top-down ARPG camera the ground motion is nearly uniform across the screen; perspective makes
+/// the pin exact only near the centre.
+const ProbeGridPan = struct {
+    previous_view_projection: Mat4 = Mat4.identity,
+    has_previous: bool = false,
+    /// Accumulated screen motion of the scene in pixels, wrapped to `[0, wrap_pixels)`.
+    accumulated_pixels: [2]f32 = .{ 0.0, 0.0 },
 
-    fn compute(screen_extent: vk.Extent2D, probe_spacing: GIProbeSpacing) AtlasLayout {
+    /// A multiple of every cascade's probe spacing (at most `16 << 7`), so wrapping keeps every
+    /// grid offset unchanged.
+    const wrap_pixels: f32 = 4096.0;
+    /// Pin distance along the view ray when it does not hit the ground plane ahead.
+    const fallback_distance_meters: f32 = 10.0;
+
+    comptime {
+        const spacing_max = @as(u32, 16) << (cascade_count_max - 1);
+        assert(@as(u32, @intFromFloat(wrap_pixels)) % spacing_max == 0);
+    }
+
+    fn update(self: *ProbeGridPan, view: *const View3D, screen_extent: vk.Extent2D) void {
         assert(screen_extent.width > 0);
         assert(screen_extent.height > 0);
-        assert(screen_extent.width <= GPUImage.dimension_max);
-        assert(screen_extent.height <= GPUImage.dimension_max);
+        const pin = pinPoint(view);
+        const current = projectToPixels(&view.view_projection, pin, screen_extent);
+        if (self.has_previous) {
+            const previous =
+                projectToPixels(&self.previous_view_projection, pin, screen_extent);
+            if (current) |current_pixels| {
+                if (previous) |previous_pixels| {
+                    for (0..2) |axis| {
+                        const moved = current_pixels[axis] - previous_pixels[axis];
+                        // A camera cut can move the pin arbitrarily far; any offset is valid.
+                        if (std.math.isFinite(moved)) {
+                            self.accumulated_pixels[axis] =
+                                @mod(self.accumulated_pixels[axis] + moved, wrap_pixels);
+                        }
+                    }
+                }
+            }
+        }
+        self.previous_view_projection = view.view_projection;
+        self.has_previous = true;
+        assert(self.accumulated_pixels[0] >= 0.0);
+        assert(self.accumulated_pixels[0] < wrap_pixels);
+        assert(self.accumulated_pixels[1] >= 0.0);
+        assert(self.accumulated_pixels[1] < wrap_pixels);
+    }
 
-        const base_spacing = probe_spacing.resolvePixels(screen_extent.height);
-        assert(base_spacing == 4 or base_spacing == 8 or base_spacing == 16);
-        const cascade_shift: u5 = @intCast(cascade_count - 1);
-        const max_spacing = base_spacing << cascade_shift;
-        const coarse_width = @divCeil(screen_extent.width, max_spacing);
-        const coarse_height = @divCeil(screen_extent.height, max_spacing);
-        const max_angular_dim = base_angular_dim << cascade_shift;
-        const atlas_width = coarse_width * max_angular_dim;
-        const atlas_height = coarse_height * max_angular_dim;
-        assert(atlas_width > 0);
-        assert(atlas_height > 0);
-        assert(atlas_width <= GPUImage.dimension_max);
-        assert(atlas_height <= GPUImage.dimension_max);
+    /// Grid offset in `[0, probe_spacing)` per axis for a cascade's power-of-two spacing.
+    fn offsetPixels(self: *const ProbeGridPan, probe_spacing: u32) [2]i32 {
+        assert(std.math.isPowerOfTwo(probe_spacing));
+        assert(probe_spacing <= @as(u32, @intFromFloat(wrap_pixels)));
+        var result: [2]i32 = undefined;
+        for (0..2) |axis| {
+            const whole: u32 = @intFromFloat(@floor(self.accumulated_pixels[axis]));
+            result[axis] = @intCast(whole & (probe_spacing - 1));
+        }
+        assert(result[0] >= 0);
+        assert(result[0] < probe_spacing);
+        assert(result[1] >= 0);
+        assert(result[1] < probe_spacing);
+        return result;
+    }
 
+    /// Shift of the downsampled images in `[0, texel_pixels)` per axis: downsampled texel =
+    /// `(screen pixel + shift) / 2`. It decreases (modulo 2) as the scene moves right or down, so
+    /// the 2x2 blocks ride along with the scene like the probe grids.
+    fn downsampleOffsetPixels(self: *const ProbeGridPan) [2]i32 {
+        const texel_pixels = DownsampledScene.texel_pixels;
+        assert(std.math.isPowerOfTwo(texel_pixels));
+        var result: [2]i32 = undefined;
+        for (0..2) |axis| {
+            const whole: u32 = @intFromFloat(@floor(self.accumulated_pixels[axis]));
+            result[axis] = @intCast((texel_pixels - (whole & (texel_pixels - 1))) &
+                (texel_pixels - 1));
+        }
+        assert(result[0] >= 0);
+        assert(result[0] < texel_pixels);
+        assert(result[1] >= 0);
+        assert(result[1] < texel_pixels);
+        return result;
+    }
+
+    /// The ground point (`y = 0`) under the screen centre, or a point a fixed distance along the
+    /// view ray when the camera looks above the horizon or sits below the ground.
+    fn pinPoint(view: *const View3D) Vec3 {
+        assert(view.clip_far > view.clip_near);
+        const columns = view.view_matrix.columns;
+        // Row 2 of a rigid view matrix is the camera's world-space backward axis.
+        const forward = Vec3.init(-columns[0][2], -columns[1][2], -columns[2][2]);
+        var distance = fallback_distance_meters;
+        if (forward.y < -0.05 and view.camera_position.y > 0.0) {
+            distance = -view.camera_position.y / forward.y;
+        }
+        distance = std.math.clamp(distance, view.clip_near, view.clip_far);
+        const pin = view.camera_position.add(forward.scale(distance));
+        assert(std.math.isFinite(pin.x));
+        return pin;
+    }
+
+    fn projectToPixels(view_projection: *const Mat4, point: Vec3, extent: vk.Extent2D) ?[2]f32 {
+        assert(extent.width > 0);
+        assert(extent.height > 0);
+        const clip = view_projection.mulVec4(.{ point.x, point.y, point.z, 1.0 });
+        if (!(clip[3] > 1e-4)) return null;
+        const width: f32 = @floatFromInt(extent.width);
+        const height: f32 = @floatFromInt(extent.height);
+        // Same NDC-to-pixel mapping as `reconstructViewPosition` in the shader.
         return .{
-            .screen_extent = screen_extent,
-            .atlas_extent = .{ .width = atlas_width, .height = atlas_height },
-            .base_probe_spacing = base_spacing,
-            .coarse_probe_count = .{ .width = coarse_width, .height = coarse_height },
-        };
-    }
-
-    fn matchesAllocation(self: AtlasLayout, other: AtlasLayout) bool {
-        return self.atlas_extent.width == other.atlas_extent.width and
-            self.atlas_extent.height == other.atlas_extent.height and
-            self.base_probe_spacing == other.base_probe_spacing;
-    }
-
-    fn matchesScreenExtent(self: AtlasLayout, other: AtlasLayout) bool {
-        return self.screen_extent.width == other.screen_extent.width and
-            self.screen_extent.height == other.screen_extent.height;
-    }
-
-    fn probeCountForCascade(self: AtlasLayout, cascade_index: u32) vk.Extent2D {
-        assert(cascade_index < cascade_count);
-        const shift: u5 = @intCast(cascade_count - 1 - cascade_index);
-        return .{
-            .width = self.coarse_probe_count.width << shift,
-            .height = self.coarse_probe_count.height << shift,
+            (clip[0] / clip[3] * 0.5 + 0.5) * width,
+            (clip[1] / clip[3] * 0.5 + 0.5) * height,
         };
     }
 };
 
-/// Ping-pong pair of `r16g16b16a16_sfloat` cascade atlases shared across all 5 cascades.
-/// Evaluated top-down (`4 -> 0`), each cascade reads the previously merged coarse atlas while
-/// writing into the alternate target.
-const CascadeAtlases = struct {
-    cascade_a: GPUImage = .{},
-    cascade_b: GPUImage = .{},
-    layout: AtlasLayout = undefined,
+/// The two `GI3D` settings that size the cascade atlases: they are checked, allocated, refused
+/// and reported together.
+const CascadeGrid = struct {
+    probe_spacing: GIProbeSpacing,
+    direction_multiplier: u32,
+
+    fn fromSettings(gi: *const GI3D) CascadeGrid {
+        return .{
+            .probe_spacing = gi.probe_spacing,
+            .direction_multiplier = gi.direction_multiplier,
+        };
+    }
+
+    fn isValid(self: CascadeGrid) bool {
+        if (self.direction_multiplier == 0) return false;
+        return std.math.isPowerOfTwo(self.direction_multiplier) and
+            self.direction_multiplier <= GI3D.direction_multiplier_max;
+    }
+};
+
+/// Probe grids of every cascade. Cascade `N` has probe spacing `s0 << N`, `direction_multiplier`
+/// times that many longitudes, and `ceil(extent / spacing) + 1` probes per axis (the extra one
+/// covers the edge a grid slides in from, see `ProbeGridPan`), independent of the other cascades.
+/// Even cascades live in atlas 0 and odd cascades in atlas 1, so each atlas is sized for the
+/// largest cascade of its parity.
+const CascadeLayout = struct {
+    screen_extent: vk.Extent2D,
+    base_probe_spacing: u32,
+    direction_multiplier: u32,
+
+    fn compute(screen_extent: vk.Extent2D, grid: CascadeGrid) CascadeLayout {
+        assert(screen_extent.width > 0);
+        assert(screen_extent.height > 0);
+        assert(grid.isValid());
+        assert(fits(screen_extent, grid));
+        const spacing = grid.probe_spacing.resolvePixels();
+        assert(spacing == 4 or spacing == 8 or spacing == 16);
+        return .{
+            .screen_extent = screen_extent,
+            .base_probe_spacing = spacing,
+            .direction_multiplier = grid.direction_multiplier,
+        };
+    }
+
+    /// Whether every image of the layout for `screen_extent` stays within
+    /// `GPUImage.dimension_max`: the SH image is the widest (9 texels per Cascade 0 probe, so a
+    /// 4 px grid overflows from a 7280 px wide render), and the atlases are a little over
+    /// `height * direction_multiplier` tall (with 4 px probes, 4x directions fit renders up to
+    /// 3584 px tall and 8x up to 1536 px; coarser probes fit less).
+    fn fits(screen_extent: vk.Extent2D, grid: CascadeGrid) bool {
+        assert(screen_extent.width > 0);
+        assert(screen_extent.height > 0);
+        assert(grid.isValid());
+        const layout: CascadeLayout = .{
+            .screen_extent = screen_extent,
+            .base_probe_spacing = grid.probe_spacing.resolvePixels(),
+            .direction_multiplier = grid.direction_multiplier,
+        };
+        const irradiance_extent = layout.probeIrradianceExtent();
+        if (irradiance_extent.width > GPUImage.dimension_max) return false;
+        if (irradiance_extent.height > GPUImage.dimension_max) return false;
+        for ([_]u1{ 0, 1 }) |parity| {
+            // Radiance atlases are 4x wider than mask atlases and as tall.
+            const atlas_extent = layout.atlasRadianceExtent(parity);
+            if (atlas_extent.width > GPUImage.dimension_max) return false;
+            if (atlas_extent.height > GPUImage.dimension_max) return false;
+        }
+        return true;
+    }
+
+    /// `requested`, or the closest grid that fits `screen_extent`: the most directions first,
+    /// then the finest coarser spacing. Only window resizes use it: they are not requests and
+    /// cannot be refused. The 16 px grid with 1x directions fits renders up to twice an 8K
+    /// window; the 8 px one up to 14552 px wide.
+    fn gridForResize(screen_extent: vk.Extent2D, requested: CascadeGrid) CascadeGrid {
+        assert(requested.isValid());
+        const requested_pixels = requested.probe_spacing.resolvePixels();
+        const spacings = [_]GIProbeSpacing{ requested.probe_spacing, .medium_8px, .coarse_16px };
+        // Bounded: the multiplier halves from at most `GI3D.direction_multiplier_max` to 1.
+        var multiplier = requested.direction_multiplier;
+        while (true) {
+            for (spacings) |spacing| {
+                if (spacing.resolvePixels() < requested_pixels) continue;
+                const candidate: CascadeGrid = .{
+                    .probe_spacing = spacing,
+                    .direction_multiplier = multiplier,
+                };
+                if (fits(screen_extent, candidate)) return candidate;
+            }
+            if (multiplier == 1) break;
+            multiplier = @divExact(multiplier, 2);
+        }
+        const fallback: CascadeGrid = .{ .probe_spacing = .coarse_16px, .direction_multiplier = 1 };
+        assert(fits(screen_extent, fallback));
+        return fallback;
+    }
+
+    fn probeSpacing(self: CascadeLayout, cascade_index: u32) u32 {
+        assert(cascade_index < cascade_count_max);
+        return self.base_probe_spacing << @as(u5, @intCast(cascade_index));
+    }
+
+    fn longitudeCount(self: CascadeLayout, cascade_index: u32) u32 {
+        return self.probeSpacing(cascade_index) * self.direction_multiplier;
+    }
+
+    fn probeCount(self: CascadeLayout, cascade_index: u32) vk.Extent2D {
+        const spacing = self.probeSpacing(cascade_index);
+        return .{
+            .width = @divCeil(self.screen_extent.width, spacing) + 1,
+            .height = @divCeil(self.screen_extent.height, spacing) + 1,
+        };
+    }
+
+    fn maskExtent(self: CascadeLayout, cascade_index: u32) vk.Extent2D {
+        const probe_count = self.probeCount(cascade_index);
+        return .{
+            .width = probe_count.width,
+            .height = probe_count.height * self.longitudeCount(cascade_index),
+        };
+    }
+
+    fn radianceExtent(self: CascadeLayout, cascade_index: u32) vk.Extent2D {
+        const mask_extent = self.maskExtent(cascade_index);
+        return .{
+            .width = mask_extent.width * latitude_band_count,
+            .height = mask_extent.height,
+        };
+    }
+
+    fn probeIrradianceExtent(self: CascadeLayout) vk.Extent2D {
+        const probe_count = self.probeCount(0);
+        return .{
+            .width = probe_count.width * probe_sh_texel_count,
+            .height = probe_count.height,
+        };
+    }
+
+    fn atlasMaskExtent(self: CascadeLayout, parity: u1) vk.Extent2D {
+        var result: vk.Extent2D = .{ .width = 0, .height = 0 };
+        var cascade_index: u32 = parity;
+        while (cascade_index < cascade_count_max) : (cascade_index += 2) {
+            const extent = self.maskExtent(cascade_index);
+            result.width = @max(result.width, extent.width);
+            result.height = @max(result.height, extent.height);
+        }
+        assert(result.width > 0);
+        assert(result.height > 0);
+        return result;
+    }
+
+    fn atlasRadianceExtent(self: CascadeLayout, parity: u1) vk.Extent2D {
+        const mask_extent = self.atlasMaskExtent(parity);
+        return .{
+            .width = mask_extent.width * latitude_band_count,
+            .height = mask_extent.height,
+        };
+    }
+
+    fn matchesAllocation(self: CascadeLayout, other: CascadeLayout) bool {
+        if (self.base_probe_spacing != other.base_probe_spacing) return false;
+        if (self.direction_multiplier != other.direction_multiplier) return false;
+        const irradiance_extent = self.probeIrradianceExtent();
+        const other_irradiance_extent = other.probeIrradianceExtent();
+        if (irradiance_extent.width != other_irradiance_extent.width) return false;
+        if (irradiance_extent.height != other_irradiance_extent.height) return false;
+        for ([_]u1{ 0, 1 }) |parity| {
+            const extent = self.atlasMaskExtent(parity);
+            const other_extent = other.atlasMaskExtent(parity);
+            if (extent.width != other_extent.width) return false;
+            if (extent.height != other_extent.height) return false;
+        }
+        return true;
+    }
+
+    /// Cascade 0 interval length in pixels: `cascade_zero_distance_scale * s0`.
+    fn intervalZeroPixels(self: CascadeLayout, cascade_zero_distance_scale: f32) f32 {
+        assert(cascade_zero_distance_scale > 0.0);
+        return cascade_zero_distance_scale * @as(f32, @floatFromInt(self.base_probe_spacing));
+    }
+
+    /// The fewest cascades whose combined reach `L0 * (2^C - 1)` covers 70% of the screen
+    /// diagonal, capped at `cascade_count_max`. Light from farther away is negligible
+    /// under 1/r^2, and the top cascades would otherwise start almost every ray off-screen.
+    fn cascadeCount(self: CascadeLayout, cascade_zero_distance_scale: f32) u32 {
+        const width: f32 = @floatFromInt(self.screen_extent.width);
+        const height: f32 = @floatFromInt(self.screen_extent.height);
+        const reach_target_pixels = 0.7 * @sqrt(width * width + height * height);
+        const interval_zero = self.intervalZeroPixels(cascade_zero_distance_scale);
+        var count: u32 = 1;
+        while (count < cascade_count_max) : (count += 1) {
+            const reach_steps: f32 = @floatFromInt((@as(u32, 1) << @as(u5, @intCast(count))) - 1);
+            if (interval_zero * reach_steps >= reach_target_pixels) break;
+        }
+        assert(count >= 1);
+        assert(count <= cascade_count_max);
+        return count;
+    }
+};
+
+/// Cascade storage, ping-ponged by cascade parity: `r16g16b16a16_sfloat` band radiance (4 texels
+/// per probe and longitude) and `r32g32b32a32_uint` 128-bit latitude occlusion masks. A cascade
+/// is written as storage while its parent (the other parity) is read.
+/// `probe_irradiance` holds each Cascade 0 probe's L2 SH radiance for the gather.
+const CascadeAtlas = struct {
+    radiance: [2]GPUImage = .{ .{}, .{} },
+    mask: [2]GPUImage = .{ .{}, .{} },
+    probe_irradiance: GPUImage = .{},
+    layout: CascadeLayout = undefined,
 
     const InitError = GPUImage.InitError;
 
-    fn init(device: *const Device, layout: AtlasLayout) CascadeAtlases.InitError!CascadeAtlases {
+    fn init(device: *const Device, layout: CascadeLayout) CascadeAtlas.InitError!CascadeAtlas {
         assert(device.surface != .null);
-        assert(layout.atlas_extent.width > 0);
-        assert(layout.atlas_extent.height > 0);
+        assert(layout.base_probe_spacing > 0);
 
-        var cascade_a = try createStorageSampledImage(device, layout.atlas_extent, format);
-        errdefer cascade_a.deinit(device);
+        var radiance_even =
+            try createStorageSampledImage(device, layout.atlasRadianceExtent(0), format);
+        errdefer radiance_even.deinit(device);
 
-        const cascade_b = try createStorageSampledImage(device, layout.atlas_extent, format);
+        var radiance_odd =
+            try createStorageSampledImage(device, layout.atlasRadianceExtent(1), format);
+        errdefer radiance_odd.deinit(device);
+
+        var mask_even =
+            try createStorageSampledImage(device, layout.atlasMaskExtent(0), mask_format);
+        errdefer mask_even.deinit(device);
+
+        var mask_odd =
+            try createStorageSampledImage(device, layout.atlasMaskExtent(1), mask_format);
+        errdefer mask_odd.deinit(device);
+
+        const probe_irradiance =
+            try createStorageSampledImage(device, layout.probeIrradianceExtent(), format);
         return .{
-            .cascade_a = cascade_a,
-            .cascade_b = cascade_b,
+            .radiance = .{ radiance_even, radiance_odd },
+            .mask = .{ mask_even, mask_odd },
+            .probe_irradiance = probe_irradiance,
             .layout = layout,
         };
     }
 
-    fn deinit(self: *CascadeAtlases, device: *const Device) void {
-        assert(self.cascade_a.image != .null);
-        assert(self.cascade_b.image != .null);
+    fn deinit(self: *CascadeAtlas, device: *const Device) void {
+        assert(self.radiance[0].image != .null);
+        assert(self.mask[1].image != .null);
 
-        self.cascade_b.deinit(device);
-        self.cascade_a.deinit(device);
+        self.probe_irradiance.deinit(device);
+        self.mask[1].deinit(device);
+        self.mask[0].deinit(device);
+        self.radiance[1].deinit(device);
+        self.radiance[0].deinit(device);
         self.* = .{};
 
-        assert(self.cascade_a.image == .null);
-        assert(self.cascade_b.image == .null);
+        assert(self.radiance[0].image == .null);
+        assert(self.mask[1].image == .null);
     }
 
-    fn logSummary(self: *const CascadeAtlases) void {
-        self.cascade_a.logSummary("3D Radiance Cascades atlas A");
-        self.cascade_b.logSummary("3D Radiance Cascades atlas B");
+    fn logSummary(self: *const CascadeAtlas) void {
+        self.radiance[0].logSummary("GI even-cascade radiance atlas");
+        self.radiance[1].logSummary("GI odd-cascade radiance atlas");
+        self.mask[0].logSummary("GI even-cascade occlusion mask atlas");
+        self.mask[1].logSummary("GI odd-cascade occlusion mask atlas");
+        self.probe_irradiance.logSummary("GI Cascade 0 probe SH irradiance");
     }
 };
 
-/// Prefiltered half-resolution-to-1/16 `r16g16b16a16_sfloat` radiance pyramid built from
-/// `hdr_image` each frame so coarse Cascades 1..4 sample smooth angular-cone-matched radiance
-/// without adding `.storage` to `hdr_image`.
-const RadiancePyramid = struct {
-    image: GPUImage = .{},
-    mip_views: [mip_count_max]vk.ImageView = @splat(.null),
-    mip_extents: [mip_count_max]vk.Extent2D = @splat(.{ .width = 0, .height = 0 }),
-    mip_count: u32 = 0,
+/// Half-resolution radiance (sanitized `hdr_image`) and luminance-weighted inverse depth
+/// `(sum w/z, sum w)` in `DownsampledDepthFormat`, rebuilt every frame by one compute pass;
+/// Cascades 1+ march them with bilinear filtering. Coarser prefiltered levels were measured and
+/// rejected: they lost ~40% of the GI energy (`docs/gi_screen_plane_cascades.md` section 6).
+/// Writing separate images keeps `.storage` off `hdr_image`.
+const DownsampledScene = struct {
+    radiance: GPUImage = .{},
+    depth: GPUImage = .{},
 
-    const mip_count_max: u32 = 4;
+    /// Full-resolution pixels per texel along each axis.
+    const texel_pixels: u32 = 2;
 
-    const InitError = GPUImage.InitError || vk.DeviceWrapper.CreateImageViewError;
+    const InitError = GPUImage.InitError;
 
-    fn baseExtentForScreen(screen_extent: vk.Extent2D) vk.Extent2D {
+    /// Half resolution plus one texel of padding: the images shift by up to one pixel to stay
+    /// pinned to the world (`ProbeGridPan.downsampleOffsetPixels`).
+    fn extentForScreen(screen_extent: vk.Extent2D) vk.Extent2D {
         assert(screen_extent.width > 0);
         assert(screen_extent.height > 0);
-        return .{
-            .width = @max(1, @divTrunc(screen_extent.width, 2)),
-            .height = @max(1, @divTrunc(screen_extent.height, 2)),
+        const result: vk.Extent2D = .{
+            .width = @divCeil(screen_extent.width, texel_pixels) + 1,
+            .height = @divCeil(screen_extent.height, texel_pixels) + 1,
         };
+        assert(result.width * texel_pixels >= screen_extent.width + texel_pixels);
+        assert(result.height * texel_pixels >= screen_extent.height + texel_pixels);
+        return result;
     }
 
     fn init(
         device: *const Device,
         screen_extent: vk.Extent2D,
-    ) RadiancePyramid.InitError!RadiancePyramid {
+        depth_format: vk.Format,
+    ) DownsampledScene.InitError!DownsampledScene {
         assert(device.surface != .null);
-        const base_extent = baseExtentForScreen(screen_extent);
-        const mip_count = @min(
-            mip_count_max,
-            GPUImage.calculateMipLevels(base_extent.width, base_extent.height),
-        );
-        assert(mip_count >= 1);
-        assert(mip_count <= mip_count_max);
+        assert(depth_format != .undefined);
+        const extent = extentForScreen(screen_extent);
 
-        var image = try GPUImage.init(device, .{
-            .width = base_extent.width,
-            .height = base_extent.height,
-            .mip_levels = mip_count,
-            .format = format,
-            .usage = .{ .storage = true, .sampled = true },
-            .aspect_mask = .{ .color = true },
-        });
-        errdefer image.deinit(device);
+        var radiance = try createStorageSampledImage(device, extent, format);
+        errdefer radiance.deinit(device);
 
-        const vk_device = device.vk_device;
-        const logical_device = device.logical_device;
-        var mip_views: [mip_count_max]vk.ImageView = @splat(.null);
-        var mip_extents: [mip_count_max]vk.Extent2D = @splat(.{ .width = 0, .height = 0 });
-        var views_initialized: u32 = 0;
-        errdefer {
-            var view_index = views_initialized;
-            while (view_index > 0) {
-                view_index -= 1;
-                vk_device.destroyImageView(
-                    logical_device,
-                    mip_views[@as(usize, view_index)],
-                    null,
-                );
-            }
-        }
-
-        var mip_width = base_extent.width;
-        var mip_height = base_extent.height;
-        var mip_index: u32 = 0;
-        while (mip_index < mip_count) : (mip_index += 1) {
-            const view = try vk_device.createImageView(logical_device, &.{
-                .image = image.image,
-                .view_type = .@"2d",
-                .format = format,
-                .components = .{ .r = .identity, .g = .identity, .b = .identity, .a = .identity },
-                .subresource_range = .{
-                    .aspect_mask = .{ .color = true },
-                    .base_mip_level = mip_index,
-                    .level_count = 1,
-                    .base_array_layer = 0,
-                    .layer_count = 1,
-                },
-            }, null);
-            assert(view != .null);
-            mip_views[@as(usize, mip_index)] = view;
-            mip_extents[@as(usize, mip_index)] = .{ .width = mip_width, .height = mip_height };
-            views_initialized += 1;
-
-            mip_width = @max(1, mip_width >> 1);
-            mip_height = @max(1, mip_height >> 1);
-        }
-
-        assert(views_initialized == mip_count);
-        return .{
-            .image = image,
-            .mip_views = mip_views,
-            .mip_extents = mip_extents,
-            .mip_count = mip_count,
-        };
+        const depth = try createStorageSampledImage(device, extent, depth_format);
+        return .{ .radiance = radiance, .depth = depth };
     }
 
-    fn deinit(self: *RadiancePyramid, device: *const Device) void {
-        assert(self.mip_count >= 1);
-        assert(self.mip_count <= mip_count_max);
-        assert(self.image.image != .null);
-
-        const vk_device = device.vk_device;
-        const logical_device = device.logical_device;
-        var mip_index = self.mip_count;
-        while (mip_index > 0) {
-            mip_index -= 1;
-            const view = self.mip_views[@as(usize, mip_index)];
-            assert(view != .null);
-            vk_device.destroyImageView(logical_device, view, null);
-        }
-        self.image.deinit(device);
+    fn deinit(self: *DownsampledScene, device: *const Device) void {
+        assert(self.radiance.image != .null);
+        assert(self.depth.image != .null);
+        self.depth.deinit(device);
+        self.radiance.deinit(device);
         self.* = .{};
-
-        assert(self.mip_count == 0);
-        assert(self.image.image == .null);
+        assert(self.radiance.image == .null);
     }
 
-    fn logSummary(self: *const RadiancePyramid) void {
-        self.image.logSummary("3D Radiance Cascades prefiltered radiance pyramid");
+    fn logSummary(self: *const DownsampledScene) void {
+        self.radiance.logSummary("GI downsampled radiance");
+        self.depth.logSummary("GI downsampled depth");
     }
 };
 
-/// Half-resolution ping-pong temporal irradiance history buffers (`.rgb = accumulated irradiance`,
-/// `.a = linear view-space depth`) paired with signed world-normal history (`r8g8b8a8_snorm`) for
-/// temporal disocclusion rejection and sharp full-resolution bilateral upsampling.
-const HistoryBuffers = struct {
-    images: [2]GPUImage = .{ .{}, .{} },
-    normal_images: [2]GPUImage = .{ .{}, .{} },
+/// Half-resolution gather output (`.rgb = irradiance`, `.a = linear view-space depth`) paired
+/// with signed world normals (`r8g8b8a8_snorm`) for the sharp full-resolution bilateral upsample.
+/// Rewritten every frame; there is no temporal history.
+const HalfResolutionIrradiance = struct {
+    irradiance: GPUImage = .{},
+    normal: GPUImage = .{},
     extent: vk.Extent2D = .{ .width = 0, .height = 0 },
 
     const InitError = GPUImage.InitError;
 
-    fn halfExtentForScreen(screen_extent: vk.Extent2D) vk.Extent2D {
+    fn extentForScreen(screen_extent: vk.Extent2D) vk.Extent2D {
         assert(screen_extent.width > 0);
         assert(screen_extent.height > 0);
         return .{
@@ -384,50 +624,32 @@ const HistoryBuffers = struct {
     fn init(
         device: *const Device,
         screen_extent: vk.Extent2D,
-    ) HistoryBuffers.InitError!HistoryBuffers {
+    ) HalfResolutionIrradiance.InitError!HalfResolutionIrradiance {
         assert(device.surface != .null);
-        const extent = halfExtentForScreen(screen_extent);
+        const extent = extentForScreen(screen_extent);
 
-        var image_a = try createStorageSampledImage(device, extent, format);
-        errdefer image_a.deinit(device);
+        var irradiance = try createStorageSampledImage(device, extent, format);
+        errdefer irradiance.deinit(device);
 
-        var image_b = try createStorageSampledImage(device, extent, format);
-        errdefer image_b.deinit(device);
-
-        var normal_a = try createStorageSampledImage(device, extent, normal_history_format);
-        errdefer normal_a.deinit(device);
-
-        const normal_b = try createStorageSampledImage(device, extent, normal_history_format);
-        return .{
-            .images = .{ image_a, image_b },
-            .normal_images = .{ normal_a, normal_b },
-            .extent = extent,
-        };
+        const normal = try createStorageSampledImage(device, extent, half_normal_format);
+        return .{ .irradiance = irradiance, .normal = normal, .extent = extent };
     }
 
-    fn deinit(self: *HistoryBuffers, device: *const Device) void {
-        assert(self.images[0].image != .null);
-        assert(self.images[1].image != .null);
-        assert(self.normal_images[0].image != .null);
-        assert(self.normal_images[1].image != .null);
+    fn deinit(self: *HalfResolutionIrradiance, device: *const Device) void {
+        assert(self.irradiance.image != .null);
+        assert(self.normal.image != .null);
 
-        self.normal_images[1].deinit(device);
-        self.normal_images[0].deinit(device);
-        self.images[1].deinit(device);
-        self.images[0].deinit(device);
+        self.normal.deinit(device);
+        self.irradiance.deinit(device);
         self.* = .{};
 
-        assert(self.images[0].image == .null);
-        assert(self.images[1].image == .null);
-        assert(self.normal_images[0].image == .null);
-        assert(self.normal_images[1].image == .null);
+        assert(self.irradiance.image == .null);
+        assert(self.normal.image == .null);
     }
 
-    fn logSummary(self: *const HistoryBuffers) void {
-        self.images[0].logSummary("3D Radiance Cascades history A");
-        self.images[1].logSummary("3D Radiance Cascades history B");
-        self.normal_images[0].logSummary("3D Radiance Cascades normal history A");
-        self.normal_images[1].logSummary("3D Radiance Cascades normal history B");
+    fn logSummary(self: *const HalfResolutionIrradiance) void {
+        self.irradiance.logSummary("GI half-resolution irradiance");
+        self.normal.logSummary("GI half-resolution normals");
     }
 };
 
@@ -447,20 +669,99 @@ fn createStorageSampledImage(
     });
 }
 
-/// Compute pipelines for `downsampleRadianceMain`, `traceMergeMain`, and `gatherTemporalMain`
-/// plus two fullscreen graphics pipelines (`upsample_additive` for lit GI compositing,
-/// `upsample_replace` for debug view 8) built from one shader module so `hdr_image` stays
-/// attachment-only and keeps lossless framebuffer compression.
+/// Storage format of the downsampled depth. Only two channels carry data, so `r16g16_sfloat`
+/// halves its bandwidth (~0.08 ms of a 3.6 ms frame at 1280x720 on an M4) at identical
+/// precision; Vulkan does not guarantee storage writes to it, so `r16g16b16a16_sfloat` is the
+/// fallback, written by its own entry point at its own binding.
+const DownsampledDepthFormat = struct {
+    format: vk.Format,
+    storage_binding: u32,
+    entry_point: [*:0]const u8,
+
+    fn select(device: *const Device) DownsampledDepthFormat {
+        assert(device.surface != .null);
+        const narrow_features = device.vk_instance.getPhysicalDeviceFormatProperties(
+            device.selected_device.handle,
+            .r16g16_sfloat,
+        ).optimal_tiling_features;
+        if (narrow_features.storage_image and narrow_features.sampled_image_filter_linear) {
+            return .{
+                .format = .r16g16_sfloat,
+                .storage_binding = 15,
+                .entry_point = "downsampleSceneMain",
+            };
+        }
+        std.log.info("GI downsampled depth: r16g16_sfloat storage unsupported; using rgba16f", .{});
+        return .{
+            .format = format,
+            .storage_binding = 18,
+            .entry_point = "downsampleSceneWideMain",
+        };
+    }
+};
+
+/// Descriptor set layout plus pipeline layout of one compute stage.
+const ComputeLayout = struct {
+    descriptor_set_layout: vk.DescriptorSetLayout = .null,
+    pipeline_layout: vk.PipelineLayout = .null,
+
+    fn init(
+        vk_device: vk.DeviceWrapper,
+        logical_device: vk.Device,
+        bindings: []const vk.DescriptorSetLayoutBinding,
+        push_constant_size: u32,
+    ) RadianceCascadesPipelines.InitError!ComputeLayout {
+        assert(bindings.len > 0);
+        assert(push_constant_size <= push_constant_size_max);
+        const descriptor_set_layout = try vk_device.createDescriptorSetLayout(logical_device, &.{
+            .flags = .{ .push_descriptor = true },
+            .binding_count = @intCast(bindings.len),
+            .p_bindings = bindings.ptr,
+        }, null);
+        errdefer vk_device.destroyDescriptorSetLayout(logical_device, descriptor_set_layout, null);
+        assert(descriptor_set_layout != .null);
+
+        const set_layouts = [_]vk.DescriptorSetLayout{descriptor_set_layout};
+        const push_ranges = [_]vk.PushConstantRange{.{
+            .stage_flags = .{ .compute = true },
+            .offset = 0,
+            .size = push_constant_size,
+        }};
+        const pipeline_layout = try vk_device.createPipelineLayout(logical_device, &.{
+            .set_layout_count = set_layouts.len,
+            .p_set_layouts = &set_layouts,
+            .push_constant_range_count = if (push_constant_size > 0) push_ranges.len else 0,
+            .p_push_constant_ranges = if (push_constant_size > 0) &push_ranges else null,
+        }, null);
+        assert(pipeline_layout != .null);
+        return .{
+            .descriptor_set_layout = descriptor_set_layout,
+            .pipeline_layout = pipeline_layout,
+        };
+    }
+
+    fn deinit(self: *ComputeLayout, vk_device: vk.DeviceWrapper, logical_device: vk.Device) void {
+        assert(self.pipeline_layout != .null);
+        assert(self.descriptor_set_layout != .null);
+        vk_device.destroyPipelineLayout(logical_device, self.pipeline_layout, null);
+        vk_device.destroyDescriptorSetLayout(logical_device, self.descriptor_set_layout, null);
+        self.* = .{};
+    }
+};
+
+/// Compute pipelines for the four cascade stages plus two fullscreen graphics pipelines
+/// (`upsample_additive` for lit GI compositing, `upsample_replace` for the irradiance debug
+/// views) built from one shader module so `hdr_image` stays attachment-only and keeps lossless
+/// framebuffer compression.
 const RadianceCascadesPipelines = struct {
-    downsample_descriptor_set_layout: vk.DescriptorSetLayout = .null,
-    downsample_layout: vk.PipelineLayout = .null,
-    downsample_radiance: vk.Pipeline = .null,
-    trace_descriptor_set_layout: vk.DescriptorSetLayout = .null,
-    trace_layout: vk.PipelineLayout = .null,
-    trace_merge: vk.Pipeline = .null,
-    gather_descriptor_set_layout: vk.DescriptorSetLayout = .null,
-    gather_layout: vk.PipelineLayout = .null,
-    gather_temporal: vk.Pipeline = .null,
+    downsample_layout: ComputeLayout = .{},
+    downsample: vk.Pipeline = .null,
+    trace_layout: ComputeLayout = .{},
+    trace: vk.Pipeline = .null,
+    project_layout: ComputeLayout = .{},
+    project: vk.Pipeline = .null,
+    gather_layout: ComputeLayout = .{},
+    gather: vk.Pipeline = .null,
     upsample_descriptor_set_layout: vk.DescriptorSetLayout = .null,
     upsample_layout: vk.PipelineLayout = .null,
     upsample_additive: vk.Pipeline = .null,
@@ -476,9 +777,11 @@ const RadianceCascadesPipelines = struct {
     fn init(
         device: *const Device,
         hdr_format: vk.Format,
+        downsampled_depth_format: DownsampledDepthFormat,
     ) RadianceCascadesPipelines.InitError!RadianceCascadesPipelines {
         assert(device.surface != .null);
         assert(hdr_format != .undefined);
+        assert(downsampled_depth_format.format != .undefined);
         const vk_device = device.vk_device;
         const logical_device = device.logical_device;
 
@@ -489,104 +792,48 @@ const RadianceCascadesPipelines = struct {
         defer vk_device.destroyShaderModule(logical_device, shader_module, null);
         assert(shader_module != .null);
 
-        const downsample_bindings = [_]vk.DescriptorSetLayoutBinding{
-            stageBinding(0, .uniform_buffer, .{ .compute = true }),
-            stageBinding(6, .storage_image, .{ .compute = true }),
-            stageBinding(10, .sampled_image, .{ .compute = true }),
-            stageBinding(11, .sampler, .{ .compute = true }),
-        };
-        const downsample_descriptor_set_layout = try createPushDescriptorLayout(
-            vk_device,
-            logical_device,
-            &downsample_bindings,
-        );
-        errdefer vk_device.destroyDescriptorSetLayout(
-            logical_device,
-            downsample_descriptor_set_layout,
-            null,
-        );
+        const compute: vk.ShaderStageFlags = .{ .compute = true };
+        var downsample_layout = try ComputeLayout.init(vk_device, logical_device, &.{
+            stageBinding(0, .uniform_buffer, compute),
+            stageBinding(1, .sampled_image, compute),
+            stageBinding(4, .sampled_image, compute),
+            stageBinding(6, .storage_image, compute),
+            stageBinding(downsampled_depth_format.storage_binding, .storage_image, compute),
+        }, 0);
+        errdefer downsample_layout.deinit(vk_device, logical_device);
 
-        const downsample_set_layouts = [_]vk.DescriptorSetLayout{downsample_descriptor_set_layout};
-        const downsample_push_ranges = [_]vk.PushConstantRange{.{
-            .stage_flags = .{ .compute = true },
-            .offset = 0,
-            .size = @sizeOf(DownsamplePushConstants),
-        }};
-        const downsample_layout = try vk_device.createPipelineLayout(logical_device, &.{
-            .set_layout_count = downsample_set_layouts.len,
-            .p_set_layouts = &downsample_set_layouts,
-            .push_constant_range_count = downsample_push_ranges.len,
-            .p_push_constant_ranges = &downsample_push_ranges,
-        }, null);
-        errdefer vk_device.destroyPipelineLayout(logical_device, downsample_layout, null);
-        assert(downsample_layout != .null);
+        var trace_layout = try ComputeLayout.init(vk_device, logical_device, &.{
+            stageBinding(0, .uniform_buffer, compute),
+            stageBinding(1, .sampled_image, compute),
+            stageBinding(4, .sampled_image, compute),
+            stageBinding(5, .sampled_image, compute),
+            stageBinding(6, .storage_image, compute),
+            stageBinding(10, .sampled_image, compute),
+            stageBinding(11, .sampler, compute),
+            stageBinding(12, .sampled_image, compute),
+            stageBinding(13, .storage_image, compute),
+            stageBinding(14, .sampled_image, compute),
+        }, @sizeOf(CascadePushConstants));
+        errdefer trace_layout.deinit(vk_device, logical_device);
 
-        const trace_bindings = [_]vk.DescriptorSetLayoutBinding{
-            stageBinding(0, .uniform_buffer, .{ .compute = true }),
-            stageBinding(1, .sampled_image, .{ .compute = true }),
-            stageBinding(2, .sampled_image, .{ .compute = true }),
-            stageBinding(4, .sampled_image, .{ .compute = true }),
-            stageBinding(5, .sampled_image, .{ .compute = true }),
-            stageBinding(6, .storage_image, .{ .compute = true }),
-            stageBinding(10, .sampled_image, .{ .compute = true }),
-            stageBinding(11, .sampler, .{ .compute = true }),
-        };
-        const trace_descriptor_set_layout = try createPushDescriptorLayout(
-            vk_device,
-            logical_device,
-            &trace_bindings,
-        );
-        errdefer vk_device.destroyDescriptorSetLayout(
-            logical_device,
-            trace_descriptor_set_layout,
-            null,
-        );
+        var project_layout = try ComputeLayout.init(vk_device, logical_device, &.{
+            stageBinding(0, .uniform_buffer, compute),
+            stageBinding(2, .sampled_image, compute),
+            stageBinding(5, .sampled_image, compute),
+            stageBinding(12, .sampled_image, compute),
+            stageBinding(16, .storage_image, compute),
+        }, 0);
+        errdefer project_layout.deinit(vk_device, logical_device);
 
-        const trace_set_layouts = [_]vk.DescriptorSetLayout{trace_descriptor_set_layout};
-        const trace_push_ranges = [_]vk.PushConstantRange{.{
-            .stage_flags = .{ .compute = true },
-            .offset = 0,
-            .size = @sizeOf(CascadePushConstants),
-        }};
-        const trace_layout = try vk_device.createPipelineLayout(logical_device, &.{
-            .set_layout_count = trace_set_layouts.len,
-            .p_set_layouts = &trace_set_layouts,
-            .push_constant_range_count = trace_push_ranges.len,
-            .p_push_constant_ranges = &trace_push_ranges,
-        }, null);
-        errdefer vk_device.destroyPipelineLayout(logical_device, trace_layout, null);
-        assert(trace_layout != .null);
-
-        const gather_bindings = [_]vk.DescriptorSetLayoutBinding{
-            stageBinding(0, .uniform_buffer, .{ .compute = true }),
-            stageBinding(1, .sampled_image, .{ .compute = true }),
-            stageBinding(2, .sampled_image, .{ .compute = true }),
-            stageBinding(5, .sampled_image, .{ .compute = true }),
-            stageBinding(6, .storage_image, .{ .compute = true }),
-            stageBinding(7, .sampled_image, .{ .compute = true }),
-            stageBinding(8, .sampled_image, .{ .compute = true }),
-            stageBinding(9, .storage_image, .{ .compute = true }),
-        };
-        const gather_descriptor_set_layout = try createPushDescriptorLayout(
-            vk_device,
-            logical_device,
-            &gather_bindings,
-        );
-        errdefer vk_device.destroyDescriptorSetLayout(
-            logical_device,
-            gather_descriptor_set_layout,
-            null,
-        );
-
-        const gather_set_layouts = [_]vk.DescriptorSetLayout{gather_descriptor_set_layout};
-        const gather_layout = try vk_device.createPipelineLayout(logical_device, &.{
-            .set_layout_count = gather_set_layouts.len,
-            .p_set_layouts = &gather_set_layouts,
-            .push_constant_range_count = 0,
-            .p_push_constant_ranges = null,
-        }, null);
-        errdefer vk_device.destroyPipelineLayout(logical_device, gather_layout, null);
-        assert(gather_layout != .null);
+        var gather_layout = try ComputeLayout.init(vk_device, logical_device, &.{
+            stageBinding(0, .uniform_buffer, compute),
+            stageBinding(1, .sampled_image, compute),
+            stageBinding(2, .sampled_image, compute),
+            stageBinding(6, .storage_image, compute),
+            stageBinding(9, .storage_image, compute),
+            stageBinding(17, .sampled_image, compute),
+        }, 0);
+        errdefer gather_layout.deinit(vk_device, logical_device);
 
         const upsample_bindings = [_]vk.DescriptorSetLayoutBinding{
             stageBinding(0, .uniform_buffer, .{ .fragment = true }),
@@ -596,16 +843,18 @@ const RadianceCascadesPipelines = struct {
             stageBinding(7, .sampled_image, .{ .fragment = true }),
             stageBinding(8, .sampled_image, .{ .fragment = true }),
         };
-        const upsample_descriptor_set_layout = try createPushDescriptorLayout(
-            vk_device,
-            logical_device,
-            &upsample_bindings,
-        );
+        const upsample_descriptor_set_layout =
+            try vk_device.createDescriptorSetLayout(logical_device, &.{
+                .flags = .{ .push_descriptor = true },
+                .binding_count = upsample_bindings.len,
+                .p_bindings = &upsample_bindings,
+            }, null);
         errdefer vk_device.destroyDescriptorSetLayout(
             logical_device,
             upsample_descriptor_set_layout,
             null,
         );
+        assert(upsample_descriptor_set_layout != .null);
 
         const upsample_set_layouts = [_]vk.DescriptorSetLayout{upsample_descriptor_set_layout};
         const upsample_layout = try vk_device.createPipelineLayout(logical_device, &.{
@@ -618,38 +867,16 @@ const RadianceCascadesPipelines = struct {
         assert(upsample_layout != .null);
 
         const compute_infos = [_]vk.ComputePipelineCreateInfo{
-            .{
-                .stage = .{
-                    .stage = .{ .compute = true },
-                    .module = shader_module,
-                    .p_name = "downsampleRadianceMain",
-                },
-                .layout = downsample_layout,
-                .base_pipeline_handle = .null,
-                .base_pipeline_index = -1,
-            },
-            .{
-                .stage = .{
-                    .stage = .{ .compute = true },
-                    .module = shader_module,
-                    .p_name = "traceMergeMain",
-                },
-                .layout = trace_layout,
-                .base_pipeline_handle = .null,
-                .base_pipeline_index = -1,
-            },
-            .{
-                .stage = .{
-                    .stage = .{ .compute = true },
-                    .module = shader_module,
-                    .p_name = "gatherTemporalMain",
-                },
-                .layout = gather_layout,
-                .base_pipeline_handle = .null,
-                .base_pipeline_index = -1,
-            },
+            computePipelineInfo(
+                shader_module,
+                downsampled_depth_format.entry_point,
+                downsample_layout,
+            ),
+            computePipelineInfo(shader_module, "traceCascadeMain", trace_layout),
+            computePipelineInfo(shader_module, "projectProbeMain", project_layout),
+            computePipelineInfo(shader_module, "gatherMain", gather_layout),
         };
-        var compute_pipelines = [_]vk.Pipeline{ .null, .null, .null };
+        var compute_pipelines: [compute_infos.len]vk.Pipeline = @splat(.null);
         errdefer {
             for (compute_pipelines) |pipeline| {
                 if (pipeline != .null) {
@@ -665,9 +892,7 @@ const RadianceCascadesPipelines = struct {
             &compute_pipelines,
         );
         assert(compute_result == .success);
-        assert(compute_pipelines[0] != .null);
-        assert(compute_pipelines[1] != .null);
-        assert(compute_pipelines[2] != .null);
+        for (compute_pipelines) |pipeline| assert(pipeline != .null);
 
         const upsample_stages = [_]vk.PipelineShaderStageCreateInfo{
             .{
@@ -812,15 +1037,14 @@ const RadianceCascadesPipelines = struct {
         assert(graphics_pipelines[1] != .null);
 
         return .{
-            .downsample_descriptor_set_layout = downsample_descriptor_set_layout,
             .downsample_layout = downsample_layout,
-            .downsample_radiance = compute_pipelines[0],
-            .trace_descriptor_set_layout = trace_descriptor_set_layout,
+            .downsample = compute_pipelines[0],
             .trace_layout = trace_layout,
-            .trace_merge = compute_pipelines[1],
-            .gather_descriptor_set_layout = gather_descriptor_set_layout,
+            .trace = compute_pipelines[1],
+            .project_layout = project_layout,
+            .project = compute_pipelines[2],
             .gather_layout = gather_layout,
-            .gather_temporal = compute_pipelines[2],
+            .gather = compute_pipelines[3],
             .upsample_descriptor_set_layout = upsample_descriptor_set_layout,
             .upsample_layout = upsample_layout,
             .upsample_additive = graphics_pipelines[0],
@@ -829,9 +1053,10 @@ const RadianceCascadesPipelines = struct {
     }
 
     fn deinit(self: *RadianceCascadesPipelines, device: *const Device) void {
-        assert(self.downsample_radiance != .null);
-        assert(self.trace_merge != .null);
-        assert(self.gather_temporal != .null);
+        assert(self.downsample != .null);
+        assert(self.trace != .null);
+        assert(self.project != .null);
+        assert(self.gather != .null);
         assert(self.upsample_additive != .null);
         assert(self.upsample_replace != .null);
 
@@ -839,40 +1064,43 @@ const RadianceCascadesPipelines = struct {
         const logical_device = device.logical_device;
         vk_device.destroyPipeline(logical_device, self.upsample_replace, null);
         vk_device.destroyPipeline(logical_device, self.upsample_additive, null);
-        vk_device.destroyPipeline(logical_device, self.gather_temporal, null);
-        vk_device.destroyPipeline(logical_device, self.trace_merge, null);
-        vk_device.destroyPipeline(logical_device, self.downsample_radiance, null);
         vk_device.destroyPipelineLayout(logical_device, self.upsample_layout, null);
         vk_device.destroyDescriptorSetLayout(
             logical_device,
             self.upsample_descriptor_set_layout,
             null,
         );
-        vk_device.destroyPipelineLayout(logical_device, self.gather_layout, null);
-        vk_device.destroyDescriptorSetLayout(
-            logical_device,
-            self.gather_descriptor_set_layout,
-            null,
-        );
-        vk_device.destroyPipelineLayout(logical_device, self.trace_layout, null);
-        vk_device.destroyDescriptorSetLayout(
-            logical_device,
-            self.trace_descriptor_set_layout,
-            null,
-        );
-        vk_device.destroyPipelineLayout(logical_device, self.downsample_layout, null);
-        vk_device.destroyDescriptorSetLayout(
-            logical_device,
-            self.downsample_descriptor_set_layout,
-            null,
-        );
+        vk_device.destroyPipeline(logical_device, self.gather, null);
+        self.gather_layout.deinit(vk_device, logical_device);
+        vk_device.destroyPipeline(logical_device, self.project, null);
+        self.project_layout.deinit(vk_device, logical_device);
+        vk_device.destroyPipeline(logical_device, self.trace, null);
+        self.trace_layout.deinit(vk_device, logical_device);
+        vk_device.destroyPipeline(logical_device, self.downsample, null);
+        self.downsample_layout.deinit(vk_device, logical_device);
         self.* = .{};
 
-        assert(self.downsample_radiance == .null);
-        assert(self.trace_merge == .null);
-        assert(self.gather_temporal == .null);
-        assert(self.upsample_additive == .null);
+        assert(self.downsample == .null);
         assert(self.upsample_replace == .null);
+    }
+
+    fn computePipelineInfo(
+        shader_module: vk.ShaderModule,
+        entry_point: [*:0]const u8,
+        layout: ComputeLayout,
+    ) vk.ComputePipelineCreateInfo {
+        assert(shader_module != .null);
+        assert(layout.pipeline_layout != .null);
+        return .{
+            .stage = .{
+                .stage = .{ .compute = true },
+                .module = shader_module,
+                .p_name = entry_point,
+            },
+            .layout = layout.pipeline_layout,
+            .base_pipeline_handle = .null,
+            .base_pipeline_index = -1,
+        };
     }
 
     fn stageBinding(
@@ -887,72 +1115,48 @@ const RadianceCascadesPipelines = struct {
             .stage_flags = stage_flags,
         };
     }
-
-    fn createPushDescriptorLayout(
-        vk_device: vk.DeviceWrapper,
-        logical_device: vk.Device,
-        bindings: []const vk.DescriptorSetLayoutBinding,
-    ) vk.DeviceWrapper.CreateDescriptorSetLayoutError!vk.DescriptorSetLayout {
-        const descriptor_set_layout = try vk_device.createDescriptorSetLayout(logical_device, &.{
-            .flags = .{ .push_descriptor = true },
-            .binding_count = @intCast(bindings.len),
-            .p_bindings = bindings.ptr,
-        }, null);
-        assert(descriptor_set_layout != .null);
-        return descriptor_set_layout;
-    }
 };
 
 comptime {
     assert(shader_bytes.len > 0);
     assert(shader_bytes.len % @sizeOf(u32) == 0);
     assert(workgroup_size > 0);
-    assert(cascade_count == 5);
-    assert(base_angular_dim == 4);
 
-    assert(@sizeOf(GIUniforms) == 432);
+    assert(@sizeOf(GIUniforms) == 300);
     assert(@offsetOf(GIUniforms, "view_matrix") == 0);
     assert(@offsetOf(GIUniforms, "inverse_view_matrix") == 64);
     assert(@offsetOf(GIUniforms, "projection_matrix") == 128);
-    assert(@offsetOf(GIUniforms, "previous_view_matrix") == 192);
-    assert(@offsetOf(GIUniforms, "previous_view_projection") == 256);
-    assert(@offsetOf(GIUniforms, "sky_ambient") == 320);
-    assert(@offsetOf(GIUniforms, "clip_near") == 332);
-    assert(@offsetOf(GIUniforms, "ground_ambient") == 336);
-    assert(@offsetOf(GIUniforms, "clip_far") == 348);
-    assert(@offsetOf(GIUniforms, "screen_extent") == 352);
-    assert(@offsetOf(GIUniforms, "history_extent") == 360);
-    assert(@offsetOf(GIUniforms, "atlas_extent") == 368);
-    assert(@offsetOf(GIUniforms, "cascade0_probe_count") == 376);
-    assert(@offsetOf(GIUniforms, "base_probe_spacing") == 384);
-    assert(@offsetOf(GIUniforms, "hiz_mip_count") == 388);
-    assert(@offsetOf(GIUniforms, "gi_intensity") == 392);
-    assert(@offsetOf(GIUniforms, "surface_thickness") == 396);
-    assert(@offsetOf(GIUniforms, "max_bounce_radiance") == 400);
-    assert(@offsetOf(GIUniforms, "is_orthographic") == 404);
-    assert(@offsetOf(GIUniforms, "debug_irradiance_only") == 408);
-    assert(@offsetOf(GIUniforms, "history_valid") == 412);
-    assert(@offsetOf(GIUniforms, "temporal_blend_alpha") == 416);
-    assert(@offsetOf(GIUniforms, "radiance_mip_count") == 420);
+    assert(@offsetOf(GIUniforms, "sky_ambient") == 192);
+    assert(@offsetOf(GIUniforms, "gi_intensity") == 204);
+    assert(@offsetOf(GIUniforms, "ground_ambient") == 208);
+    assert(@offsetOf(GIUniforms, "max_bounce_radiance") == 220);
+    assert(@offsetOf(GIUniforms, "screen_extent") == 224);
+    assert(@offsetOf(GIUniforms, "half_extent") == 232);
+    assert(@offsetOf(GIUniforms, "base_probe_spacing") == 240);
+    assert(@offsetOf(GIUniforms, "is_orthographic") == 244);
+    assert(@offsetOf(GIUniforms, "debug_irradiance_only") == 248);
+    assert(@offsetOf(GIUniforms, "longitude_count") == 252);
+    assert(@offsetOf(GIUniforms, "probe_count") == 256);
+    assert(@offsetOf(GIUniforms, "occluder_thickness") == 264);
+    assert(@offsetOf(GIUniforms, "debug_cascade_mask") == 268);
+    assert(@offsetOf(GIUniforms, "emitter_depth_weight") == 272);
+    assert(@offsetOf(GIUniforms, "probe_offset") == 276);
+    assert(@offsetOf(GIUniforms, "downsample_offset") == 284);
+    assert(@offsetOf(GIUniforms, "downsample_extent") == 292);
 
-    assert(@sizeOf(DownsamplePushConstants) == 20);
-    assert(@sizeOf(DownsamplePushConstants) <= push_constant_size_max);
-    assert(@sizeOf(DownsamplePushConstants) % 4 == 0);
-    assert(@offsetOf(DownsamplePushConstants, "source_extent") == 0);
-    assert(@offsetOf(DownsamplePushConstants, "target_extent") == 8);
-    assert(@offsetOf(DownsamplePushConstants, "is_first_pass") == 16);
-
-    assert(@sizeOf(CascadePushConstants) == 32);
+    assert(@sizeOf(CascadePushConstants) == 64);
     assert(@sizeOf(CascadePushConstants) <= push_constant_size_max);
-    assert(@sizeOf(CascadePushConstants) % 4 == 0);
-    assert(@offsetOf(CascadePushConstants, "cascade_index") == 0);
-    assert(@offsetOf(CascadePushConstants, "probe_count_x") == 4);
-    assert(@offsetOf(CascadePushConstants, "probe_count_y") == 8);
-    assert(@offsetOf(CascadePushConstants, "probe_spacing") == 12);
-    assert(@offsetOf(CascadePushConstants, "angular_dim") == 16);
-    assert(@offsetOf(CascadePushConstants, "t_start") == 20);
-    assert(@offsetOf(CascadePushConstants, "t_end") == 24);
-    assert(@offsetOf(CascadePushConstants, "is_top_cascade") == 28);
+    assert(@offsetOf(CascadePushConstants, "longitude_count") == 16);
+    assert(@offsetOf(CascadePushConstants, "interval_start_pixels") == 20);
+    assert(@offsetOf(CascadePushConstants, "step_count") == 28);
+    assert(@offsetOf(CascadePushConstants, "parent_probe_count_x") == 32);
+    assert(@offsetOf(CascadePushConstants, "step_pixels") == 40);
+    assert(@offsetOf(CascadePushConstants, "is_top_cascade") == 44);
+    assert(@offsetOf(CascadePushConstants, "probe_offset") == 48);
+    assert(@offsetOf(CascadePushConstants, "parent_probe_offset") == 56);
+    assert(cascade_count_max <= 8);
+    assert(probe_sh_texel_count == 9);
+    assert(latitude_band_count == 4);
 }
 
 pub fn init(device: *const Device, hdr_format: vk.Format, extent: vk.Extent2D) InitError!Self {
@@ -962,41 +1166,47 @@ pub fn init(device: *const Device, hdr_format: vk.Format, extent: vk.Extent2D) I
     assert(extent.width > 0);
     assert(extent.height > 0);
 
-    // Vulkan 1.4 guarantees `storage_image` and `sampled_image` support for both
-    // `r16g16b16a16_sfloat` and `r8g8b8a8_snorm`.
-    const format_properties = device.vk_instance.getPhysicalDeviceFormatProperties(
-        device.selected_device.handle,
+    // Vulkan 1.4 guarantees `storage_image` and `sampled_image` support for
+    // `r16g16b16a16_sfloat`, `r8g8b8a8_snorm` and `r32g32b32a32_uint`.
+    const physical_device = device.selected_device.handle;
+    const format_features = device.vk_instance.getPhysicalDeviceFormatProperties(
+        physical_device,
         format,
-    );
-    const format_features = format_properties.optimal_tiling_features;
+    ).optimal_tiling_features;
     assert(format_features.storage_image);
     assert(format_features.sampled_image);
     assert(format_features.sampled_image_filter_linear);
-
-    const normal_format_properties = device.vk_instance.getPhysicalDeviceFormatProperties(
-        device.selected_device.handle,
-        normal_history_format,
-    );
-    const normal_format_features = normal_format_properties.optimal_tiling_features;
+    const normal_format_features = device.vk_instance.getPhysicalDeviceFormatProperties(
+        physical_device,
+        half_normal_format,
+    ).optimal_tiling_features;
     assert(normal_format_features.storage_image);
     assert(normal_format_features.sampled_image);
+    const mask_format_features = device.vk_instance.getPhysicalDeviceFormatProperties(
+        physical_device,
+        mask_format,
+    ).optimal_tiling_features;
+    assert(mask_format_features.storage_image);
+    assert(mask_format_features.sampled_image);
 
-    const default_spacing: GIProbeSpacing = (GI3D{}).probe_spacing;
-    const layout = AtlasLayout.compute(extent, default_spacing);
+    const default_settings: GI3D = .{};
+    const initial_grid =
+        CascadeLayout.gridForResize(extent, CascadeGrid.fromSettings(&default_settings));
+    var atlas = try CascadeAtlas.init(device, CascadeLayout.compute(extent, initial_grid));
+    errdefer atlas.deinit(device);
 
-    var atlases = try CascadeAtlases.init(device, layout);
-    errdefer atlases.deinit(device);
-
-    var radiance_pyramid = try RadiancePyramid.init(device, extent);
-    errdefer radiance_pyramid.deinit(device);
+    const downsampled_depth_format = DownsampledDepthFormat.select(device);
+    var downsampled = try DownsampledScene.init(device, extent, downsampled_depth_format.format);
+    errdefer downsampled.deinit(device);
 
     var linear_clamp_sampler = try LinearClampSampler.init(device);
     errdefer linear_clamp_sampler.deinit(device);
 
-    var history = try HistoryBuffers.init(device, extent);
-    errdefer history.deinit(device);
+    var half_resolution = try HalfResolutionIrradiance.init(device, extent);
+    errdefer half_resolution.deinit(device);
 
-    var pipelines = try RadianceCascadesPipelines.init(device, hdr_format);
+    var pipelines =
+        try RadianceCascadesPipelines.init(device, hdr_format, downsampled_depth_format);
     errdefer pipelines.deinit(device);
 
     var uniform_buffers: [frames_in_flight_max]HostBuffer = undefined;
@@ -1017,26 +1227,29 @@ pub fn init(device: *const Device, hdr_format: vk.Format, extent: vk.Extent2D) I
         );
     }
 
-    atlases.logSummary();
-    radiance_pyramid.logSummary();
-    history.logSummary();
+    atlas.logSummary();
+    downsampled.logSummary();
+    half_resolution.logSummary();
     return .{
-        .atlases = atlases,
-        .radiance_pyramid = radiance_pyramid,
+        .atlas = atlas,
+        .downsampled = downsampled,
+        .downsampled_depth_format = downsampled_depth_format,
         .linear_clamp_sampler = linear_clamp_sampler,
-        .history = history,
+        .half_resolution = half_resolution,
         .pipelines = pipelines,
         .uniform_buffers = uniform_buffers,
-        .active_probe_spacing = default_spacing,
+        .active_probe_spacing = initial_grid.probe_spacing,
+        .active_direction_multiplier = initial_grid.direction_multiplier,
     };
 }
 
 pub fn deinit(self: *Self, device: *const Device) void {
-    assert(self.atlases.cascade_a.image != .null);
-    assert(self.radiance_pyramid.image.image != .null);
+    assert(self.atlas.radiance[0].image != .null);
+    assert(self.downsampled.radiance.image != .null);
+    assert(self.downsampled.depth.image != .null);
     assert(self.linear_clamp_sampler.handle != .null);
-    assert(self.history.images[0].image != .null);
-    assert(self.pipelines.trace_merge != .null);
+    assert(self.half_resolution.irradiance.image != .null);
+    assert(self.pipelines.trace != .null);
 
     var buffer_index: u32 = frames_in_flight_max;
     while (buffer_index > 0) {
@@ -1044,21 +1257,16 @@ pub fn deinit(self: *Self, device: *const Device) void {
         self.uniform_buffers[@as(usize, buffer_index)].deinit(device);
     }
     self.pipelines.deinit(device);
-    self.history.deinit(device);
+    self.half_resolution.deinit(device);
     self.linear_clamp_sampler.deinit(device);
-    self.radiance_pyramid.deinit(device);
-    self.atlases.deinit(device);
+    self.downsampled.deinit(device);
+    self.atlas.deinit(device);
     self.* = undefined;
 }
 
-/// Discards temporal irradiance history so the next active GI frame starts fresh without
-/// reprojecting stale frames after toggling GI off/on or switching away from lit/GI views.
-pub fn markHistoryInvalid(self: *Self) void {
-    self.history_valid = false;
-}
-
-/// Atomically rebuilds the cascade atlases, prefiltered radiance pyramid, and half-resolution
-/// history buffers when the swapchain extent changes. Caller must already have drained the GPU via
+/// Rebuilds the cascade atlas, the downsampled images, and the half-resolution irradiance when
+/// the swapchain extent needs different allocations. Allocates every replacement before freeing
+/// anything so OOM keeps the old configuration. Caller must already have drained the GPU via
 /// `deviceWaitIdle`.
 pub fn onSwapchainRecreated(
     self: *Self,
@@ -1069,64 +1277,78 @@ pub fn onSwapchainRecreated(
     assert(extent.width > 0);
     assert(extent.height > 0);
 
-    const desired_layout = AtlasLayout.compute(extent, self.active_probe_spacing);
-    const desired_pyramid = RadiancePyramid.baseExtentForScreen(extent);
-    const desired_history = HistoryBuffers.halfExtentForScreen(extent);
-    const screen_changed = !desired_layout.matchesScreenExtent(self.atlases.layout);
-    const atlases_match = desired_layout.matchesAllocation(self.atlases.layout);
-    const pyramid_match = desired_pyramid.width == self.radiance_pyramid.image.width and
-        desired_pyramid.height == self.radiance_pyramid.image.height;
-    const history_match = desired_history.width == self.history.extent.width and
-        desired_history.height == self.history.extent.height;
-    if (atlases_match and pyramid_match and history_match) {
-        self.atlases.layout = desired_layout;
-        if (screen_changed) {
-            self.history_valid = false;
-            self.history_write_index = 0;
-        }
-        return;
+    const grid = CascadeLayout.gridForResize(extent, self.activeGrid());
+    const desired_layout = CascadeLayout.compute(extent, grid);
+    const desired_downsampled = DownsampledScene.extentForScreen(extent);
+    const desired_half = HalfResolutionIrradiance.extentForScreen(extent);
+    const atlas_match = desired_layout.matchesAllocation(self.atlas.layout);
+    const downsampled_match = desired_downsampled.width == self.downsampled.radiance.width and
+        desired_downsampled.height == self.downsampled.radiance.height;
+    const half_match = desired_half.width == self.half_resolution.extent.width and
+        desired_half.height == self.half_resolution.extent.height;
+
+    var replacement_atlas: ?CascadeAtlas = null;
+    if (!atlas_match) {
+        replacement_atlas = try CascadeAtlas.init(device, desired_layout);
+    }
+    errdefer if (replacement_atlas) |*replacement| replacement.deinit(device);
+
+    var replacement_downsampled: ?DownsampledScene = null;
+    if (!downsampled_match) {
+        replacement_downsampled =
+            try DownsampledScene.init(device, extent, self.downsampled_depth_format.format);
+    }
+    errdefer if (replacement_downsampled) |*replacement| replacement.deinit(device);
+
+    var replacement_half: ?HalfResolutionIrradiance = null;
+    if (!half_match) {
+        replacement_half = try HalfResolutionIrradiance.init(device, extent);
     }
 
-    var replacement_atlases: ?CascadeAtlases = null;
-    if (!atlases_match) {
-        replacement_atlases = try CascadeAtlases.init(device, desired_layout);
-    }
-    errdefer if (replacement_atlases) |*replacement| replacement.deinit(device);
-
-    var replacement_pyramid: ?RadiancePyramid = null;
-    if (!pyramid_match) {
-        replacement_pyramid = try RadiancePyramid.init(device, extent);
-    }
-    errdefer if (replacement_pyramid) |*replacement| replacement.deinit(device);
-
-    var replacement_history: ?HistoryBuffers = null;
-    if (!history_match) {
-        replacement_history = try HistoryBuffers.init(device, extent);
-    }
-
-    if (replacement_atlases) |replacement| {
-        self.atlases.deinit(device);
-        self.atlases = replacement;
-        self.atlases.logSummary();
+    if (replacement_atlas) |replacement| {
+        self.atlas.deinit(device);
+        self.atlas = replacement;
+        self.atlas.logSummary();
     } else {
-        self.atlases.layout = desired_layout;
+        self.atlas.layout = desired_layout;
     }
-    if (replacement_pyramid) |replacement| {
-        self.radiance_pyramid.deinit(device);
-        self.radiance_pyramid = replacement;
-        self.radiance_pyramid.logSummary();
+    if (replacement_downsampled) |replacement| {
+        self.downsampled.deinit(device);
+        self.downsampled = replacement;
+        self.downsampled.logSummary();
     }
-    if (replacement_history) |replacement| {
-        self.history.deinit(device);
-        self.history = replacement;
-        self.history.logSummary();
+    if (replacement_half) |replacement| {
+        self.half_resolution.deinit(device);
+        self.half_resolution = replacement;
+        self.half_resolution.logSummary();
     }
-    self.history_valid = false;
-    self.history_write_index = 0;
+    if (grid.probe_spacing != self.active_probe_spacing or
+        grid.direction_multiplier != self.active_direction_multiplier)
+    {
+        std.log.warn(
+            "GI probe grid {s} with {d}x directions exceeds image limits at {d}x{d}; " ++
+                "using {s} with {d}x",
+            .{
+                self.active_probe_spacing.label(),
+                self.active_direction_multiplier,
+                extent.width,
+                extent.height,
+                grid.probe_spacing.label(),
+                grid.direction_multiplier,
+            },
+        );
+        self.active_probe_spacing = grid.probe_spacing;
+        self.active_direction_multiplier = grid.direction_multiplier;
+    }
+    assert(self.atlas.layout.screen_extent.width == extent.width);
+    assert(self.atlas.layout.screen_extent.height == extent.height);
+    assert(self.downsampled.depth.width == self.downsampled.radiance.width);
+    assert(self.downsampled.depth.height == self.downsampled.radiance.height);
 }
 
-/// Lazily recreates the ping-pong cascade atlases when `gi.probe_spacing` resolves to a different
-/// grid than currently allocated. Allocates replacements before freeing old images on OOM.
+/// Lazily recreates the cascade atlas when `gi.probe_spacing` or `gi.direction_multiplier` ask
+/// for a different grid than currently allocated. Allocates the replacement before freeing the
+/// old images on OOM.
 pub fn ensureConfiguration(
     self: *Self,
     device: *const Device,
@@ -1137,130 +1359,122 @@ pub fn ensureConfiguration(
     assert(extent.width > 0);
     assert(extent.height > 0);
     if (!gi.enabled) return;
+    const grid = CascadeGrid.fromSettings(&gi);
+    assert(grid.isValid());
+    // Refused before anything changes, so the active grid (which fits) keeps rendering.
+    if (!CascadeLayout.fits(extent, grid)) return error.ProbeGridTooLarge;
 
-    const desired = AtlasLayout.compute(extent, gi.probe_spacing);
-    if (desired.matchesAllocation(self.atlases.layout)) {
-        self.atlases.layout = desired;
-        self.active_probe_spacing = gi.probe_spacing;
+    const desired = CascadeLayout.compute(extent, grid);
+    if (desired.matchesAllocation(self.atlas.layout)) {
+        self.atlas.layout = desired;
+        self.active_probe_spacing = grid.probe_spacing;
+        self.active_direction_multiplier = grid.direction_multiplier;
         return;
     }
 
     try device.vk_device.deviceWaitIdle(device.logical_device);
-
-    const replacement = try CascadeAtlases.init(device, desired);
-    self.atlases.deinit(device);
-    self.atlases = replacement;
-    self.active_probe_spacing = gi.probe_spacing;
-    self.history_valid = false;
-    self.atlases.logSummary();
+    const replacement = try CascadeAtlas.init(device, desired);
+    self.atlas.deinit(device);
+    self.atlas = replacement;
+    self.atlas.logSummary();
+    self.active_probe_spacing = grid.probe_spacing;
+    self.active_direction_multiplier = grid.direction_multiplier;
 }
 
 pub fn activeProbeSpacing(self: *const Self) GIProbeSpacing {
     return self.active_probe_spacing;
 }
 
+pub fn activeDirectionMultiplier(self: *const Self) u32 {
+    return self.active_direction_multiplier;
+}
+
+fn activeGrid(self: *const Self) CascadeGrid {
+    return .{
+        .probe_spacing = self.active_probe_spacing,
+        .direction_multiplier = self.active_direction_multiplier,
+    };
+}
+
+/// Whether the active probe grid fits a render of `extent` (see `CascadeLayout.fits`).
+pub fn supportsRenderExtent(self: *const Self, extent: vk.Extent2D) bool {
+    return CascadeLayout.fits(extent, self.activeGrid());
+}
+
 pub fn rejectionReasonFromError(err: ResizeError) Renderer.GIRejectionReason {
     return switch (err) {
         error.OutOfHostMemory, error.OutOfDeviceMemory => .out_of_memory,
+        error.ProbeGridTooLarge => .exceeds_size_limit,
         else => .device_error,
     };
 }
 
-/// Runs all 5 top-down Radiance Cascades (`4 -> 0`), half-resolution world-reprojected temporal
-/// accumulation, and a fullscreen additive fragment pass onto `inputs.hdr_image`. Expects and
-/// leaves `inputs.hdr_image` in `.color_attachment_optimal` so it needs no `.storage` usage.
+/// Downsamples the scene, traces and merges every cascade, projects Cascade 0 onto SH, gathers it
+/// at half resolution, then composites it with a fullscreen additive fragment pass onto
+/// `inputs.hdr_image`. Expects and leaves `inputs.hdr_image` in `.color_attachment_optimal` so it
+/// needs no `.storage` usage.
 pub fn recordPass(
     self: *Self,
     device: *const Device,
     command_buffer: vk.CommandBuffer,
-    inputs: PassInputs,
+    inputs: *const PassInputs,
 ) void {
     const hdr_image = inputs.hdr_image;
-    const hiz_view = inputs.hiz_view;
-    const hiz_mip_count = inputs.hiz_mip_count;
-    const normal_roughness_view = inputs.normal_roughness_view;
-    const albedo_ao_view = inputs.albedo_ao_view;
-    const frame_index = inputs.frame_index;
-    const view = inputs.view;
-    const lighting = inputs.lighting;
+    const view = &inputs.view;
     const gi = inputs.gi;
-    const debug_irradiance_only = inputs.debug_irradiance_only;
-    const pass_timestamps = inputs.pass_timestamps;
-
-    assert(self.atlases.cascade_a.image != .null);
-    assert(self.atlases.cascade_b.image != .null);
-    assert(self.radiance_pyramid.image.image != .null);
-    assert(self.radiance_pyramid.mip_count >= 1);
+    const layout = self.atlas.layout;
+    assert(self.downsampled.radiance.image != .null);
+    assert(self.downsampled.depth.image != .null);
     assert(self.linear_clamp_sampler.handle != .null);
-    assert(self.history.images[0].image != .null);
-    assert(self.history.images[1].image != .null);
-    assert(self.history.normal_images[0].image != .null);
-    assert(self.history.normal_images[1].image != .null);
-    assert(self.pipelines.downsample_radiance != .null);
-    assert(self.pipelines.trace_merge != .null);
-    assert(self.pipelines.gather_temporal != .null);
+    assert(self.half_resolution.irradiance.image != .null);
     assert(self.pipelines.upsample_additive != .null);
-    assert(self.pipelines.upsample_replace != .null);
     assert(hdr_image.image != .null);
-    assert(hdr_image.view != .null);
-    assert(hdr_image.width == self.atlases.layout.screen_extent.width);
-    assert(hdr_image.height == self.atlases.layout.screen_extent.height);
-    assert(hiz_view != .null);
-    assert(hiz_mip_count >= 1);
-    assert(normal_roughness_view != .null);
-    assert(albedo_ao_view != .null);
-    assert(frame_index < frames_in_flight_max);
+    assert(hdr_image.width == layout.screen_extent.width);
+    assert(hdr_image.height == layout.screen_extent.height);
+    assert(inputs.hiz_view != .null);
+    assert(inputs.normal_roughness_view != .null);
+    assert(inputs.albedo_ao_view != .null);
+    assert(inputs.frame_index < frames_in_flight_max);
     assert(gi.enabled);
-    if (pass_timestamps.query_pool != .null) {
-        assert(pass_timestamps.after_trace_query < pass_timestamps.after_gather_query);
+    if (inputs.debug_cascade_mask) assert(inputs.debug_irradiance_only);
+    if (inputs.pass_timestamps.query_pool != .null) {
+        assert(inputs.pass_timestamps.after_trace_query <
+            inputs.pass_timestamps.after_gather_query);
     }
 
     const vk_device = device.vk_device;
-    const layout = self.atlases.layout;
-    const cascade0_probes = layout.probeCountForCascade(0);
-    const inverse_view_matrix = invertRigidViewMatrix(view.view_matrix, view.camera_position);
-
-    const uniform_buffer = &self.uniform_buffers[@as(usize, frame_index)];
+    self.probe_grid_pan.update(view, layout.screen_extent);
+    const cascade0_probe_count = layout.probeCount(0);
+    const uniform_buffer = &self.uniform_buffers[@as(usize, inputs.frame_index)];
     const uniform_slice = uniform_buffer.mappedSlice(GIUniforms, 1);
     uniform_slice[0] = .{
         .view_matrix = view.view_matrix,
-        .inverse_view_matrix = inverse_view_matrix,
+        .inverse_view_matrix = invertRigidViewMatrix(view.view_matrix, view.camera_position),
         .projection_matrix = view.projection_matrix,
-        .previous_view_matrix = self.previous_view_matrix,
-        .previous_view_projection = self.previous_view_projection,
-        .sky_ambient = lighting.sky_ambient.toArray(),
-        .clip_near = view.clip_near,
-        .ground_ambient = lighting.ground_ambient.toArray(),
-        .clip_far = view.clip_far,
-        .screen_extent = .{ layout.screen_extent.width, layout.screen_extent.height },
-        .history_extent = .{ self.history.extent.width, self.history.extent.height },
-        .atlas_extent = .{ layout.atlas_extent.width, layout.atlas_extent.height },
-        .cascade0_probe_count = .{ cascade0_probes.width, cascade0_probes.height },
-        .base_probe_spacing = layout.base_probe_spacing,
-        .hiz_mip_count = hiz_mip_count,
+        .sky_ambient = inputs.lighting.sky_ambient.toArray(),
         .gi_intensity = gi.intensity,
-        .surface_thickness = gi.surface_thickness_meters,
+        .ground_ambient = inputs.lighting.ground_ambient.toArray(),
         .max_bounce_radiance = gi.max_bounce_radiance,
+        .screen_extent = .{ layout.screen_extent.width, layout.screen_extent.height },
+        .half_extent = .{ self.half_resolution.extent.width, self.half_resolution.extent.height },
+        .base_probe_spacing = layout.base_probe_spacing,
         .is_orthographic = @intFromBool(view.projection == .orthographic),
-        .debug_irradiance_only = @intFromBool(debug_irradiance_only),
-        .history_valid = @intFromBool(self.history_valid),
-        .temporal_blend_alpha = gi.temporal_blend_alpha,
-        .radiance_mip_count = self.radiance_pyramid.mip_count,
+        .debug_irradiance_only = @intFromBool(inputs.debug_irradiance_only),
+        .longitude_count = layout.longitudeCount(0),
+        .probe_count = .{ cascade0_probe_count.width, cascade0_probe_count.height },
+        .occluder_thickness = gi.occluder_thickness_meters,
+        .debug_cascade_mask = @intFromBool(inputs.debug_cascade_mask),
+        .emitter_depth_weight = gi.emitter_depth_weight,
+        .probe_offset = self.probe_grid_pan.offsetPixels(layout.base_probe_spacing),
+        .downsample_offset = self.probe_grid_pan.downsampleOffsetPixels(),
+        .downsample_extent = .{
+            self.downsampled.radiance.width * DownsampledScene.texel_pixels,
+            self.downsampled.radiance.height * DownsampledScene.texel_pixels,
+        },
     };
 
-    var target_cascade: *const GPUImage = &self.atlases.cascade_a;
-    var source_cascade: *const GPUImage = &self.atlases.cascade_b;
-    const current_history: *const GPUImage = &self.history.images[self.history_write_index];
-    const previous_history: *const GPUImage = &self.history.images[1 - self.history_write_index];
-    const current_normal_history: *const GPUImage =
-        &self.history.normal_images[self.history_write_index];
-    const previous_normal_history: *const GPUImage =
-        &self.history.normal_images[1 - self.history_write_index];
-
-    // Publish `hdr_image` color attachment writes for compute reads, prepare all prefiltered
-    // radiance pyramid mips and Cascade 4's target in `.general`, and place the unused ping-pong
-    // source in `.shader_read_only_optimal` so the top cascade's push descriptor stays valid.
-    const pre_gi_barriers = [_]vk.ImageMemoryBarrier2{
+    // Publish `hdr_image` color attachment writes for compute reads.
+    const hdr_to_read_barriers = [_]vk.ImageMemoryBarrier2{
         makeColorImageBarrier(hdr_image.image, .{
             .source_stage_mask = .{ .color_attachment_output = true },
             .source_access_mask = .{ .color_attachment_write = true },
@@ -1269,539 +1483,34 @@ pub fn recordPass(
             .old_layout = .color_attachment_optimal,
             .new_layout = .shader_read_only_optimal,
         }),
-        makeImageBarrier(
-            self.radiance_pyramid.image.image,
-            .{
-                .aspect_mask = .{ .color = true },
-                .base_mip_level = 0,
-                .level_count = self.radiance_pyramid.mip_count,
-            },
-            .{
-                .source_stage_mask = .{ .compute_shader = true },
-                .source_access_mask = .{},
-                .target_stage_mask = .{ .compute_shader = true },
-                .target_access_mask = .{ .shader_storage_write = true },
-                .old_layout = .undefined,
-                .new_layout = .general,
-            },
-        ),
-        makeColorImageBarrier(target_cascade.image, .{
-            .source_stage_mask = .{ .compute_shader = true },
-            .source_access_mask = .{},
-            .target_stage_mask = .{ .compute_shader = true },
-            .target_access_mask = .{ .shader_storage_write = true },
-            .old_layout = .undefined,
-            .new_layout = .general,
-        }),
-        makeColorImageBarrier(source_cascade.image, .{
-            .source_stage_mask = .{ .compute_shader = true },
-            .source_access_mask = .{},
-            .target_stage_mask = .{ .compute_shader = true },
-            .target_access_mask = .{ .shader_sampled_read = true },
-            .old_layout = .undefined,
-            .new_layout = .shader_read_only_optimal,
-        }),
     };
     vk_device.cmdPipelineBarrier2(command_buffer, &.{
-        .image_memory_barrier_count = pre_gi_barriers.len,
-        .p_image_memory_barriers = &pre_gi_barriers,
+        .image_memory_barrier_count = hdr_to_read_barriers.len,
+        .p_image_memory_barriers = &hdr_to_read_barriers,
     });
 
-    const uniform_buffer_infos = [_]vk.DescriptorBufferInfo{.{
+    const uniform_buffer_info: vk.DescriptorBufferInfo = .{
         .buffer = uniform_buffer.handle,
         .offset = 0,
         .range = @sizeOf(GIUniforms),
-    }};
-    const hiz_infos = [_]vk.DescriptorImageInfo{.{
-        .sampler = .null,
-        .image_view = hiz_view,
-        .image_layout = .shader_read_only_optimal,
-    }};
-    const normal_roughness_infos = [_]vk.DescriptorImageInfo{.{
-        .sampler = .null,
-        .image_view = normal_roughness_view,
-        .image_layout = .shader_read_only_optimal,
-    }};
-    const hdr_read_infos = [_]vk.DescriptorImageInfo{.{
-        .sampler = .null,
-        .image_view = hdr_image.view,
-        .image_layout = .shader_read_only_optimal,
-    }};
-    const sampler_infos = [_]vk.DescriptorImageInfo{.{
-        .sampler = self.linear_clamp_sampler.handle,
-        .image_view = .null,
-        .image_layout = .undefined,
-    }};
+    };
+    self.recordCascades(device, command_buffer, inputs, &uniform_buffer_info);
 
-    // --- 0. Build prefiltered radiance pyramid (`hdr_image` -> mip 0..mip_count-1) ---
-    vk_device.cmdBindPipeline(command_buffer, .compute, self.pipelines.downsample_radiance);
-    var radiance_mip: u32 = 0;
-    while (radiance_mip < self.radiance_pyramid.mip_count) : (radiance_mip += 1) {
-        const source_view = if (radiance_mip == 0)
-            hdr_image.view
-        else
-            self.radiance_pyramid.mip_views[@as(usize, radiance_mip - 1)];
-        const source_extent = if (radiance_mip == 0)
-            layout.screen_extent
-        else
-            self.radiance_pyramid.mip_extents[@as(usize, radiance_mip - 1)];
-        const target_view = self.radiance_pyramid.mip_views[@as(usize, radiance_mip)];
-        const target_extent = self.radiance_pyramid.mip_extents[@as(usize, radiance_mip)];
-
-        const downsample_source_infos = [_]vk.DescriptorImageInfo{.{
-            .sampler = .null,
-            .image_view = source_view,
-            .image_layout = .shader_read_only_optimal,
-        }};
-        const downsample_target_infos = [_]vk.DescriptorImageInfo{.{
-            .sampler = .null,
-            .image_view = target_view,
-            .image_layout = .general,
-        }};
-        vk_device.cmdPushDescriptorSet(
-            command_buffer,
-            .compute,
-            self.pipelines.downsample_layout,
-            0,
-            &.{
-                .{
-                    .dst_set = .null,
-                    .dst_binding = 0,
-                    .dst_array_element = 0,
-                    .descriptor_count = 1,
-                    .descriptor_type = .uniform_buffer,
-                    .p_buffer_info = &uniform_buffer_infos,
-                },
-                .{
-                    .dst_set = .null,
-                    .dst_binding = 6,
-                    .dst_array_element = 0,
-                    .descriptor_count = 1,
-                    .descriptor_type = .storage_image,
-                    .p_image_info = &downsample_target_infos,
-                },
-                .{
-                    .dst_set = .null,
-                    .dst_binding = 10,
-                    .dst_array_element = 0,
-                    .descriptor_count = 1,
-                    .descriptor_type = .sampled_image,
-                    .p_image_info = &downsample_source_infos,
-                },
-                .{
-                    .dst_set = .null,
-                    .dst_binding = 11,
-                    .dst_array_element = 0,
-                    .descriptor_count = 1,
-                    .descriptor_type = .sampler,
-                    .p_image_info = &sampler_infos,
-                },
-            },
-        );
-
-        const downsample_push: DownsamplePushConstants = .{
-            .source_extent = .{ source_extent.width, source_extent.height },
-            .target_extent = .{ target_extent.width, target_extent.height },
-            .is_first_pass = @intFromBool(radiance_mip == 0),
-        };
-        vk_device.cmdPushConstants(
-            command_buffer,
-            self.pipelines.downsample_layout,
-            .{ .compute = true },
-            0,
-            @sizeOf(DownsamplePushConstants),
-            std.mem.asBytes(&downsample_push),
-        );
-
-        const mip_groups_x = @divCeil(target_extent.width, workgroup_size);
-        const mip_groups_y = @divCeil(target_extent.height, workgroup_size);
-        assert(mip_groups_x > 0);
-        assert(mip_groups_y > 0);
-        vk_device.cmdDispatch(command_buffer, mip_groups_x, mip_groups_y, 1);
-
-        const mip_to_read = [_]vk.ImageMemoryBarrier2{makeImageBarrier(
-            self.radiance_pyramid.image.image,
-            .{
-                .aspect_mask = .{ .color = true },
-                .base_mip_level = radiance_mip,
-                .level_count = 1,
-            },
-            .{
-                .source_stage_mask = .{ .compute_shader = true },
-                .source_access_mask = .{ .shader_storage_write = true },
-                .target_stage_mask = .{ .compute_shader = true },
-                .target_access_mask = .{ .shader_sampled_read = true },
-                .old_layout = .general,
-                .new_layout = .shader_read_only_optimal,
-            },
-        )};
-        vk_device.cmdPipelineBarrier2(command_buffer, &.{
-            .image_memory_barrier_count = mip_to_read.len,
-            .p_image_memory_barriers = &mip_to_read,
-        });
-    }
-
-    const radiance_pyramid_infos = [_]vk.DescriptorImageInfo{.{
-        .sampler = .null,
-        .image_view = self.radiance_pyramid.image.view,
-        .image_layout = .shader_read_only_optimal,
-    }};
-
-    // --- 1. Top-down Radiance Cascades trace & merge (`cascade = 4 -> 0`) ---
-    vk_device.cmdBindPipeline(command_buffer, .compute, self.pipelines.trace_merge);
-    const atlas_groups_x = @divCeil(layout.atlas_extent.width, workgroup_size);
-    const atlas_groups_y = @divCeil(layout.atlas_extent.height, workgroup_size);
-    assert(atlas_groups_x > 0);
-    assert(atlas_groups_y > 0);
-
-    var cascade_step: u32 = cascade_count;
-    while (cascade_step > 0) {
-        cascade_step -= 1;
-        const cascade_index = cascade_step;
-        const cascade_shift: u5 = @intCast(cascade_index);
-        const probe_count = layout.probeCountForCascade(cascade_index);
-        const angular_dim = base_angular_dim << cascade_shift;
-        assert(probe_count.width * angular_dim == layout.atlas_extent.width);
-        assert(probe_count.height * angular_dim == layout.atlas_extent.height);
-
-        const interval = cascadeIntervalMeters(gi.base_interval_meters, cascade_index);
-
-        const source_cascade_infos = [_]vk.DescriptorImageInfo{.{
-            .sampler = .null,
-            .image_view = source_cascade.view,
-            .image_layout = .shader_read_only_optimal,
-        }};
-        const target_cascade_infos = [_]vk.DescriptorImageInfo{.{
-            .sampler = .null,
-            .image_view = target_cascade.view,
-            .image_layout = .general,
-        }};
-        vk_device.cmdPushDescriptorSet(
-            command_buffer,
-            .compute,
-            self.pipelines.trace_layout,
-            0,
-            &.{
-                .{
-                    .dst_set = .null,
-                    .dst_binding = 0,
-                    .dst_array_element = 0,
-                    .descriptor_count = 1,
-                    .descriptor_type = .uniform_buffer,
-                    .p_buffer_info = &uniform_buffer_infos,
-                },
-                .{
-                    .dst_set = .null,
-                    .dst_binding = 1,
-                    .dst_array_element = 0,
-                    .descriptor_count = 1,
-                    .descriptor_type = .sampled_image,
-                    .p_image_info = &hiz_infos,
-                },
-                .{
-                    .dst_set = .null,
-                    .dst_binding = 2,
-                    .dst_array_element = 0,
-                    .descriptor_count = 1,
-                    .descriptor_type = .sampled_image,
-                    .p_image_info = &normal_roughness_infos,
-                },
-                .{
-                    .dst_set = .null,
-                    .dst_binding = 4,
-                    .dst_array_element = 0,
-                    .descriptor_count = 1,
-                    .descriptor_type = .sampled_image,
-                    .p_image_info = &hdr_read_infos,
-                },
-                .{
-                    .dst_set = .null,
-                    .dst_binding = 5,
-                    .dst_array_element = 0,
-                    .descriptor_count = 1,
-                    .descriptor_type = .sampled_image,
-                    .p_image_info = &source_cascade_infos,
-                },
-                .{
-                    .dst_set = .null,
-                    .dst_binding = 6,
-                    .dst_array_element = 0,
-                    .descriptor_count = 1,
-                    .descriptor_type = .storage_image,
-                    .p_image_info = &target_cascade_infos,
-                },
-                .{
-                    .dst_set = .null,
-                    .dst_binding = 10,
-                    .dst_array_element = 0,
-                    .descriptor_count = 1,
-                    .descriptor_type = .sampled_image,
-                    .p_image_info = &radiance_pyramid_infos,
-                },
-                .{
-                    .dst_set = .null,
-                    .dst_binding = 11,
-                    .dst_array_element = 0,
-                    .descriptor_count = 1,
-                    .descriptor_type = .sampler,
-                    .p_image_info = &sampler_infos,
-                },
-            },
-        );
-
-        const push_constants: CascadePushConstants = .{
-            .cascade_index = cascade_index,
-            .probe_count_x = probe_count.width,
-            .probe_count_y = probe_count.height,
-            .probe_spacing = layout.base_probe_spacing << cascade_shift,
-            .angular_dim = angular_dim,
-            .t_start = interval.start,
-            .t_end = interval.end,
-            .is_top_cascade = @intFromBool(cascade_index == cascade_count - 1),
-        };
-        vk_device.cmdPushConstants(
-            command_buffer,
-            self.pipelines.trace_layout,
-            .{ .compute = true },
-            0,
-            @sizeOf(CascadePushConstants),
-            std.mem.asBytes(&push_constants),
-        );
-        vk_device.cmdDispatch(command_buffer, atlas_groups_x, atlas_groups_y, 1);
-
-        if (cascade_index > 0) {
-            const ping_pong_barriers = [_]vk.ImageMemoryBarrier2{
-                makeColorImageBarrier(target_cascade.image, .{
-                    .source_stage_mask = .{ .compute_shader = true },
-                    .source_access_mask = .{ .shader_storage_write = true },
-                    .target_stage_mask = .{ .compute_shader = true },
-                    .target_access_mask = .{ .shader_sampled_read = true },
-                    .old_layout = .general,
-                    .new_layout = .shader_read_only_optimal,
-                }),
-                makeColorImageBarrier(source_cascade.image, .{
-                    .source_stage_mask = .{ .compute_shader = true },
-                    .source_access_mask = .{},
-                    .target_stage_mask = .{ .compute_shader = true },
-                    .target_access_mask = .{ .shader_storage_write = true },
-                    .old_layout = .undefined,
-                    .new_layout = .general,
-                }),
-            };
-            vk_device.cmdPipelineBarrier2(command_buffer, &.{
-                .image_memory_barrier_count = ping_pong_barriers.len,
-                .p_image_memory_barriers = &ping_pong_barriers,
-            });
-        } else {
-            // Publish Cascade 0 and prepare half-res `current_history` + `current_normal_history`
-            // in `.general` (waiting on prior frames' compute reprojection and fragment upsample
-            // reads). When `history_valid` is false, also transition both previous history images
-            // out of `.undefined` so bindings 7 and 8 stay layout-valid in `gatherTemporalMain`.
-            var pre_gather_barriers: [5]vk.ImageMemoryBarrier2 = undefined;
-            var barrier_count: u32 = 0;
-            pre_gather_barriers[barrier_count] = makeColorImageBarrier(target_cascade.image, .{
-                .source_stage_mask = .{ .compute_shader = true },
-                .source_access_mask = .{ .shader_storage_write = true },
-                .target_stage_mask = .{ .compute_shader = true },
-                .target_access_mask = .{ .shader_sampled_read = true },
-                .old_layout = .general,
-                .new_layout = .shader_read_only_optimal,
-            });
-            barrier_count += 1;
-            pre_gather_barriers[barrier_count] = makeColorImageBarrier(current_history.image, .{
-                .source_stage_mask = .{ .compute_shader = true, .fragment_shader = true },
-                .source_access_mask = .{},
-                .target_stage_mask = .{ .compute_shader = true },
-                .target_access_mask = .{ .shader_storage_write = true },
-                .old_layout = .undefined,
-                .new_layout = .general,
-            });
-            barrier_count += 1;
-            pre_gather_barriers[barrier_count] = makeColorImageBarrier(
-                current_normal_history.image,
-                .{
-                    .source_stage_mask = .{ .compute_shader = true, .fragment_shader = true },
-                    .source_access_mask = .{},
-                    .target_stage_mask = .{ .compute_shader = true },
-                    .target_access_mask = .{ .shader_storage_write = true },
-                    .old_layout = .undefined,
-                    .new_layout = .general,
-                },
-            );
-            barrier_count += 1;
-            if (!self.history_valid) {
-                pre_gather_barriers[barrier_count] = makeColorImageBarrier(
-                    previous_history.image,
-                    .{
-                        .source_stage_mask = .{ .compute_shader = true, .fragment_shader = true },
-                        .source_access_mask = .{},
-                        .target_stage_mask = .{ .compute_shader = true },
-                        .target_access_mask = .{ .shader_sampled_read = true },
-                        .old_layout = .undefined,
-                        .new_layout = .shader_read_only_optimal,
-                    },
-                );
-                barrier_count += 1;
-                pre_gather_barriers[barrier_count] = makeColorImageBarrier(
-                    previous_normal_history.image,
-                    .{
-                        .source_stage_mask = .{ .compute_shader = true, .fragment_shader = true },
-                        .source_access_mask = .{},
-                        .target_stage_mask = .{ .compute_shader = true },
-                        .target_access_mask = .{ .shader_sampled_read = true },
-                        .old_layout = .undefined,
-                        .new_layout = .shader_read_only_optimal,
-                    },
-                );
-                barrier_count += 1;
-            }
-            vk_device.cmdPipelineBarrier2(command_buffer, &.{
-                .image_memory_barrier_count = barrier_count,
-                .p_image_memory_barriers = &pre_gather_barriers,
-            });
-        }
-
-        const previous_target = target_cascade;
-        target_cascade = source_cascade;
-        source_cascade = previous_target;
-    }
-
-    if (pass_timestamps.query_pool != .null) {
-        vk_device.cmdWriteTimestamp2(
-            command_buffer,
-            .{ .all_commands = true },
-            pass_timestamps.query_pool,
-            pass_timestamps.after_trace_query,
-        );
-    }
-
-    // --- 2. Half-resolution Cascade 0 gather + world-space temporal reprojection ---
-    const cascade0_infos = [_]vk.DescriptorImageInfo{.{
-        .sampler = .null,
-        .image_view = source_cascade.view,
-        .image_layout = .shader_read_only_optimal,
-    }};
-    const previous_history_infos = [_]vk.DescriptorImageInfo{.{
-        .sampler = .null,
-        .image_view = previous_history.view,
-        .image_layout = .shader_read_only_optimal,
-    }};
-    const current_history_storage_infos = [_]vk.DescriptorImageInfo{.{
-        .sampler = .null,
-        .image_view = current_history.view,
-        .image_layout = .general,
-    }};
-    const previous_normal_history_infos = [_]vk.DescriptorImageInfo{.{
-        .sampler = .null,
-        .image_view = previous_normal_history.view,
-        .image_layout = .shader_read_only_optimal,
-    }};
-    const current_normal_history_storage_infos = [_]vk.DescriptorImageInfo{.{
-        .sampler = .null,
-        .image_view = current_normal_history.view,
-        .image_layout = .general,
-    }};
-
-    vk_device.cmdBindPipeline(command_buffer, .compute, self.pipelines.gather_temporal);
-    vk_device.cmdPushDescriptorSet(
-        command_buffer,
-        .compute,
-        self.pipelines.gather_layout,
-        0,
-        &.{
-            .{
-                .dst_set = .null,
-                .dst_binding = 0,
-                .dst_array_element = 0,
-                .descriptor_count = 1,
-                .descriptor_type = .uniform_buffer,
-                .p_buffer_info = &uniform_buffer_infos,
-            },
-            .{
-                .dst_set = .null,
-                .dst_binding = 1,
-                .dst_array_element = 0,
-                .descriptor_count = 1,
-                .descriptor_type = .sampled_image,
-                .p_image_info = &hiz_infos,
-            },
-            .{
-                .dst_set = .null,
-                .dst_binding = 2,
-                .dst_array_element = 0,
-                .descriptor_count = 1,
-                .descriptor_type = .sampled_image,
-                .p_image_info = &normal_roughness_infos,
-            },
-            .{
-                .dst_set = .null,
-                .dst_binding = 5,
-                .dst_array_element = 0,
-                .descriptor_count = 1,
-                .descriptor_type = .sampled_image,
-                .p_image_info = &cascade0_infos,
-            },
-            .{
-                .dst_set = .null,
-                .dst_binding = 6,
-                .dst_array_element = 0,
-                .descriptor_count = 1,
-                .descriptor_type = .storage_image,
-                .p_image_info = &current_history_storage_infos,
-            },
-            .{
-                .dst_set = .null,
-                .dst_binding = 7,
-                .dst_array_element = 0,
-                .descriptor_count = 1,
-                .descriptor_type = .sampled_image,
-                .p_image_info = &previous_history_infos,
-            },
-            .{
-                .dst_set = .null,
-                .dst_binding = 8,
-                .dst_array_element = 0,
-                .descriptor_count = 1,
-                .descriptor_type = .sampled_image,
-                .p_image_info = &previous_normal_history_infos,
-            },
-            .{
-                .dst_set = .null,
-                .dst_binding = 9,
-                .dst_array_element = 0,
-                .descriptor_count = 1,
-                .descriptor_type = .storage_image,
-                .p_image_info = &current_normal_history_storage_infos,
-            },
-        },
-    );
-
-    const history_groups_x = @divCeil(self.history.extent.width, workgroup_size);
-    const history_groups_y = @divCeil(self.history.extent.height, workgroup_size);
-    assert(history_groups_x > 0);
-    assert(history_groups_y > 0);
-    vk_device.cmdDispatch(command_buffer, history_groups_x, history_groups_y, 1);
-
-    // Publish `current_history` and `current_normal_history` for this frame's fragment upsample
-    // and next frame's compute reprojection, and return `hdr_image` to `.color_attachment_optimal`
-    // for additive blending.
+    // Publish the half-res irradiance and normals for the fragment upsample, and return
+    // `hdr_image` to `.color_attachment_optimal` for additive blending.
+    const half_irradiance = &self.half_resolution.irradiance;
+    const half_normal = &self.half_resolution.normal;
+    const half_publish: resources.ImageBarrierTransition = .{
+        .source_stage_mask = .{ .compute_shader = true },
+        .source_access_mask = .{ .shader_storage_write = true },
+        .target_stage_mask = .{ .fragment_shader = true },
+        .target_access_mask = .{ .shader_sampled_read = true },
+        .old_layout = .general,
+        .new_layout = .shader_read_only_optimal,
+    };
     const pre_upsample_barriers = [_]vk.ImageMemoryBarrier2{
-        makeColorImageBarrier(current_history.image, .{
-            .source_stage_mask = .{ .compute_shader = true },
-            .source_access_mask = .{ .shader_storage_write = true },
-            .target_stage_mask = .{ .compute_shader = true, .fragment_shader = true },
-            .target_access_mask = .{ .shader_sampled_read = true },
-            .old_layout = .general,
-            .new_layout = .shader_read_only_optimal,
-        }),
-        makeColorImageBarrier(current_normal_history.image, .{
-            .source_stage_mask = .{ .compute_shader = true },
-            .source_access_mask = .{ .shader_storage_write = true },
-            .target_stage_mask = .{ .compute_shader = true, .fragment_shader = true },
-            .target_access_mask = .{ .shader_sampled_read = true },
-            .old_layout = .general,
-            .new_layout = .shader_read_only_optimal,
-        }),
+        makeColorImageBarrier(half_irradiance.image, half_publish),
+        makeColorImageBarrier(half_normal.image, half_publish),
         makeColorImageBarrier(hdr_image.image, .{
             .source_stage_mask = .{ .compute_shader = true },
             .source_access_mask = .{},
@@ -1819,31 +1528,28 @@ pub fn recordPass(
         .p_image_memory_barriers = &pre_upsample_barriers,
     });
 
-    if (pass_timestamps.query_pool != .null) {
+    if (inputs.pass_timestamps.query_pool != .null) {
         vk_device.cmdWriteTimestamp2(
             command_buffer,
             .{ .all_commands = true },
-            pass_timestamps.query_pool,
-            pass_timestamps.after_gather_query,
+            inputs.pass_timestamps.query_pool,
+            inputs.pass_timestamps.after_gather_query,
         );
     }
 
-    // --- 3. Full-resolution bilateral upsample & additive diffuse GI HDR composite ---
+    // --- 4. Full-resolution bilateral upsample & additive diffuse GI HDR composite ---
     const color_attachments = [_]vk.RenderingAttachmentInfo{.{
         .image_view = hdr_image.view,
         .image_layout = .color_attachment_optimal,
         .resolve_mode = .{},
         .resolve_image_view = .null,
         .resolve_image_layout = .undefined,
-        .load_op = if (debug_irradiance_only) .dont_care else .load,
+        .load_op = if (inputs.debug_irradiance_only) .dont_care else .load,
         .store_op = .store,
         .clear_value = .{ .color = .{ .float_32 = .{ 0.0, 0.0, 0.0, 1.0 } } },
     }};
     vk_device.cmdBeginRendering(command_buffer, &.{
-        .render_area = .{
-            .offset = .{ .x = 0, .y = 0 },
-            .extent = layout.screen_extent,
-        },
+        .render_area = .{ .offset = .{ .x = 0, .y = 0 }, .extent = layout.screen_extent },
         .layer_count = 1,
         .view_mask = 0,
         .color_attachment_count = color_attachments.len,
@@ -1858,11 +1564,8 @@ pub fn recordPass(
         .min_depth = 0.0,
         .max_depth = 1.0,
     };
-    const scissor = vk.Rect2D{
-        .offset = .{ .x = 0, .y = 0 },
-        .extent = layout.screen_extent,
-    };
-    const upsample_pipeline = if (debug_irradiance_only)
+    const scissor = vk.Rect2D{ .offset = .{ .x = 0, .y = 0 }, .extent = layout.screen_extent };
+    const upsample_pipeline = if (inputs.debug_irradiance_only)
         self.pipelines.upsample_replace
     else
         self.pipelines.upsample_additive;
@@ -1870,277 +1573,616 @@ pub fn recordPass(
     vk_device.cmdSetViewport(command_buffer, 0, &.{viewport});
     vk_device.cmdSetScissor(command_buffer, 0, &.{scissor});
 
-    const albedo_ao_infos = [_]vk.DescriptorImageInfo{.{
-        .sampler = .null,
-        .image_view = albedo_ao_view,
-        .image_layout = .shader_read_only_optimal,
-    }};
-    const current_history_read_infos = [_]vk.DescriptorImageInfo{.{
-        .sampler = .null,
-        .image_view = current_history.view,
-        .image_layout = .shader_read_only_optimal,
-    }};
-    const current_normal_history_read_infos = [_]vk.DescriptorImageInfo{.{
-        .sampler = .null,
-        .image_view = current_normal_history.view,
-        .image_layout = .shader_read_only_optimal,
-    }};
+    const hiz_info = readImageInfo(inputs.hiz_view);
+    const normal_roughness_info = readImageInfo(inputs.normal_roughness_view);
+    const albedo_ao_info = readImageInfo(inputs.albedo_ao_view);
+    const half_irradiance_info = readImageInfo(half_irradiance.view);
+    const half_normal_info = readImageInfo(half_normal.view);
     vk_device.cmdPushDescriptorSet(
         command_buffer,
         .graphics,
         self.pipelines.upsample_layout,
         0,
         &.{
-            .{
-                .dst_set = .null,
-                .dst_binding = 0,
-                .dst_array_element = 0,
-                .descriptor_count = 1,
-                .descriptor_type = .uniform_buffer,
-                .p_buffer_info = &uniform_buffer_infos,
-            },
-            .{
-                .dst_set = .null,
-                .dst_binding = 1,
-                .dst_array_element = 0,
-                .descriptor_count = 1,
-                .descriptor_type = .sampled_image,
-                .p_image_info = &hiz_infos,
-            },
-            .{
-                .dst_set = .null,
-                .dst_binding = 2,
-                .dst_array_element = 0,
-                .descriptor_count = 1,
-                .descriptor_type = .sampled_image,
-                .p_image_info = &normal_roughness_infos,
-            },
-            .{
-                .dst_set = .null,
-                .dst_binding = 3,
-                .dst_array_element = 0,
-                .descriptor_count = 1,
-                .descriptor_type = .sampled_image,
-                .p_image_info = &albedo_ao_infos,
-            },
-            .{
-                .dst_set = .null,
-                .dst_binding = 7,
-                .dst_array_element = 0,
-                .descriptor_count = 1,
-                .descriptor_type = .sampled_image,
-                .p_image_info = &current_history_read_infos,
-            },
-            .{
-                .dst_set = .null,
-                .dst_binding = 8,
-                .dst_array_element = 0,
-                .descriptor_count = 1,
-                .descriptor_type = .sampled_image,
-                .p_image_info = &current_normal_history_read_infos,
-            },
+            bufferDescriptorWrite(0, &uniform_buffer_info),
+            imageDescriptorWrite(1, .sampled_image, &hiz_info),
+            imageDescriptorWrite(2, .sampled_image, &normal_roughness_info),
+            imageDescriptorWrite(3, .sampled_image, &albedo_ao_info),
+            imageDescriptorWrite(7, .sampled_image, &half_irradiance_info),
+            imageDescriptorWrite(8, .sampled_image, &half_normal_info),
         },
     );
     vk_device.cmdDraw(command_buffer, fullscreen_triangle_vertex_count, 1, 0, 0);
     vk_device.cmdEndRendering(command_buffer);
+}
 
-    self.previous_view_matrix = view.view_matrix;
-    self.previous_view_projection = view.view_projection;
-    self.history_valid = true;
-    self.history_write_index = 1 - self.history_write_index;
+/// Stages 0-3: downsamples radiance and depth to half resolution, traces and merges every cascade
+/// top-down into the parity ping-pong atlases (Cascade 0 ends in atlas 0), projects each Cascade 0
+/// probe onto L2 SH, then gathers it into the half-resolution irradiance buffers, leaving them in
+/// `.general`.
+fn recordCascades(
+    self: *Self,
+    device: *const Device,
+    command_buffer: vk.CommandBuffer,
+    inputs: *const PassInputs,
+    uniform_buffer_info: *const vk.DescriptorBufferInfo,
+) void {
+    assert(self.pipelines.downsample != .null);
+    assert(self.pipelines.trace != .null);
+    assert(self.pipelines.project != .null);
+    assert(self.pipelines.gather != .null);
+    assert(self.atlas.radiance[0].image != .null);
+    assert(self.downsampled.depth.width == self.downsampled.radiance.width);
+
+    const vk_device = device.vk_device;
+    const atlas = &self.atlas;
+    const layout = atlas.layout;
+    const gi = inputs.gi;
+    const active_cascade_count = layout.cascadeCount(gi.cascade_zero_distance_scale);
+    // Above 1600p (high DPI) Cascades 1+ take steps twice as long, so a step covers about as much
+    // scene as at 720p. Cascade 0 always marches full resolution pixel by pixel: its samples lie
+    // 1-8 px from the probe, where filtered depth error becomes a large angle and surfaces shadow
+    // themselves in bands.
+    const high_dpi_step_shift: u32 =
+        if (layout.screen_extent.height > high_dpi_height_min) 1 else 0;
+    assert(std.math.isPowerOfTwo(gi.march_step_pixels_max));
+    const step_shift_max = std.math.log2_int(u32, gi.march_step_pixels_max);
+    const top_parity: u1 = @intCast((active_cascade_count - 1) % 2);
+    assert(active_cascade_count >= 1);
+
+    // Prepare the downsampled images and the top cascade's atlas for writes, and the other parity
+    // for sampled reads so the top cascade's (unused) parent bindings stay layout-valid. Contents
+    // are rewritten every frame, so earlier frames' data is discarded.
+    const discard_to_write: BarrierStages = .{
+        .old_layout = .undefined,
+        .new_layout = .general,
+        .target_access_mask = .{ .shader_storage_write = true },
+    };
+    const discard_to_read: BarrierStages = .{
+        .old_layout = .undefined,
+        .new_layout = .shader_read_only_optimal,
+        .target_access_mask = .{ .shader_sampled_read = true },
+    };
+    const pre_trace_barriers = [_]vk.ImageMemoryBarrier2{
+        computeImageBarrier(self.downsampled.radiance.image, color_level0, discard_to_write),
+        computeImageBarrier(self.downsampled.depth.image, color_level0, discard_to_write),
+        computeImageBarrier(atlas.radiance[top_parity].image, color_level0, discard_to_write),
+        computeImageBarrier(atlas.mask[top_parity].image, color_level0, discard_to_write),
+        computeImageBarrier(atlas.radiance[1 - top_parity].image, color_level0, discard_to_read),
+        computeImageBarrier(atlas.mask[1 - top_parity].image, color_level0, discard_to_read),
+    };
+    vk_device.cmdPipelineBarrier2(command_buffer, &.{
+        .image_memory_barrier_count = pre_trace_barriers.len,
+        .p_image_memory_barriers = &pre_trace_barriers,
+    });
+
+    const hiz_info = readImageInfo(inputs.hiz_view);
+    const hdr_info = readImageInfo(inputs.hdr_image.view);
+    const sampler_info: vk.DescriptorImageInfo = .{
+        .sampler = self.linear_clamp_sampler.handle,
+        .image_view = .null,
+        .image_layout = .undefined,
+    };
+
+    // --- 0. Half-resolution radiance + luminance-weighted inverse depth ---
+    const downsampled_extent = DownsampledScene.extentForScreen(layout.screen_extent);
+    assert(self.downsampled.radiance.width == downsampled_extent.width);
+    assert(self.downsampled.radiance.height == downsampled_extent.height);
+    const downsampled_radiance_target = storageImageInfo(self.downsampled.radiance.view);
+    const downsampled_depth_target = storageImageInfo(self.downsampled.depth.view);
+    vk_device.cmdBindPipeline(command_buffer, .compute, self.pipelines.downsample);
+    vk_device.cmdPushDescriptorSet(
+        command_buffer,
+        .compute,
+        self.pipelines.downsample_layout.pipeline_layout,
+        0,
+        &.{
+            bufferDescriptorWrite(0, uniform_buffer_info),
+            imageDescriptorWrite(1, .sampled_image, &hiz_info),
+            imageDescriptorWrite(4, .sampled_image, &hdr_info),
+            imageDescriptorWrite(6, .storage_image, &downsampled_radiance_target),
+            imageDescriptorWrite(
+                self.downsampled_depth_format.storage_binding,
+                .storage_image,
+                &downsampled_depth_target,
+            ),
+        },
+    );
+    vk_device.cmdDispatch(
+        command_buffer,
+        @divCeil(downsampled_extent.width, workgroup_size),
+        @divCeil(downsampled_extent.height, workgroup_size),
+        1,
+    );
+    const downsampled_to_read = [_]vk.ImageMemoryBarrier2{
+        computeImageBarrier(self.downsampled.radiance.image, color_level0, publish_write),
+        computeImageBarrier(self.downsampled.depth.image, color_level0, publish_write),
+    };
+    vk_device.cmdPipelineBarrier2(command_buffer, &.{
+        .image_memory_barrier_count = downsampled_to_read.len,
+        .p_image_memory_barriers = &downsampled_to_read,
+    });
+
+    // --- 1. Top-down cascades: trace each interval, merge the parent over the free bits ---
+    const downsampled_radiance_info = readImageInfo(self.downsampled.radiance.view);
+    const downsampled_depth_info = readImageInfo(self.downsampled.depth.view);
+    const interval_zero_pixels = layout.intervalZeroPixels(gi.cascade_zero_distance_scale);
+    vk_device.cmdBindPipeline(command_buffer, .compute, self.pipelines.trace);
+    var cascade_step: u32 = active_cascade_count;
+    while (cascade_step > 0) {
+        cascade_step -= 1;
+        const cascade_index = cascade_step;
+        const parity: u1 = @intCast(cascade_index % 2);
+        const is_top = cascade_index == active_cascade_count - 1;
+        const probe_count = layout.probeCount(cascade_index);
+        const parent_probe_count: vk.Extent2D = if (is_top)
+            .{ .width = 0, .height = 0 }
+        else
+            layout.probeCount(cascade_index + 1);
+
+        const growth: f32 = @floatFromInt(@as(u32, 1) << @as(u5, @intCast(cascade_index)));
+        const interval_start = interval_zero_pixels * (growth - 1.0);
+        const interval_end = interval_zero_pixels * (2.0 * growth - 1.0);
+        const step_shift = @min(
+            cascade_index + if (cascade_index == 0) 0 else high_dpi_step_shift,
+            step_shift_max,
+        );
+        const step_pixels = @as(u32, 1) << @as(u5, @intCast(step_shift));
+        const step_count_exact: u32 = @intFromFloat(
+            @ceil((interval_end - interval_start) / @as(f32, @floatFromInt(step_pixels))),
+        );
+        const step_count = std.math.clamp(step_count_exact, 1, march_step_count_max);
+
+        const parent_radiance_info = readImageInfo(atlas.radiance[1 - parity].view);
+        const parent_mask_info = readImageInfo(atlas.mask[1 - parity].view);
+        const target_radiance_info = storageImageInfo(atlas.radiance[parity].view);
+        const target_mask_info = storageImageInfo(atlas.mask[parity].view);
+        vk_device.cmdPushDescriptorSet(
+            command_buffer,
+            .compute,
+            self.pipelines.trace_layout.pipeline_layout,
+            0,
+            &.{
+                bufferDescriptorWrite(0, uniform_buffer_info),
+                imageDescriptorWrite(1, .sampled_image, &hiz_info),
+                imageDescriptorWrite(4, .sampled_image, &hdr_info),
+                imageDescriptorWrite(5, .sampled_image, &parent_radiance_info),
+                imageDescriptorWrite(6, .storage_image, &target_radiance_info),
+                imageDescriptorWrite(10, .sampled_image, &downsampled_radiance_info),
+                imageDescriptorWrite(11, .sampler, &sampler_info),
+                imageDescriptorWrite(12, .sampled_image, &parent_mask_info),
+                imageDescriptorWrite(13, .storage_image, &target_mask_info),
+                imageDescriptorWrite(14, .sampled_image, &downsampled_depth_info),
+            },
+        );
+        const push_constants: CascadePushConstants = .{
+            .cascade_index = cascade_index,
+            .probe_count_x = probe_count.width,
+            .probe_count_y = probe_count.height,
+            .probe_spacing = layout.probeSpacing(cascade_index),
+            .longitude_count = layout.longitudeCount(cascade_index),
+            .interval_start_pixels = interval_start,
+            .interval_end_pixels = interval_end,
+            .step_count = step_count,
+            .parent_probe_count_x = parent_probe_count.width,
+            .parent_probe_count_y = parent_probe_count.height,
+            .step_pixels = step_pixels,
+            .is_top_cascade = @intFromBool(is_top),
+            .probe_offset = self.probe_grid_pan.offsetPixels(layout.probeSpacing(cascade_index)),
+            .parent_probe_offset = if (is_top)
+                .{ 0, 0 }
+            else
+                self.probe_grid_pan.offsetPixels(layout.probeSpacing(cascade_index + 1)),
+        };
+        vk_device.cmdPushConstants(
+            command_buffer,
+            self.pipelines.trace_layout.pipeline_layout,
+            .{ .compute = true },
+            0,
+            @sizeOf(CascadePushConstants),
+            std.mem.asBytes(&push_constants),
+        );
+        const mask_extent = layout.maskExtent(cascade_index);
+        const trace_groups_x = @divCeil(mask_extent.width, trace_workgroup_width);
+        const trace_groups_y = @divCeil(mask_extent.height, trace_workgroup_height);
+        assert(trace_groups_x > 0);
+        assert(trace_groups_y > 0);
+        vk_device.cmdDispatch(command_buffer, trace_groups_x, trace_groups_y, 1);
+
+        if (cascade_index > 0) {
+            // This cascade becomes the next one's parent; the old parent atlas is overwritten.
+            const written = parity;
+            const next = 1 - parity;
+            const ping_pong_barriers = [_]vk.ImageMemoryBarrier2{
+                computeImageBarrier(atlas.radiance[written].image, color_level0, publish_write),
+                computeImageBarrier(atlas.mask[written].image, color_level0, publish_write),
+                computeImageBarrier(atlas.radiance[next].image, color_level0, discard_to_write),
+                computeImageBarrier(atlas.mask[next].image, color_level0, discard_to_write),
+            };
+            vk_device.cmdPipelineBarrier2(command_buffer, &.{
+                .image_memory_barrier_count = ping_pong_barriers.len,
+                .p_image_memory_barriers = &ping_pong_barriers,
+            });
+        }
+    }
+    assert(cascade_step == 0);
+
+    // Publish Cascade 0 to the SH projection.
+    const pre_project_barriers = [_]vk.ImageMemoryBarrier2{
+        computeImageBarrier(atlas.radiance[0].image, color_level0, publish_write),
+        computeImageBarrier(atlas.mask[0].image, color_level0, publish_write),
+        computeImageBarrier(atlas.probe_irradiance.image, color_level0, discard_to_write),
+    };
+    vk_device.cmdPipelineBarrier2(command_buffer, &.{
+        .image_memory_barrier_count = pre_project_barriers.len,
+        .p_image_memory_barriers = &pre_project_barriers,
+    });
+
+    // --- 2. Project every Cascade 0 probe onto L2 spherical harmonics ---
+    const radiance_read_info = readImageInfo(atlas.radiance[0].view);
+    const mask_read_info = readImageInfo(atlas.mask[0].view);
+    const probe_irradiance_storage_info = storageImageInfo(atlas.probe_irradiance.view);
+    vk_device.cmdBindPipeline(command_buffer, .compute, self.pipelines.project);
+    const project_normal_info = readImageInfo(inputs.normal_roughness_view);
+    vk_device.cmdPushDescriptorSet(
+        command_buffer,
+        .compute,
+        self.pipelines.project_layout.pipeline_layout,
+        0,
+        &.{
+            bufferDescriptorWrite(0, uniform_buffer_info),
+            imageDescriptorWrite(2, .sampled_image, &project_normal_info),
+            imageDescriptorWrite(5, .sampled_image, &radiance_read_info),
+            imageDescriptorWrite(12, .sampled_image, &mask_read_info),
+            imageDescriptorWrite(16, .storage_image, &probe_irradiance_storage_info),
+        },
+    );
+    const cascade0_probe_count = layout.probeCount(0);
+    vk_device.cmdDispatch(
+        command_buffer,
+        @divCeil(cascade0_probe_count.width, workgroup_size),
+        @divCeil(cascade0_probe_count.height, workgroup_size),
+        1,
+    );
+
+    // Publish the SH to the gather and prepare this frame's half-res outputs, waiting on
+    // earlier frames' compute and fragment reads of the same images.
+    const pre_gather_barriers = [_]vk.ImageMemoryBarrier2{
+        computeImageBarrier(atlas.probe_irradiance.image, color_level0, publish_write),
+        makeColorImageBarrier(self.half_resolution.irradiance.image, .{
+            .source_stage_mask = .{ .compute_shader = true, .fragment_shader = true },
+            .source_access_mask = .{},
+            .target_stage_mask = .{ .compute_shader = true },
+            .target_access_mask = .{ .shader_storage_write = true },
+            .old_layout = .undefined,
+            .new_layout = .general,
+        }),
+        makeColorImageBarrier(self.half_resolution.normal.image, .{
+            .source_stage_mask = .{ .compute_shader = true, .fragment_shader = true },
+            .source_access_mask = .{},
+            .target_stage_mask = .{ .compute_shader = true },
+            .target_access_mask = .{ .shader_storage_write = true },
+            .old_layout = .undefined,
+            .new_layout = .general,
+        }),
+    };
+    vk_device.cmdPipelineBarrier2(command_buffer, &.{
+        .image_memory_barrier_count = pre_gather_barriers.len,
+        .p_image_memory_barriers = &pre_gather_barriers,
+    });
+
+    if (inputs.pass_timestamps.query_pool != .null) {
+        vk_device.cmdWriteTimestamp2(
+            command_buffer,
+            .{ .all_commands = true },
+            inputs.pass_timestamps.query_pool,
+            inputs.pass_timestamps.after_trace_query,
+        );
+    }
+
+    // --- 3. Half-resolution SH gather ---
+    const normal_roughness_info = readImageInfo(inputs.normal_roughness_view);
+    const probe_irradiance_read_info = readImageInfo(atlas.probe_irradiance.view);
+    const half_irradiance_storage_info = storageImageInfo(self.half_resolution.irradiance.view);
+    const half_normal_storage_info = storageImageInfo(self.half_resolution.normal.view);
+    vk_device.cmdBindPipeline(command_buffer, .compute, self.pipelines.gather);
+    vk_device.cmdPushDescriptorSet(
+        command_buffer,
+        .compute,
+        self.pipelines.gather_layout.pipeline_layout,
+        0,
+        &.{
+            bufferDescriptorWrite(0, uniform_buffer_info),
+            imageDescriptorWrite(1, .sampled_image, &hiz_info),
+            imageDescriptorWrite(2, .sampled_image, &normal_roughness_info),
+            imageDescriptorWrite(6, .storage_image, &half_irradiance_storage_info),
+            imageDescriptorWrite(9, .storage_image, &half_normal_storage_info),
+            imageDescriptorWrite(17, .sampled_image, &probe_irradiance_read_info),
+        },
+    );
+    const gather_groups_x = @divCeil(self.half_resolution.extent.width, workgroup_size);
+    const gather_groups_y = @divCeil(self.half_resolution.extent.height, workgroup_size);
+    assert(gather_groups_x > 0);
+    assert(gather_groups_y > 0);
+    vk_device.cmdDispatch(command_buffer, gather_groups_x, gather_groups_y, 1);
+}
+
+const color_level0: vk.ImageSubresourceRange = .{
+    .aspect_mask = .{ .color = true },
+    .base_mip_level = 0,
+    .level_count = 1,
+    .base_array_layer = 0,
+    .layer_count = 1,
+};
+
+/// Layout transition and target access of a compute-to-compute image barrier.
+const BarrierStages = struct {
+    old_layout: vk.ImageLayout,
+    new_layout: vk.ImageLayout,
+    source_access_mask: vk.AccessFlags2 = .{},
+    target_access_mask: vk.AccessFlags2,
+};
+
+/// Compute storage writes made visible to later compute sampled reads.
+const publish_write: BarrierStages = .{
+    .old_layout = .general,
+    .new_layout = .shader_read_only_optimal,
+    .source_access_mask = .{ .shader_storage_write = true },
+    .target_access_mask = .{ .shader_sampled_read = true },
+};
+
+fn computeImageBarrier(
+    image: vk.Image,
+    range: vk.ImageSubresourceRange,
+    stages: BarrierStages,
+) vk.ImageMemoryBarrier2 {
+    assert(image != .null);
+    assert(range.level_count >= 1);
+    return makeImageBarrier(
+        image,
+        .{
+            .aspect_mask = range.aspect_mask,
+            .base_mip_level = range.base_mip_level,
+            .level_count = range.level_count,
+        },
+        .{
+            .source_stage_mask = .{ .compute_shader = true },
+            .source_access_mask = stages.source_access_mask,
+            .target_stage_mask = .{ .compute_shader = true },
+            .target_access_mask = stages.target_access_mask,
+            .old_layout = stages.old_layout,
+            .new_layout = stages.new_layout,
+        },
+    );
+}
+
+fn readImageInfo(view: vk.ImageView) vk.DescriptorImageInfo {
+    assert(view != .null);
+    return .{ .sampler = .null, .image_view = view, .image_layout = .shader_read_only_optimal };
+}
+
+fn storageImageInfo(view: vk.ImageView) vk.DescriptorImageInfo {
+    assert(view != .null);
+    return .{ .sampler = .null, .image_view = view, .image_layout = .general };
+}
+
+fn imageDescriptorWrite(
+    binding: u32,
+    descriptor_type: vk.DescriptorType,
+    image_info: *const vk.DescriptorImageInfo,
+) vk.WriteDescriptorSet {
+    return .{
+        .dst_set = .null,
+        .dst_binding = binding,
+        .dst_array_element = 0,
+        .descriptor_count = 1,
+        .descriptor_type = descriptor_type,
+        .p_image_info = @ptrCast(image_info),
+    };
+}
+
+fn bufferDescriptorWrite(
+    binding: u32,
+    buffer_info: *const vk.DescriptorBufferInfo,
+) vk.WriteDescriptorSet {
+    return .{
+        .dst_set = .null,
+        .dst_binding = binding,
+        .dst_array_element = 0,
+        .descriptor_count = 1,
+        .descriptor_type = .uniform_buffer,
+        .p_buffer_info = @ptrCast(buffer_info),
+    };
 }
 
 /// Analytical inverse of a rigid orthonormal camera `view_matrix = [R^T, -R^T * position]`:
 /// `inverse_view = [R, position]`, avoiding general 4x4 inversion.
 fn invertRigidViewMatrix(view_matrix: Mat4, camera_position: Vec3) Mat4 {
-    const c = view_matrix.columns;
+    const columns = view_matrix.columns;
     return .{
         .columns = .{
-            .{ c[0][0], c[1][0], c[2][0], 0.0 },
-            .{ c[0][1], c[1][1], c[2][1], 0.0 },
-            .{ c[0][2], c[1][2], c[2][2], 0.0 },
+            .{ columns[0][0], columns[1][0], columns[2][0], 0.0 },
+            .{ columns[0][1], columns[1][1], columns[2][1], 0.0 },
+            .{ columns[0][2], columns[1][2], columns[2][2], 0.0 },
             .{ camera_position.x, camera_position.y, camera_position.z, 1.0 },
         },
     };
 }
 
-const CascadeInterval = struct {
-    start: f32,
-    end: f32,
-};
-
-fn cascadeIntervalMeters(base_interval_meters: f32, cascade_index: u32) CascadeInterval {
-    assert(base_interval_meters > 0.0);
-    assert(cascade_index < cascade_count);
-
-    // Geometric 4x interval scaling matching the 2x spatial / 2x angular-per-axis penumbra ratio:
-    // Cascade 0..4: `[0, L0]`, `[L0, 4*L0]`, `[4*L0, 16*L0]`, `[16*L0, 64*L0]`, `[64*L0, 256*L0]`.
-    const end_scale_int: u32 = @as(u32, 1) << @as(u5, @intCast(2 * cascade_index));
-    const end_meters = base_interval_meters * @as(f32, @floatFromInt(end_scale_int));
-    const start_meters: f32 = if (cascade_index == 0)
-        0.0
-    else
-        base_interval_meters * @as(
-            f32,
-            @floatFromInt(@as(u32, 1) << @as(u5, @intCast(2 * (cascade_index - 1)))),
-        );
-    assert(end_meters > start_meters);
-    return .{ .start = start_meters, .end = end_meters };
+fn testGrid(probe_spacing: GIProbeSpacing, direction_multiplier: u32) CascadeGrid {
+    return .{ .probe_spacing = probe_spacing, .direction_multiplier = direction_multiplier };
 }
 
-// Keep in sync with `traceMergeMain` in `assets/shaders/radiance_cascades.slang`.
-fn isBorderProbeCulled(probe_index: u32, probe_spacing: u32, screen_dimension: u32) bool {
-    assert(probe_spacing > 0);
-    assert(screen_dimension > 0);
-    return probe_index * probe_spacing >= screen_dimension + probe_spacing;
+test "CascadeLayout refuses grids whose SH image exceeds the image size limit" {
+    // A 4 px grid needs `(ceil(width / 4) + 1) * 9` SH texels per row.
+    const widest_fine: vk.Extent2D = .{ .width = 7272, .height = 4096 };
+    const too_wide_fine: vk.Extent2D = .{ .width = 7284, .height = 4096 };
+    try std.testing.expect(CascadeLayout.fits(widest_fine, testGrid(.fine_4px, 1)));
+    try std.testing.expect(!CascadeLayout.fits(too_wide_fine, testGrid(.fine_4px, 1)));
+    try std.testing.expect(CascadeLayout.fits(too_wide_fine, testGrid(.medium_8px, 1)));
+
+    // Twice an 8K window falls back to the coarse grid on resize.
+    const doubled_8k: vk.Extent2D = .{ .width = 15360, .height = 8640 };
+    try std.testing.expect(!CascadeLayout.fits(doubled_8k, testGrid(.auto, 1)));
+    try std.testing.expectEqual(
+        testGrid(.coarse_16px, 1),
+        CascadeLayout.gridForResize(doubled_8k, testGrid(.auto, 1)),
+    );
+    try std.testing.expectEqual(
+        testGrid(.fine_4px, 1),
+        CascadeLayout.gridForResize(widest_fine, testGrid(.fine_4px, 1)),
+    );
+    // A 4 px grid too wide for the SH image steps down to 8 px, not straight to 16 px.
+    try std.testing.expectEqual(
+        testGrid(.medium_8px, 1),
+        CascadeLayout.gridForResize(too_wide_fine, testGrid(.auto, 1)),
+    );
 }
 
-test "AtlasLayout computes exact nested grids and preserves allocation across small resizes" {
-    const layout_720 = AtlasLayout.compute(.{ .width = 1280, .height = 720 }, .auto);
-    try std.testing.expectEqual(@as(u32, 8), layout_720.base_probe_spacing);
-    try std.testing.expectEqual(@as(u32, 10), layout_720.coarse_probe_count.width);
-    try std.testing.expectEqual(@as(u32, 6), layout_720.coarse_probe_count.height);
-    try std.testing.expectEqual(@as(u32, 640), layout_720.atlas_extent.width);
-    try std.testing.expectEqual(@as(u32, 384), layout_720.atlas_extent.height);
+test "CascadeLayout limits the direction multiplier by atlas height" {
+    // Atlases are about `height * direction_multiplier` tall.
+    const tallest_for_8x: vk.Extent2D = .{ .width = 2732, .height = 1536 };
+    const too_tall_for_8x: vk.Extent2D = .{ .width = 2732, .height = 1537 };
+    try std.testing.expect(CascadeLayout.fits(tallest_for_8x, testGrid(.fine_4px, 8)));
+    try std.testing.expect(!CascadeLayout.fits(too_tall_for_8x, testGrid(.fine_4px, 8)));
+    try std.testing.expect(CascadeLayout.fits(too_tall_for_8x, testGrid(.fine_4px, 4)));
 
-    // Every cascade must pack cleanly into the shared atlas extent.
-    for (0..cascade_count) |cascade_usize| {
-        const cascade_index: u32 = @intCast(cascade_usize);
-        const shift: u5 = @intCast(cascade_index);
-        const angular_dimension = base_angular_dim << shift;
-        const probes = layout_720.probeCountForCascade(cascade_index);
+    // A resize keeps the probe spacing and gives up directions first.
+    const mac_fullscreen: vk.Extent2D = .{ .width = 3420, .height = 2214 };
+    try std.testing.expectEqual(
+        testGrid(.fine_4px, 4),
+        CascadeLayout.gridForResize(mac_fullscreen, testGrid(.fine_4px, 8)),
+    );
+
+    // More directions double the longitudes of every cascade and need a new allocation.
+    const one_x = CascadeLayout.compute(tallest_for_8x, testGrid(.fine_4px, 1));
+    const eight_x = CascadeLayout.compute(tallest_for_8x, testGrid(.fine_4px, 8));
+    try std.testing.expectEqual(one_x.longitudeCount(3) * 8, eight_x.longitudeCount(3));
+    try std.testing.expect(!one_x.matchesAllocation(eight_x));
+}
+
+test "CascadeLayout sizes parity atlases for every cascade and caps the cascade count" {
+    const retina: vk.Extent2D = .{ .width = 2324, .height = 1510 };
+    const layout = CascadeLayout.compute(retina, testGrid(.medium_8px, 1));
+    try std.testing.expectEqual(@as(u32, 8), layout.base_probe_spacing);
+    // Probe counts round up per cascade, not to the coarsest cascade's multiple, plus one probe
+    // for the edge a sliding grid uncovers.
+    try std.testing.expectEqual(@as(u32, 292), layout.probeCount(0).width);
+    try std.testing.expectEqual(@as(u32, 190), layout.probeCount(0).height);
+    try std.testing.expectEqual(@as(u32, 147), layout.probeCount(1).width);
+    try std.testing.expectEqual(@as(u32, 4), layout.probeCount(7).width);
+    try std.testing.expectEqual(@as(u32, 3), layout.probeCount(7).height);
+
+    for ([_]u1{ 0, 1 }) |parity| {
+        const atlas_extent = layout.atlasMaskExtent(parity);
+        var cascade_index: u32 = parity;
+        while (cascade_index < cascade_count_max) : (cascade_index += 2) {
+            const extent = layout.maskExtent(cascade_index);
+            try std.testing.expect(extent.width <= atlas_extent.width);
+            try std.testing.expect(extent.height <= atlas_extent.height);
+        }
         try std.testing.expectEqual(
-            layout_720.atlas_extent.width,
-            probes.width * angular_dimension,
-        );
-        try std.testing.expectEqual(
-            layout_720.atlas_extent.height,
-            probes.height * angular_dimension,
+            atlas_extent.width * latitude_band_count,
+            layout.atlasRadianceExtent(parity).width,
         );
     }
 
-    // Small window resizes inside the same coarse tile keep the same atlas allocation.
-    const layout_715 = AtlasLayout.compute(.{ .width = 1270, .height = 715 }, .auto);
-    try std.testing.expect(layout_720.matchesAllocation(layout_715));
-    try std.testing.expect(!layout_720.matchesScreenExtent(layout_715));
+    // Reach `L0 * (2^C - 1)` must cover 70% of the diagonal (~1940 px): 8 px * 255 at C = 8.
+    try std.testing.expectEqual(@as(u32, 8), layout.cascadeCount(1.0));
+    const coarse = CascadeLayout.compute(retina, testGrid(.coarse_16px, 1));
+    try std.testing.expectEqual(@as(u32, 7), coarse.cascadeCount(1.0));
+    // Long intervals need fewer cascades; tiny ones hit the cap.
+    try std.testing.expectEqual(@as(u32, 5), coarse.cascadeCount(8.0));
+    try std.testing.expectEqual(cascade_count_max, layout.cascadeCount(0.25));
 
-    // Crossing into a new coarse tile or changing spacing invalidates the allocation.
-    const layout_4px = AtlasLayout.compute(.{ .width = 1280, .height = 720 }, .fine_4px);
-    try std.testing.expect(!layout_720.matchesAllocation(layout_4px));
-
-    const layout_retina = AtlasLayout.compute(.{ .width = 3456, .height = 2234 }, .auto);
-    try std.testing.expectEqual(@as(u32, 16), layout_retina.base_probe_spacing);
+    try std.testing.expect(layout.matchesAllocation(CascadeLayout.compute(
+        .{ .width = 2322, .height = 1509 },
+        testGrid(.medium_8px, 1),
+    )));
+    try std.testing.expect(!layout.matchesAllocation(coarse));
 }
 
-test "traceMergeMain border probe cull never skips any probe read by gather or parent merges" {
-    const spacings = [_]GIProbeSpacing{ .fine_4px, .medium_8px, .coarse_16px };
-    for (spacings) |spacing_policy| {
-        var screen_dimension: u32 = 1;
-        while (screen_dimension <= 4096) : (screen_dimension += 1) {
-            const layout = AtlasLayout.compute(
-                .{ .width = screen_dimension, .height = screen_dimension },
-                spacing_policy,
-            );
-            const base_spacing = layout.base_probe_spacing;
-
-            // 1. Cascade 0 gather reads `clamp(floor((pixel + 0.5) / spacing - 0.5) + {0, 1})`.
-            const max_pixel_float: f32 = @floatFromInt(screen_dimension - 1);
-            const probe_coord = (max_pixel_float + 0.5) / @as(f32, @floatFromInt(base_spacing)) -
-                0.5;
-            const base_probe: i32 = @intFromFloat(@floor(probe_coord));
-            const cascade0_max: i32 = @intCast(layout.probeCountForCascade(0).width - 1);
-            const max_gather_probe: u32 = @intCast(std.math.clamp(base_probe + 1, 0, cascade0_max));
-            try std.testing.expect(
-                !isBorderProbeCulled(max_gather_probe, base_spacing, screen_dimension),
-            );
-
-            // 2. Every non-culled child probe in cascade `c` must only merge non-culled parents.
-            var cascade_index: u32 = 0;
-            while (cascade_index + 1 < cascade_count) : (cascade_index += 1) {
-                const child_shift: u5 = @intCast(cascade_index);
-                const parent_shift: u5 = @intCast(cascade_index + 1);
-                const child_spacing = base_spacing << child_shift;
-                const parent_spacing = base_spacing << parent_shift;
-                const child_count = layout.probeCountForCascade(cascade_index).width;
-                const parent_count = layout.probeCountForCascade(cascade_index + 1).width;
-
-                var max_active_child: u32 = 0;
-                var child_probe = child_count;
-                while (child_probe > 0) {
-                    child_probe -= 1;
-                    if (!isBorderProbeCulled(child_probe, child_spacing, screen_dimension)) {
-                        max_active_child = child_probe;
-                        break;
-                    }
-                }
-                const parent_coord = (@as(f32, @floatFromInt(max_active_child)) + 0.5) * 0.5 - 0.5;
-                const base_parent: i32 = @intFromFloat(@floor(parent_coord));
-                const parent_max: i32 = @intCast(parent_count - 1);
-                const max_parent_probe: u32 = @intCast(
-                    std.math.clamp(base_parent + 1, 0, parent_max),
-                );
-                try std.testing.expect(
-                    !isBorderProbeCulled(max_parent_probe, parent_spacing, screen_dimension),
-                );
-            }
-        }
-    }
-
-    // Spot-check exact culled row counts at 1080p and 720p (`8px` spacing).
-    const expected_1080 = [_]u32{ 8, 3, 1, 0, 0 };
-    const layout_1080 = AtlasLayout.compute(.{ .width = 1920, .height = 1080 }, .medium_8px);
-    for (expected_1080, 0..) |expected_culled, cascade_usize| {
-        const cascade_index: u32 = @intCast(cascade_usize);
-        const spacing = layout_1080.base_probe_spacing << @as(u5, @intCast(cascade_index));
-        const rows = layout_1080.probeCountForCascade(cascade_index).height;
-        var culled: u32 = 0;
-        for (0..rows) |row_usize| {
-            if (isBorderProbeCulled(@intCast(row_usize), spacing, 1080)) culled += 1;
-        }
-        try std.testing.expectEqual(expected_culled, culled);
-    }
-
-    const expected_720 = [_]u32{ 5, 2, 0, 0, 0 };
-    const layout_720 = AtlasLayout.compute(.{ .width = 1280, .height = 720 }, .medium_8px);
-    for (expected_720, 0..) |expected_culled, cascade_usize| {
-        const cascade_index: u32 = @intCast(cascade_usize);
-        const spacing = layout_720.base_probe_spacing << @as(u5, @intCast(cascade_index));
-        const rows = layout_720.probeCountForCascade(cascade_index).height;
-        var culled: u32 = 0;
-        for (0..rows) |row_usize| {
-            if (isBorderProbeCulled(@intCast(row_usize), spacing, 720)) culled += 1;
-        }
-        try std.testing.expectEqual(expected_culled, culled);
-    }
+fn testTopDownView(target: Vec3) View3D {
+    const eye = target.add(Vec3.init(0.0, 14.0, 9.0));
+    const view_matrix = Mat4.lookAt(eye, target, Vec3.init(0.0, 1.0, 0.0));
+    const field_of_view_y_radians = 38.0 * std.math.pi / 180.0;
+    const projection_matrix =
+        Mat4.perspectiveVulkan(field_of_view_y_radians, 16.0 / 9.0, 0.1, 200.0);
+    return .{
+        .view_matrix = view_matrix,
+        .projection_matrix = projection_matrix,
+        .view_projection = projection_matrix.mul(view_matrix),
+        .camera_position = eye,
+        .projection = .perspective,
+        .clip_near = 0.1,
+        .clip_far = 200.0,
+    };
 }
 
-test "cascadeIntervalMeters scales geometrically by 4x without gaps" {
-    const base_interval: f32 = 0.14;
-    var previous_end: f32 = 0.0;
-    for (0..cascade_count) |cascade_usize| {
-        const cascade_index: u32 = @intCast(cascade_usize);
-        const interval = cascadeIntervalMeters(base_interval, cascade_index);
-        try std.testing.expectApproxEqAbs(previous_end, interval.start, 1e-6);
-        const expected_end = base_interval *
-            @as(f32, @floatFromInt(@as(u32, 1) << @as(u5, @intCast(2 * cascade_index))));
-        try std.testing.expectApproxEqAbs(expected_end, interval.end, 1e-5);
-        previous_end = interval.end;
-    }
-    try std.testing.expectApproxEqAbs(base_interval * 256.0, previous_end, 1e-4);
+test "ProbeGridPan follows the ground under a camera pan and wraps offsets per spacing" {
+    const extent: vk.Extent2D = .{ .width = 1280, .height = 720 };
+    var pan: ProbeGridPan = .{};
+    pan.update(&testTopDownView(Vec3.init(0.0, 0.0, 0.0)), extent);
+    // The first frame has nothing to compare against.
+    try std.testing.expectEqual(@as(f32, 0.0), pan.accumulated_pixels[0]);
+    try std.testing.expectEqual(@as(f32, 0.0), pan.accumulated_pixels[1]);
+
+    // Panning right moves the scene left on screen, by the pin's pixel displacement.
+    const before = testTopDownView(Vec3.init(0.0, 0.0, 0.0));
+    const after = testTopDownView(Vec3.init(0.5, 0.0, 0.0));
+    const pin = Vec3.init(0.0, 0.0, 0.0);
+    const expected_x = ProbeGridPan.projectToPixels(&after.view_projection, pin, extent).?[0] -
+        ProbeGridPan.projectToPixels(&before.view_projection, pin, extent).?[0];
+    try std.testing.expect(expected_x < -1.0);
+    pan.update(&after, extent);
+    try std.testing.expectApproxEqAbs(
+        @mod(expected_x, ProbeGridPan.wrap_pixels),
+        pan.accumulated_pixels[0],
+        1e-2,
+    );
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), pan.accumulated_pixels[1], 1e-3);
+
+    // Offsets are the whole accumulated pixels modulo each power-of-two spacing.
+    pan.accumulated_pixels = .{ 4095.75, 37.5 };
+    try std.testing.expectEqual([2]i32{ 7, 5 }, pan.offsetPixels(8));
+    try std.testing.expectEqual([2]i32{ 15, 5 }, pan.offsetPixels(16));
+    try std.testing.expectEqual([2]i32{ 2047, 37 }, pan.offsetPixels(2048));
+
+    // A camera looking above the horizon pins a point along its view ray instead.
+    var sky_view = testTopDownView(Vec3.init(0.0, 0.0, 0.0));
+    sky_view.view_matrix = Mat4.lookAt(
+        Vec3.init(0.0, 2.0, 0.0),
+        Vec3.init(0.0, 3.0, -10.0),
+        Vec3.init(0.0, 1.0, 0.0),
+    );
+    sky_view.camera_position = Vec3.init(0.0, 2.0, 0.0);
+    const sky_pin = ProbeGridPan.pinPoint(&sky_view);
+    try std.testing.expect(sky_pin.y > 2.0);
+    try std.testing.expect(sky_pin.z < -9.0);
 }
 
-test "RadiancePyramid base extent clamps tiny windows and halves normal extents" {
-    const tiny = RadiancePyramid.baseExtentForScreen(.{ .width = 1, .height = 1 });
-    try std.testing.expectEqual(@as(u32, 1), tiny.width);
-    try std.testing.expectEqual(@as(u32, 1), tiny.height);
+test "DownsampledScene pads one texel so the world-pinned shift never uncovers the screen" {
+    const tiny = DownsampledScene.extentForScreen(.{ .width = 1, .height = 1 });
+    try std.testing.expectEqual(@as(u32, 2), tiny.width);
+    try std.testing.expectEqual(@as(u32, 2), tiny.height);
 
-    const odd = RadiancePyramid.baseExtentForScreen(.{ .width = 1281, .height = 719 });
-    try std.testing.expectEqual(@as(u32, 640), odd.width);
-    try std.testing.expectEqual(@as(u32, 359), odd.height);
+    const odd = DownsampledScene.extentForScreen(.{ .width = 1281, .height = 719 });
+    try std.testing.expectEqual(@as(u32, 642), odd.width);
+    try std.testing.expectEqual(@as(u32, 361), odd.height);
 
-    const hd = RadiancePyramid.baseExtentForScreen(.{ .width = 1280, .height = 720 });
-    try std.testing.expectEqual(@as(u32, 640), hd.width);
-    try std.testing.expectEqual(@as(u32, 360), hd.height);
+    const hd = DownsampledScene.extentForScreen(.{ .width = 1280, .height = 720 });
+    try std.testing.expectEqual(@as(u32, 641), hd.width);
+    try std.testing.expectEqual(@as(u32, 361), hd.height);
+}
+
+test "ProbeGridPan downsample offset follows the scene modulo one texel" {
+    var pan: ProbeGridPan = .{};
+    try std.testing.expectEqual([2]i32{ 0, 0 }, pan.downsampleOffsetPixels());
+    pan.accumulated_pixels = .{ 1.5, 4095.0 };
+    // Scene moved +1 px in x: the shift drops by one (modulo 2) so 2x2 blocks stay on the scene.
+    try std.testing.expectEqual([2]i32{ 1, 1 }, pan.downsampleOffsetPixels());
+    pan.accumulated_pixels = .{ 16.0, 33.0 };
+    try std.testing.expectEqual([2]i32{ 0, 1 }, pan.downsampleOffsetPixels());
 }
 
 test "invertRigidViewMatrix is the exact inverse of Mat4.lookAt" {

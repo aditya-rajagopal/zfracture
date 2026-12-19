@@ -242,6 +242,7 @@ pub fn init(self: *Self, gpa: std.mem.Allocator, config: Config) !void {
             .hiz = hiz,
             .radiance_cascades = radiance_cascades,
             .post_process = post_process,
+            .render_extent = swapchain.extent,
         };
     } else null;
     errdefer if (pipeline_3d) |*pipeline| {
@@ -974,6 +975,80 @@ pub fn endDrawing3D(
     return self.submitFrame(.{ .three_d = command_buffer });
 }
 
+/// Resizes the 3D render targets when `render_scale` asks for a different size. On failure the
+/// previous size stays active and `report.render_scale_rejected` says why.
+fn ensureRenderScale(
+    self: *Self,
+    pipeline: *Pipeline3D,
+    render_scale: f32,
+    report: *Renderer.FrameReport,
+) void {
+    assert(render_scale >= Renderer.Environment3D.render_scale_min);
+    assert(render_scale <= Renderer.Environment3D.render_scale_max);
+    assert(self.swapchain.extent.width > 0);
+    assert(self.swapchain.extent.height > 0);
+    const desired = scaledRenderExtent(self.swapchain.extent, render_scale);
+    const previous = pipeline.render_extent;
+    if (desired.width == previous.width and desired.height == previous.height) {
+        pipeline.render_scale = render_scale;
+        return;
+    }
+    if (!pipeline.radiance_cascades.supportsRenderExtent(desired)) {
+        // Refused before anything changes; reported every frame it is still requested.
+        report.render_scale_rejected = .{
+            .requested = render_scale,
+            .active = pipeline.render_scale,
+            .reason = .exceeds_size_limit,
+        };
+        return;
+    }
+
+    const resize_error = blk: {
+        self.device.vk_device.deviceWaitIdle(self.device.logical_device) catch |err| {
+            break :blk err;
+        };
+        resizeRenderTargets(
+            &self.device,
+            pipeline,
+            self.swapchain.surface_format.format,
+            desired,
+        ) catch |err| break :blk err;
+        assert(pipeline.render_extent.width == desired.width);
+        assert(pipeline.render_extent.height == desired.height);
+        pipeline.render_scale = render_scale;
+        std.log.info("3D render scale {d:.2}: {d}x{d} for a {d}x{d} window", .{
+            render_scale,
+            desired.width,
+            desired.height,
+            self.swapchain.extent.width,
+            self.swapchain.extent.height,
+        });
+        return;
+    };
+
+    std.log.err("Vulkan 3D render scale resize failed: {t}", .{resize_error});
+    if (builtin.mode == .debug) @panic("VulkanRenderer render scale resize failed");
+    // Modules resized before the failure go back to the previous size, which they held a
+    // moment ago; failing that leaves mismatched targets, which is unrecoverable.
+    resizeRenderTargets(
+        &self.device,
+        pipeline,
+        self.swapchain.surface_format.format,
+        previous,
+    ) catch |err| {
+        std.log.err("Fatal Vulkan 3D render target restore error: {t}", .{err});
+        @panic("VulkanRenderer render target restore failed");
+    };
+    report.render_scale_rejected = .{
+        .requested = render_scale,
+        .active = pipeline.render_scale,
+        .reason = switch (resize_error) {
+            error.OutOfHostMemory, error.OutOfDeviceMemory => .out_of_memory,
+            else => .device_error,
+        },
+    };
+}
+
 fn requirePipeline3D(self: *Self) *Pipeline3D {
     if (self.pipeline_3d) |*pipeline| return pipeline;
     @panic("3D rendering requires VulkanRenderer.Config.scene_3d");
@@ -1077,19 +1152,29 @@ fn submitFrame(self: *Self, payload: FramePayload) Renderer.FrameReport {
             };
             environment.shadow.enabled = false;
         };
+        self.ensureRenderScale(pipeline, environment.render_scale, &report);
         pipeline.radiance_cascades.ensureConfiguration(
             &self.device,
-            self.swapchain.extent,
+            pipeline.render_extent,
             environment.gi,
         ) catch |err| {
-            std.log.err("Vulkan Radiance Cascades resize failed: {t}", .{err});
-            if (builtin.mode == .debug) @panic("VulkanRenderer Radiance Cascades resize failed");
+            const radiance_cascades = &pipeline.radiance_cascades;
             report.gi_rejected = .{
                 .requested = environment.gi.probe_spacing,
-                .active = pipeline.radiance_cascades.activeProbeSpacing(),
+                .active = radiance_cascades.activeProbeSpacing(),
+                .requested_direction_multiplier = environment.gi.direction_multiplier,
+                .active_direction_multiplier = radiance_cascades.activeDirectionMultiplier(),
                 .reason = RadianceCascades.rejectionReasonFromError(err),
             };
-            environment.gi.enabled = false;
+            // An oversized grid is refused before anything changes, so the active grid still
+            // matches the render targets and keeps rendering. Other failures are unexpected.
+            if (err != error.ProbeGridTooLarge) {
+                std.log.err("Vulkan Radiance Cascades resize failed: {t}", .{err});
+                if (builtin.mode == .debug) {
+                    @panic("VulkanRenderer Radiance Cascades resize failed");
+                }
+                environment.gi.enabled = false;
+            }
         };
     }
     const frame_outcome = renderFrame(
@@ -1193,28 +1278,15 @@ fn recreateSwapchainForSize(self: *Self, drawable_size: Platform.PixelSize) void
     }
 
     if (self.pipeline_3d) |*pipeline| {
-        pipeline.scene.onSwapchainRecreated(&self.device, self.swapchain.extent) catch |err| {
-            std.log.err("Fatal Vulkan 3D swapchain rebuild error: {t}", .{err});
-            @panic("VulkanRenderer 3D swapchain rebuild failed");
-        };
-        pipeline.hiz.onSwapchainRecreated(&self.device, self.swapchain.extent) catch |err| {
-            std.log.err("Fatal Vulkan 3D Hi-Z rebuild error: {t}", .{err});
-            @panic("VulkanRenderer 3D Hi-Z rebuild failed");
-        };
-        pipeline.radiance_cascades.onSwapchainRecreated(
+        const render_extent = scaledRenderExtent(self.swapchain.extent, pipeline.render_scale);
+        resizeRenderTargets(
             &self.device,
-            self.swapchain.extent,
-        ) catch |err| {
-            std.log.err("Fatal Vulkan 3D Radiance Cascades rebuild error: {t}", .{err});
-            @panic("VulkanRenderer 3D Radiance Cascades rebuild failed");
-        };
-        pipeline.post_process.onSwapchainRecreated(
-            &self.device,
+            pipeline,
             self.swapchain.surface_format.format,
-            self.swapchain.extent,
+            render_extent,
         ) catch |err| {
-            std.log.err("Fatal Vulkan 3D post-process rebuild error: {t}", .{err});
-            @panic("VulkanRenderer 3D post-process rebuild failed");
+            std.log.err("Fatal Vulkan 3D render target rebuild error: {t}", .{err});
+            @panic("VulkanRenderer 3D render target rebuild failed");
         };
     }
     self.swapchain_needs_recreate = false;
@@ -1226,8 +1298,40 @@ const Pipeline3D = struct {
     hiz: HiZPyramid,
     radiance_cascades: RadianceCascades,
     post_process: PostProcess,
+    /// `Environment3D.render_scale` the render targets were last sized for.
+    render_scale: f32 = 1.0,
+    /// Size of every 3D render target; the swapchain keeps the window's drawable size.
+    render_extent: vk.Extent2D,
     frame_environment: ?Renderer.Environment3D = null,
 };
+
+fn scaledRenderExtent(swapchain_extent: vk.Extent2D, render_scale: f32) vk.Extent2D {
+    const extent = Renderer.renderExtent(
+        .{ .width = swapchain_extent.width, .height = swapchain_extent.height },
+        render_scale,
+    );
+    return .{ .width = extent.width, .height = extent.height };
+}
+
+/// Resizes every 3D render target to `render_extent`. Each module allocates its replacements
+/// before freeing the old images, so on failure the failing module and every later one keep
+/// their old size; the caller restores the earlier ones. Requires an idle GPU.
+fn resizeRenderTargets(
+    device: *const Device,
+    pipeline: *Pipeline3D,
+    swapchain_format: vk.Format,
+    render_extent: vk.Extent2D,
+) !void {
+    assert(render_extent.width > 0);
+    assert(render_extent.height > 0);
+    try pipeline.scene.onSwapchainRecreated(device, render_extent);
+    try pipeline.hiz.onSwapchainRecreated(device, render_extent);
+    try pipeline.radiance_cascades.onSwapchainRecreated(device, render_extent);
+    try pipeline.post_process.onSwapchainRecreated(device, swapchain_format, render_extent);
+    pipeline.render_extent = render_extent;
+    assert(pipeline.post_process.hdr_image.width == render_extent.width);
+    assert(pipeline.post_process.hdr_image.height == render_extent.height);
+}
 
 const QuadResources = struct {
     textures: *const TextureTable,
@@ -2564,8 +2668,7 @@ fn recordScene3DCommands(
 
     const environment = pipeline_3d.frame_environment.?;
     const hdr_image = &pipeline_3d.post_process.hdr_image;
-    const gi_active = environment.gi.enabled and
-        (commands_3d.debug_view == .lit or commands_3d.debug_view == .gi_irradiance);
+    const gi_active = environment.gi.enabled and commands_3d.debug_view.usesGI();
     const offscreen_query_count: u32 = if (gi_active) 8 else 5;
     const present_first_query: u32 = offscreen_query_count;
     const present_query_count: u32 = 2;
@@ -2589,6 +2692,7 @@ fn recordScene3DCommands(
         RadianceCascades.gbuffer_read_stage,
     );
     const hiz_read_stage = PostProcess.hiz_read_stage.merge(RadianceCascades.hiz_read_stage);
+    const render_extent = pipeline_3d.render_extent;
     const stats_3d = pipeline_3d.scene.recordMeshPass(
         device,
         quad_resources.textures,
@@ -2599,7 +2703,7 @@ fn recordScene3DCommands(
         hdr_prior_read_stage,
         gbuffer_read_stage,
         HiZPyramid.depth_read_stage,
-        extent,
+        render_extent,
         frame_index,
         clear_color,
         environment.lighting,
@@ -2625,17 +2729,18 @@ fn recordScene3DCommands(
     writeTimestamp(vk_device, offscreen_command_buffer, timestamp_query_pool, 3);
 
     if (gi_active) {
-        pipeline_3d.radiance_cascades.recordPass(device, offscreen_command_buffer, .{
+        pipeline_3d.radiance_cascades.recordPass(device, offscreen_command_buffer, &.{
             .hdr_image = hdr_image,
             .hiz_view = pipeline_3d.hiz.chain.image.view,
-            .hiz_mip_count = pipeline_3d.hiz.chain.mip_count,
             .normal_roughness_view = pipeline_3d.scene.normal_roughness_image.view,
             .albedo_ao_view = pipeline_3d.scene.albedo_ao_image.view,
             .frame_index = frame_index,
             .view = commands_3d.view,
             .lighting = environment.lighting,
             .gi = environment.gi,
-            .debug_irradiance_only = commands_3d.debug_view == .gi_irradiance,
+            .debug_irradiance_only = commands_3d.debug_view == .gi_irradiance or
+                commands_3d.debug_view == .gi_cascade_mask,
+            .debug_cascade_mask = commands_3d.debug_view == .gi_cascade_mask,
             .pass_timestamps = .{
                 .query_pool = timestamp_query_pool,
                 .after_trace_query = 4,
@@ -2643,14 +2748,12 @@ fn recordScene3DCommands(
             },
         });
         writeTimestamp(vk_device, offscreen_command_buffer, timestamp_query_pool, 6);
-    } else {
-        pipeline_3d.radiance_cascades.markHistoryInvalid();
     }
 
     const bloom_enabled = pipeline_3d.post_process.recordOffscreenBloomPass(
         device,
         offscreen_command_buffer,
-        extent,
+        render_extent,
         environment.post_process,
         commands_3d.debug_view,
     );

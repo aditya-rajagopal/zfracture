@@ -493,6 +493,10 @@ pub const DebugView = enum(u32) {
     hiz_min_depth = 6,
     hiz_max_depth = 7,
     gi_irradiance = 8,
+    /// Merged Cascade 0 latitude masks (bits that carry radiance from any cascade, ORed down the
+    /// hierarchy, so blocky by design): red = fraction above the world horizon, green = below
+    /// it. All bits are set wherever the sky term is non-zero.
+    gi_cascade_mask = 9,
 
     pub fn next(self: DebugView) DebugView {
         return switch (self) {
@@ -504,8 +508,14 @@ pub const DebugView = enum(u32) {
             .gbuffer_albedo_ao => .hiz_min_depth,
             .hiz_min_depth => .hiz_max_depth,
             .hiz_max_depth => .gi_irradiance,
-            .gi_irradiance => .lit,
+            .gi_irradiance => .gi_cascade_mask,
+            .gi_cascade_mask => .lit,
         };
+    }
+
+    /// Views that run the GI passes: lit shading and the two GI inspection views.
+    pub fn usesGI(self: DebugView) bool {
+        return self == .lit or self == .gi_irradiance or self == .gi_cascade_mask;
     }
 
     pub fn isHiZ(self: DebugView) bool {
@@ -523,6 +533,7 @@ pub const DebugView = enum(u32) {
             .hiz_min_depth => "Hi-Z min depth",
             .hiz_max_depth => "Hi-Z max depth",
             .gi_irradiance => "GI irradiance",
+            .gi_cascade_mask => "GI C0 mask",
         };
     }
 };
@@ -824,12 +835,14 @@ pub const PostProcess3D = struct {
     bloom: Bloom3D = .{},
 };
 
-/// Cascade 0 probe spacing policy for screen-space 2.5D Radiance Cascades GI. Changing the
-/// resolved pixel spacing at runtime lazily recreates the ping-pong cascade atlases.
+/// Cascade 0 probe spacing for screen-plane radiance cascades GI. Changing the resolved pixel
+/// spacing at runtime lazily recreates the cascade atlas.
 pub const GIProbeSpacing = enum {
-    /// Adapts to display DPI (`16 px` above 1600p Retina, `8 px` otherwise); temporal accumulation
-    /// preserves soft near-field detail while keeping `1280x720` GI cost ~2.8x lower (~2x faster
-    /// total GPU frame) than `4 px`.
+    /// `4 px` at every resolution. The ray-march cost scales with pixel count, not spacing
+    /// (cascade `N` has `~WH / (s * 2^N)` rays of `~s` steps each), so finer probes cost little
+    /// (~0.3 ms over 8 px at 1280x720) and shrink the probe-sized blobs a moving emitter makes
+    /// pop. `16 px` only coarsens the probe grid. High-DPI screens take longer steps instead
+    /// (see `GI3D.march_step_pixels_max`).
     auto,
     fine_4px,
     medium_8px,
@@ -844,10 +857,9 @@ pub const GIProbeSpacing = enum {
         };
     }
 
-    pub fn resolvePixels(self: GIProbeSpacing, framebuffer_height: u32) u32 {
-        assert(framebuffer_height > 0);
+    pub fn resolvePixels(self: GIProbeSpacing) u32 {
         return switch (self) {
-            .auto => if (framebuffer_height > 1600) 16 else 8,
+            .auto => 4,
             .fine_4px => 4,
             .medium_8px => 8,
             .coarse_16px => 16,
@@ -870,18 +882,47 @@ pub const GI3D = struct {
     probe_spacing: GIProbeSpacing = .auto,
     /// Multiplier applied to diffuse GI irradiance when compositing onto linear HDR.
     intensity: f32 = 1.0,
-    /// World-space depth slab thickness in meters used for Hi-Z ray-surface hit tests.
-    surface_thickness_meters: f32 = 0.65,
-    /// Cascade 0 ray length in world meters (5 cascades scale geometrically by 4x:
-    /// `0..0.14..0.56..2.24..8.96..35.84 m`, matching the penumbra Nyquist ratio with `.auto`).
-    base_interval_meters: f32 = 0.14,
     /// Hue-preserving upper radiance cap on sampled bounce hits to suppress specular fireflies.
     max_bounce_radiance: f32 = 16.0,
-    /// Exponential moving average weight in `(0.0, 1.0]` for blending current-frame irradiance
-    /// into reprojected temporal history (`1.0` disables temporal accumulation). Prefiltered
-    /// radiance mips let coarse cascades stay steady at high alpha (`~0.55`, ~2-frame convergence)
-    /// without dragging visible trails behind moving objects or shadows.
-    temporal_blend_alpha: f32 = 0.55,
+    /// How far behind its visible front face every depth sample is assumed to extend, in meters,
+    /// when marking occluded latitudes (visibility-bitmask thickness).
+    occluder_thickness_meters: f32 = 0.75,
+    /// Cascade 0 interval length as a multiple of the probe spacing, in `[0.25, 8]`; every
+    /// cascade's interval scales with it. A quality trade-off. Larger values meet the radiance
+    /// cascades penumbra criterion better: each cascade's probes sit closer together relative to
+    /// where its rays start, so the merge stops leaking light around occluders into their shadows.
+    /// But the screen-space gap between neighbouring rays, `4 * pi * scale` pixels, grows with it,
+    /// so small moving emitters pop more. Measured at 1280x720: 1 casts almost no shadow behind a
+    /// pillar beside an emitter; 2 a partial one (+0.7 ms); 4 nearly the single-ray reference's
+    /// (+1.7 ms, ~17% more popping).
+    cascade_zero_distance_scale: f32 = 1.0,
+    /// Multiplies every cascade's ray directions (longitudes), a power of two in
+    /// `[1, direction_multiplier_max]`. A quality setting for stronger GPUs: GI trace cost and
+    /// cascade atlas memory grow about in proportion. Raise it together with
+    /// `cascade_zero_distance_scale` to keep the gap between rays, and so the popping of small
+    /// moving emitters, from growing: at 1280x720, scale 2 with 2x directions cast a partial
+    /// pillar shadow with less popping than 1 / 1x, for +2.6 ms; 4 / 4x a clear one for +10.7 ms.
+    /// Atlases are a little over `render height * multiplier` tall, so tall renders cap it (with
+    /// 4 px probes 4x fits up to 3584 px, 8x up to 1536 px); a request that does not fit is
+    /// refused with `GIRejectionReason.exceeds_size_limit`.
+    direction_multiplier: u32 = 1,
+    /// Longest ray-march step in pixels, a power of two in `[1, 16]`. Cascade `N` steps
+    /// `min(2^(N + d), march_step_pixels_max)` pixels, where `d` is 1 for `N >= 1` above 1600p
+    /// (high DPI) and 0 otherwise. 1 px steps sample full-resolution depth and radiance; longer
+    /// steps sample the half-resolution downsampled images. Shorter steps undersample less: against
+    /// a full-resolution reference, 4 px halves the GI error of 16 px and cuts the frame-to-frame
+    /// popping of small moving emitters by ~30%, for ~12% more GPU frame time at 1280x720; 1 px
+    /// everywhere is that reference (~1.8x the frame time).
+    march_step_pixels_max: u32 = 4,
+    /// How strongly bright pixels pull the half-resolution depth towards their own depth
+    /// (`weight = 1 + emitter_depth_weight * luminance`). Off by default: in the fox garden it
+    /// made moving emitters' floor pools dimmer and less stable, because the pulled depth turns
+    /// mixed emitter/floor texels into floating occluders. The shader caps `weight` at 16, which
+    /// bounds how far one bright pixel pulls the average.
+    emitter_depth_weight: f32 = 0.0,
+
+    /// Largest `direction_multiplier`.
+    pub const direction_multiplier_max: u32 = 8;
 };
 
 pub const Environment3D = struct {
@@ -889,6 +930,16 @@ pub const Environment3D = struct {
     shadow: Shadow3D = .{},
     gi: GI3D = .{},
     post_process: PostProcess3D = .{},
+    /// Size of every 3D render target (G-Buffer, Hi-Z, GI, HDR, bloom) relative to the window's
+    /// drawable, per axis (see `renderExtent`). Tone mapping upscales the HDR image bilinearly to
+    /// the window, and the 2D overlay always draws at full resolution. GPU cost of the 3D passes
+    /// scales with the square of this, so `0.5` on a high-DPI screen renders a quarter of the
+    /// pixels. Changing it recreates those targets after a GPU idle (reported through
+    /// `FrameReport.render_scale_rejected` on failure).
+    render_scale: f32 = 1.0,
+
+    pub const render_scale_min: f32 = 0.25;
+    pub const render_scale_max: f32 = 2.0;
 
     pub fn assertValid(self: Environment3D) void {
         const lighting = self.lighting;
@@ -914,14 +965,20 @@ pub const Environment3D = struct {
         assert(shadow.bias.depth_slope >= 0.0);
         assert(std.math.isFinite(gi.intensity));
         assert(gi.intensity >= 0.0);
-        assert(std.math.isFinite(gi.surface_thickness_meters));
-        assert(gi.surface_thickness_meters > 0.0);
-        assert(std.math.isFinite(gi.base_interval_meters));
-        assert(gi.base_interval_meters > 0.0);
         assert(std.math.isFinite(gi.max_bounce_radiance));
         assert(gi.max_bounce_radiance > 0.0);
-        assert(gi.temporal_blend_alpha > 0.0);
-        assert(gi.temporal_blend_alpha <= 1.0);
+        assert(std.math.isFinite(gi.occluder_thickness_meters));
+        assert(gi.occluder_thickness_meters > 0.0);
+        assert(std.math.isFinite(gi.cascade_zero_distance_scale));
+        assert(gi.cascade_zero_distance_scale >= 0.25);
+        assert(gi.cascade_zero_distance_scale <= 8.0);
+        assert(gi.direction_multiplier >= 1);
+        assert(std.math.isPowerOfTwo(gi.direction_multiplier));
+        assert(gi.direction_multiplier <= GI3D.direction_multiplier_max);
+        assert(std.math.isPowerOfTwo(gi.march_step_pixels_max));
+        assert(gi.march_step_pixels_max <= 16);
+        assert(std.math.isFinite(gi.emitter_depth_weight));
+        assert(gi.emitter_depth_weight >= 0.0);
         assert(post_process.exposure_ev >= PostProcess3D.exposure_ev_min);
         assert(post_process.exposure_ev <= PostProcess3D.exposure_ev_max);
         assertVec3Finite(post_process.look.slope);
@@ -943,7 +1000,63 @@ pub const Environment3D = struct {
         assert(post_process.bloom.soft_knee_fraction <= 1.0);
         assert(std.math.isFinite(post_process.bloom.filter_radius));
         assert(post_process.bloom.filter_radius >= 0.0);
+        assert(std.math.isFinite(self.render_scale));
+        assert(self.render_scale >= render_scale_min);
+        assert(self.render_scale <= render_scale_max);
     }
+};
+
+pub const RenderExtent = struct {
+    width: u32,
+    height: u32,
+};
+
+/// 3D render target size for a window drawable and `Environment3D.render_scale`: each axis
+/// rounded to the nearest pixel, at least 1.
+pub fn renderExtent(drawable: RenderExtent, render_scale: f32) RenderExtent {
+    assert(drawable.width > 0);
+    assert(drawable.height > 0);
+    assert(render_scale >= Environment3D.render_scale_min);
+    assert(render_scale <= Environment3D.render_scale_max);
+    const width: f32 = @round(@as(f32, @floatFromInt(drawable.width)) * render_scale);
+    const height: f32 = @round(@as(f32, @floatFromInt(drawable.height)) * render_scale);
+    const result: RenderExtent = .{
+        .width = @max(1, @as(u32, @intFromFloat(width))),
+        .height = @max(1, @as(u32, @intFromFloat(height))),
+    };
+    assert(result.width <= drawable.width * 2);
+    assert(result.height <= drawable.height * 2);
+    return result;
+}
+
+test "renderExtent rounds each axis and never reaches zero" {
+    const half = renderExtent(.{ .width = 2880, .height = 1864 }, 0.5);
+    try std.testing.expectEqual(@as(u32, 1440), half.width);
+    try std.testing.expectEqual(@as(u32, 932), half.height);
+    const odd = renderExtent(.{ .width = 1281, .height = 721 }, 0.75);
+    try std.testing.expectEqual(@as(u32, 961), odd.width);
+    try std.testing.expectEqual(@as(u32, 541), odd.height);
+    const tiny = renderExtent(.{ .width = 1, .height = 1 }, 0.25);
+    try std.testing.expectEqual(@as(u32, 1), tiny.width);
+    try std.testing.expectEqual(@as(u32, 1), tiny.height);
+    const same = renderExtent(.{ .width = 1280, .height = 720 }, 1.0);
+    try std.testing.expectEqual(@as(u32, 1280), same.width);
+    try std.testing.expectEqual(@as(u32, 720), same.height);
+}
+
+pub const RenderScaleRejectionReason = enum {
+    out_of_memory,
+    device_error,
+    /// The GI probe grid's images would exceed the image size limit at this render size (a
+    /// fine grid above a ~7280 px wide render); a coarser `GI3D.probe_spacing` allows it.
+    exceeds_size_limit,
+};
+
+pub const RenderScaleRejection = struct {
+    requested: f32,
+    /// Render scale whose targets stayed in place after the failed resize.
+    active: f32,
+    reason: RenderScaleRejectionReason,
 };
 
 pub const GLBLoadOptions = struct {
@@ -979,12 +1092,19 @@ pub const ShadowRejection = struct {
 pub const GIRejectionReason = enum {
     out_of_memory,
     device_error,
+    /// The requested probe grid's images (`GI3D.probe_spacing` with `GI3D.direction_multiplier`)
+    /// would exceed the image size limit at the current render size; GI keeps rendering with the
+    /// active grid.
+    exceeds_size_limit,
 };
 
 pub const GIRejection = struct {
     requested: GIProbeSpacing,
     /// Existing cascade probe spacing policy kept in place after the failed resize.
     active: GIProbeSpacing,
+    requested_direction_multiplier: u32,
+    /// Existing `GI3D.direction_multiplier` kept in place after the failed resize.
+    active_direction_multiplier: u32,
     reason: GIRejectionReason,
 };
 
@@ -994,7 +1114,7 @@ pub const GPUPassTimings3D = struct {
     shadow_ns: u64 = 0,
     mesh_ns: u64 = 0,
     hiz_ns: u64 = 0,
-    /// Includes the prefiltered radiance pyramid build and 5-cascade trace/merge loop.
+    /// Includes the half-resolution downsample and the cascade trace/merge loop.
     gi_trace_ns: u64 = 0,
     gi_gather_ns: u64 = 0,
     gi_upsample_ns: u64 = 0,
@@ -1013,6 +1133,7 @@ pub const FrameReport = struct {
     dropped_skin_pose_count: u32 = 0,
     shadow_rejected: ?ShadowRejection = null,
     gi_rejected: ?GIRejection = null,
+    render_scale_rejected: ?RenderScaleRejection = null,
     /// Active CPU time spent recording and submitting GPU work inside `endDrawing*`, excluding
     /// fence waits, swapchain acquire waits, and presentation/vsync waits.
     renderer_cpu_work_ns: u64 = 0,
@@ -1856,16 +1977,11 @@ test "measureText fits whole cells and counts spaces and explicit empty lines" {
     }
 }
 
-test "GIProbeSpacing.resolvePixels adapts at the 1600p boundary and honors explicit overrides" {
-    try std.testing.expectEqual(@as(u32, 8), GIProbeSpacing.auto.resolvePixels(720));
-    try std.testing.expectEqual(@as(u32, 8), GIProbeSpacing.auto.resolvePixels(1080));
-    try std.testing.expectEqual(@as(u32, 8), GIProbeSpacing.auto.resolvePixels(1600));
-    try std.testing.expectEqual(@as(u32, 16), GIProbeSpacing.auto.resolvePixels(1601));
-    try std.testing.expectEqual(@as(u32, 16), GIProbeSpacing.auto.resolvePixels(2234));
-
-    try std.testing.expectEqual(@as(u32, 4), GIProbeSpacing.fine_4px.resolvePixels(2234));
-    try std.testing.expectEqual(@as(u32, 8), GIProbeSpacing.medium_8px.resolvePixels(2234));
-    try std.testing.expectEqual(@as(u32, 16), GIProbeSpacing.coarse_16px.resolvePixels(720));
+test "GIProbeSpacing.resolvePixels keeps auto at 4 px and honors explicit overrides" {
+    try std.testing.expectEqual(@as(u32, 4), GIProbeSpacing.auto.resolvePixels());
+    try std.testing.expectEqual(@as(u32, 4), GIProbeSpacing.fine_4px.resolvePixels());
+    try std.testing.expectEqual(@as(u32, 8), GIProbeSpacing.medium_8px.resolvePixels());
+    try std.testing.expectEqual(@as(u32, 16), GIProbeSpacing.coarse_16px.resolvePixels());
 }
 
 test "CommandBuffer3D.pushMaterial reserves default slot 0 and pairs with pushMesh" {

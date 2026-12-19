@@ -973,6 +973,7 @@ pub const GPUImage = struct {
             .r16g16b16a16_sfloat,
             .r32g32_sfloat,
             => 8,
+            .r32g32b32a32_uint => 16,
             else => unreachable,
         };
     }
