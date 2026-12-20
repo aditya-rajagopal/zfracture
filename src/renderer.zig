@@ -497,6 +497,8 @@ pub const DebugView = enum(u32) {
     /// hierarchy, so blocky by design): red = fraction above the world horizon, green = below
     /// it. All bits are set wherever the sky term is non-zero.
     gi_cascade_mask = 9,
+    /// Isolated specular GI contribution (AgX tone-mapped, replacing `hdr_image` for inspection).
+    gi_specular = 10,
 
     pub fn next(self: DebugView) DebugView {
         return switch (self) {
@@ -509,13 +511,17 @@ pub const DebugView = enum(u32) {
             .hiz_min_depth => .hiz_max_depth,
             .hiz_max_depth => .gi_irradiance,
             .gi_irradiance => .gi_cascade_mask,
-            .gi_cascade_mask => .lit,
+            .gi_cascade_mask => .gi_specular,
+            .gi_specular => .lit,
         };
     }
 
-    /// Views that run the GI passes: lit shading and the two GI inspection views.
+    /// Views that run the GI passes: lit shading and the GI inspection views.
     pub fn usesGI(self: DebugView) bool {
-        return self == .lit or self == .gi_irradiance or self == .gi_cascade_mask;
+        return self == .lit or
+            self == .gi_irradiance or
+            self == .gi_cascade_mask or
+            self == .gi_specular;
     }
 
     pub fn isHiZ(self: DebugView) bool {
@@ -534,6 +540,7 @@ pub const DebugView = enum(u32) {
             .hiz_max_depth => "Hi-Z max depth",
             .gi_irradiance => "GI irradiance",
             .gi_cascade_mask => "GI C0 mask",
+            .gi_specular => "GI specular",
         };
     }
 };
@@ -876,13 +883,17 @@ pub const GIProbeSpacing = enum {
     }
 };
 
-/// Screen-space 2.5D Radiance Cascades diffuse global illumination settings.
+/// Screen-space 2.5D Radiance Cascades diffuse and glossy specular global illumination settings.
 pub const GI3D = struct {
     enabled: bool = true,
+    /// Glossy specular GI from the cascades. When false, indirect specular falls back to the
+    /// hemispheric ambient while diffuse GI stays active.
+    specular_enabled: bool = true,
     probe_spacing: GIProbeSpacing = .auto,
-    /// Multiplier applied to diffuse GI irradiance when compositing onto linear HDR.
+    /// Multiplier applied to diffuse and specular GI radiance when compositing onto linear HDR.
     intensity: f32 = 1.0,
     /// Hue-preserving upper radiance cap on sampled bounce hits to suppress specular fireflies.
+    /// At most `max_bounce_radiance_limit`, so the packed `r11g11b10f` GI images cannot overflow.
     max_bounce_radiance: f32 = 16.0,
     /// How far behind its visible front face every depth sample is assumed to extend, in meters,
     /// when marking occluded latitudes (visibility-bitmask thickness).
@@ -923,6 +934,9 @@ pub const GI3D = struct {
 
     /// Largest `direction_multiplier`.
     pub const direction_multiplier_max: u32 = 8;
+    /// Largest `max_bounce_radiance`: the dominant light extracted from it reaches roughly
+    /// `pi * max_bounce_radiance`, which must stay below `r11g11b10f`'s 64512.
+    pub const max_bounce_radiance_limit: f32 = 4096.0;
 };
 
 pub const Environment3D = struct {
@@ -967,6 +981,7 @@ pub const Environment3D = struct {
         assert(gi.intensity >= 0.0);
         assert(std.math.isFinite(gi.max_bounce_radiance));
         assert(gi.max_bounce_radiance > 0.0);
+        assert(gi.max_bounce_radiance <= GI3D.max_bounce_radiance_limit);
         assert(std.math.isFinite(gi.occluder_thickness_meters));
         assert(gi.occluder_thickness_meters > 0.0);
         assert(std.math.isFinite(gi.cascade_zero_distance_scale));
@@ -1114,9 +1129,11 @@ pub const GPUPassTimings3D = struct {
     shadow_ns: u64 = 0,
     mesh_ns: u64 = 0,
     hiz_ns: u64 = 0,
-    /// Includes the half-resolution downsample and the cascade trace/merge loop.
+    /// Includes half-resolution downsample, cascade trace/merge, and Cascade 0 L2 SH projection.
     gi_trace_ns: u64 = 0,
+    /// Half-resolution SH gather and dominant-light extraction.
     gi_gather_ns: u64 = 0,
+    /// Full-resolution diffuse and specular GI composite.
     gi_upsample_ns: u64 = 0,
     bloom_ns: u64 = 0,
     /// Combined swapchain render pass covering AgX tone mapping and any 2D HUD overlay draws.
@@ -2106,4 +2123,11 @@ test "CommandBuffer3D.pushMaterial reserves default slot 0 and pairs with pushMe
     try std.testing.expectEqual(@as(u32, 0), resolveFrameHandleSlot(2, 1, 3, 2));
     try std.testing.expectEqual(@as(u32, 0), resolveFrameHandleSlot(3, 1, 3, 1));
     try std.testing.expectEqual(@as(u32, 0), resolveFrameHandleSlot(99, 1, 1, 1));
+}
+
+test "DebugView enum cycle stays closed and valid" {
+    try std.testing.expect(DebugView.gi_specular.usesGI());
+    try std.testing.expect(!DebugView.gi_specular.isHiZ());
+    try std.testing.expectEqual(DebugView.gi_specular, DebugView.gi_cascade_mask.next());
+    try std.testing.expectEqual(DebugView.lit, DebugView.gi_specular.next());
 }

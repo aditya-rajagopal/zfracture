@@ -961,11 +961,13 @@ pub const GPUImage = struct {
 
     fn formatBytesPerPixel(format: vk.Format) u32 {
         return switch (format) {
+            .r8_unorm => 1,
             .b8g8r8a8_srgb,
             .b8g8r8a8_unorm,
             .r8g8b8a8_srgb,
             .r8g8b8a8_unorm,
             .r8g8b8a8_snorm,
+            .b10g11r11_ufloat_pack32,
             .r16g16_sfloat,
             .r32_sfloat,
             .d32_sfloat,

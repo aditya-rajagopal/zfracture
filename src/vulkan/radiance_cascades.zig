@@ -1,8 +1,9 @@
-//! Screen-plane radiance cascades with 128-bit latitude occlusion masks: screen-space diffuse
-//! GI for the top-down ARPG camera (`docs/gi_screen_plane_cascades.md`). Each frame downsamples
-//! radiance and depth to half resolution, traces and merges every cascade top-down into two parity
-//! ping-pong atlases, projects Cascade 0 probes onto L2 SH, gathers them at half resolution, and
-//! composites the result additively onto `hdr_image`.
+//! Screen-plane radiance cascades with 128-bit latitude occlusion masks: screen-space diffuse and
+//! glossy specular GI for the top-down ARPG camera. Each
+//! frame downsamples radiance and depth to half resolution, traces and merges every cascade
+//! top-down through two parity ping-pong atlases, projects Cascade 0 probes onto L2 SH, gathers
+//! half-resolution irradiance plus the dominant light, and composites diffuse and specular GI onto
+//! `hdr_image` in one fullscreen pass.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -34,7 +35,8 @@ const Self = @This();
 
 atlas: CascadeAtlas,
 downsampled: DownsampledScene,
-downsampled_depth_format: DownsampledDepthFormat,
+downsampled_formats: DownsampledSceneFormat,
+packed_radiance_format: PackedRadianceFormat,
 linear_clamp_sampler: LinearClampSampler,
 half_resolution: HalfResolutionIrradiance,
 pipelines: RadianceCascadesPipelines,
@@ -72,12 +74,12 @@ pub const hiz_read_stage: vk.PipelineStageFlags2 = .{
 };
 pub const hdr_read_stage: vk.PipelineStageFlags2 = .{ .compute_shader = true };
 
-/// Optional GPU timestamp queries separating the downsample + cascade trace/merge + SH
-/// projection, the half-resolution gather, and the fullscreen additive upsample inside
-/// `recordPass`.
+/// Optional GPU timestamp queries separating cascade trace/merge + SH projection from the
+/// half-res gather inside `recordPass`. Kept to 2 interior queries so at most 4 compute
+/// timestamps sit between Mesh and GI Composite (within Metal's 4-slot counter limit).
 pub const PassTimestamps = struct {
     query_pool: vk.QueryPool = .null,
-    after_trace_query: u32 = 0,
+    after_project_query: u32 = 0,
     after_gather_query: u32 = 0,
 };
 
@@ -86,6 +88,7 @@ pub const PassInputs = struct {
     hiz_view: vk.ImageView,
     normal_roughness_view: vk.ImageView,
     albedo_ao_view: vk.ImageView,
+    metallic_view: vk.ImageView,
     frame_index: u32,
     view: View3D,
     lighting: Lighting3D,
@@ -93,6 +96,8 @@ pub const PassInputs = struct {
     debug_irradiance_only: bool,
     /// Replace irradiance with the merged Cascade 0 latitude mask visualization.
     debug_cascade_mask: bool = false,
+    /// Replace `hdr_image` with isolated specular GI contribution for inspection.
+    debug_specular_only: bool = false,
     pass_timestamps: PassTimestamps = .{},
 };
 
@@ -138,6 +143,8 @@ const GIUniforms = extern struct {
     probe_offset: [2]i32,
     downsample_offset: [2]i32,
     downsample_extent: [2]u32,
+    specular_enabled: u32,
+    debug_specular_only: u32,
 };
 
 // Scalar-layout match for `struct CascadePushConstants` in `radiance_cascades.slang`.
@@ -157,6 +164,10 @@ const CascadePushConstants = extern struct {
     probe_offset: [2]i32,
     parent_probe_offset: [2]i32,
 };
+
+/// `gatherMain` writes `half_irradiance`, `half_normal`, `half_specular_light`, and
+/// `half_specular_dir` in one dispatch (4 storage images, within Vulkan 1.4's guaranteed minimum).
+const gather_storage_image_count: u32 = 4;
 
 /// Pins the probe grids to the world under camera pans. Screen-anchored probes start their rays
 /// from a different surface point every frame the camera moves, so all bounce light shimmers
@@ -300,8 +311,8 @@ const CascadeGrid = struct {
 /// Probe grids of every cascade. Cascade `N` has probe spacing `s0 << N`, `direction_multiplier`
 /// times that many longitudes, and `ceil(extent / spacing) + 1` probes per axis (the extra one
 /// covers the edge a grid slides in from, see `ProbeGridPan`), independent of the other cascades.
-/// Even cascades live in atlas 0 and odd cascades in atlas 1, so each atlas is sized for the
-/// largest cascade of its parity.
+/// Cascades ping-pong between two parity atlases (even cascades in slot 0, odd cascades in slot 1)
+/// sized to each parity's bounding box, keeping Cascade 0 in slot 0 for SH projection.
 const CascadeLayout = struct {
     screen_extent: vk.Extent2D,
     base_probe_spacing: u32,
@@ -323,7 +334,7 @@ const CascadeLayout = struct {
 
     /// Whether every image of the layout for `screen_extent` stays within
     /// `GPUImage.dimension_max`: the SH image is the widest (9 texels per Cascade 0 probe, so a
-    /// 4 px grid overflows from a 7280 px wide render), and the atlases are a little over
+    /// 4 px grid overflows from a 7280 px wide render), and coarse cascades are a little over
     /// `height * direction_multiplier` tall (with 4 px probes, 4x directions fit renders up to
     /// 3584 px tall and 8x up to 1536 px; coarser probes fit less).
     fn fits(screen_extent: vk.Extent2D, grid: CascadeGrid) bool {
@@ -340,9 +351,9 @@ const CascadeLayout = struct {
         if (irradiance_extent.height > GPUImage.dimension_max) return false;
         for ([_]u1{ 0, 1 }) |parity| {
             // Radiance atlases are 4x wider than mask atlases and as tall.
-            const atlas_extent = layout.atlasRadianceExtent(parity);
-            if (atlas_extent.width > GPUImage.dimension_max) return false;
-            if (atlas_extent.height > GPUImage.dimension_max) return false;
+            const radiance_extent = layout.atlasRadianceExtent(parity);
+            if (radiance_extent.width > GPUImage.dimension_max) return false;
+            if (radiance_extent.height > GPUImage.dimension_max) return false;
         }
         return true;
     }
@@ -479,7 +490,8 @@ const CascadeLayout = struct {
 
 /// Cascade storage, ping-ponged by cascade parity: `r16g16b16a16_sfloat` band radiance (4 texels
 /// per probe and longitude) and `r32g32b32a32_uint` 128-bit latitude occlusion masks. A cascade
-/// is written as storage while its parent (the other parity) is read.
+/// is written as storage while its parent (the other parity) is read; Cascade 0 always lands in
+/// slot 0 for SH projection.
 /// `probe_irradiance` holds each Cascade 0 probe's L2 SH radiance for the gather.
 const CascadeAtlas = struct {
     radiance: [2]GPUImage = .{ .{}, .{} },
@@ -574,13 +586,15 @@ const DownsampledScene = struct {
     fn init(
         device: *const Device,
         screen_extent: vk.Extent2D,
+        radiance_format: vk.Format,
         depth_format: vk.Format,
     ) DownsampledScene.InitError!DownsampledScene {
         assert(device.surface != .null);
+        assert(radiance_format != .undefined);
         assert(depth_format != .undefined);
         const extent = extentForScreen(screen_extent);
 
-        var radiance = try createStorageSampledImage(device, extent, format);
+        var radiance = try createStorageSampledImage(device, extent, radiance_format);
         errdefer radiance.deinit(device);
 
         const depth = try createStorageSampledImage(device, extent, depth_format);
@@ -602,12 +616,15 @@ const DownsampledScene = struct {
     }
 };
 
-/// Half-resolution gather output (`.rgb = irradiance`, `.a = linear view-space depth`) paired
-/// with signed world normals (`r8g8b8a8_snorm`) for the sharp full-resolution bilateral upsample.
-/// Rewritten every frame; there is no temporal history.
+/// Half-resolution gather outputs: diffuse irradiance + depth (`rgba16f`), signed world normals
+/// (`rgba8_snorm`), dominant directional bounce irradiance (`b10g11r11_ufloat_pack32` where
+/// supported, else `rgba16f`), and dominant incoming light vector (`light_dir * directionality`,
+/// `rgba8_snorm`). Rewritten every frame; there is no temporal history.
 const HalfResolutionIrradiance = struct {
     irradiance: GPUImage = .{},
     normal: GPUImage = .{},
+    specular_light: GPUImage = .{},
+    specular_dir: GPUImage = .{},
     extent: vk.Extent2D = .{ .width = 0, .height = 0 },
 
     const InitError = GPUImage.InitError;
@@ -624,32 +641,55 @@ const HalfResolutionIrradiance = struct {
     fn init(
         device: *const Device,
         screen_extent: vk.Extent2D,
+        specular_radiance_format: vk.Format,
     ) HalfResolutionIrradiance.InitError!HalfResolutionIrradiance {
         assert(device.surface != .null);
+        assert(specular_radiance_format != .undefined);
         const extent = extentForScreen(screen_extent);
 
         var irradiance = try createStorageSampledImage(device, extent, format);
         errdefer irradiance.deinit(device);
 
-        const normal = try createStorageSampledImage(device, extent, half_normal_format);
-        return .{ .irradiance = irradiance, .normal = normal, .extent = extent };
+        var normal = try createStorageSampledImage(device, extent, half_normal_format);
+        errdefer normal.deinit(device);
+
+        var specular_light =
+            try createStorageSampledImage(device, extent, specular_radiance_format);
+        errdefer specular_light.deinit(device);
+
+        const specular_dir = try createStorageSampledImage(device, extent, half_normal_format);
+        return .{
+            .irradiance = irradiance,
+            .normal = normal,
+            .specular_light = specular_light,
+            .specular_dir = specular_dir,
+            .extent = extent,
+        };
     }
 
     fn deinit(self: *HalfResolutionIrradiance, device: *const Device) void {
         assert(self.irradiance.image != .null);
         assert(self.normal.image != .null);
+        assert(self.specular_light.image != .null);
+        assert(self.specular_dir.image != .null);
 
+        self.specular_dir.deinit(device);
+        self.specular_light.deinit(device);
         self.normal.deinit(device);
         self.irradiance.deinit(device);
         self.* = .{};
 
         assert(self.irradiance.image == .null);
         assert(self.normal.image == .null);
+        assert(self.specular_light.image == .null);
+        assert(self.specular_dir.image == .null);
     }
 
     fn logSummary(self: *const HalfResolutionIrradiance) void {
         self.irradiance.logSummary("GI half-resolution irradiance");
         self.normal.logSummary("GI half-resolution normals");
+        self.specular_light.logSummary("GI half-resolution dominant specular light");
+        self.specular_dir.logSummary("GI half-resolution dominant specular direction");
     }
 };
 
@@ -669,32 +709,77 @@ fn createStorageSampledImage(
     });
 }
 
-/// Storage format of the downsampled depth. Only two channels carry data, so `r16g16_sfloat`
-/// halves its bandwidth (~0.08 ms of a 3.6 ms frame at 1280x720 on an M4) at identical
-/// precision; Vulkan does not guarantee storage writes to it, so `r16g16b16a16_sfloat` is the
-/// fallback, written by its own entry point at its own binding.
-const DownsampledDepthFormat = struct {
+/// Storage format for non-negative RGB-only GI images (`downsampled.radiance` and
+/// `half_resolution.specular_light`). Uses `b10g11r11_ufloat_pack32` (4 bytes/texel) wherever
+/// the device supports storage writes + linear filtering, halving VRAM and memory bandwidth
+/// compared to `r16g16b16a16_sfloat`.
+const PackedRadianceFormat = struct {
     format: vk.Format,
-    storage_binding: u32,
+    gather_light_binding: u32,
+    gather_entry_point: [*:0]const u8,
+
+    fn select(device: *const Device) PackedRadianceFormat {
+        assert(device.surface != .null);
+        const features = device.vk_instance.getPhysicalDeviceFormatProperties(
+            device.selected_device.handle,
+            .b10g11r11_ufloat_pack32,
+        ).optimal_tiling_features;
+        if (features.storage_image and features.sampled_image_filter_linear) {
+            return .{
+                .format = .b10g11r11_ufloat_pack32,
+                .gather_light_binding = 23,
+                .gather_entry_point = "gatherMain",
+            };
+        }
+        std.log.info(
+            "GI packed radiance: b10g11r11_ufloat_pack32 storage unsupported; using rgba16f",
+            .{},
+        );
+        return .{
+            .format = format,
+            .gather_light_binding = 24,
+            .gather_entry_point = "gatherWideMain",
+        };
+    }
+};
+
+/// Storage formats for the half-resolution scene radiance and inverse depth images marched by
+/// Cascades 1+. Uses `b10g11r11_ufloat_pack32` + `r16g16_sfloat` when both support storage writes
+/// and linear filtering, else falls back to `r16g16b16a16_sfloat` for both.
+const DownsampledSceneFormat = struct {
+    radiance_format: vk.Format,
+    depth_format: vk.Format,
+    radiance_storage_binding: u32,
+    depth_storage_binding: u32,
     entry_point: [*:0]const u8,
 
-    fn select(device: *const Device) DownsampledDepthFormat {
+    fn select(device: *const Device, packed_radiance: PackedRadianceFormat) DownsampledSceneFormat {
         assert(device.surface != .null);
-        const narrow_features = device.vk_instance.getPhysicalDeviceFormatProperties(
+        const depth_features = device.vk_instance.getPhysicalDeviceFormatProperties(
             device.selected_device.handle,
             .r16g16_sfloat,
         ).optimal_tiling_features;
-        if (narrow_features.storage_image and narrow_features.sampled_image_filter_linear) {
+        if (packed_radiance.format == .b10g11r11_ufloat_pack32 and
+            depth_features.storage_image and
+            depth_features.sampled_image_filter_linear)
+        {
             return .{
-                .format = .r16g16_sfloat,
-                .storage_binding = 15,
+                .radiance_format = .b10g11r11_ufloat_pack32,
+                .depth_format = .r16g16_sfloat,
+                .radiance_storage_binding = 23,
+                .depth_storage_binding = 15,
                 .entry_point = "downsampleSceneMain",
             };
         }
-        std.log.info("GI downsampled depth: r16g16_sfloat storage unsupported; using rgba16f", .{});
+        std.log.info(
+            "GI downsampled scene: narrow storage unsupported; using rgba16f",
+            .{},
+        );
         return .{
-            .format = format,
-            .storage_binding = 18,
+            .radiance_format = format,
+            .depth_format = format,
+            .radiance_storage_binding = 6,
+            .depth_storage_binding = 18,
             .entry_point = "downsampleSceneWideMain",
         };
     }
@@ -749,10 +834,10 @@ const ComputeLayout = struct {
     }
 };
 
-/// Compute pipelines for the four cascade stages plus two fullscreen graphics pipelines
-/// (`upsample_additive` for lit GI compositing, `upsample_replace` for the irradiance debug
-/// views) built from one shader module so `hdr_image` stays attachment-only and keeps lossless
-/// framebuffer compression.
+/// Compute pipelines for the cascade and half-resolution gather stages plus two fullscreen
+/// graphics pipelines (`upsample_additive`/`upsample_replace`) for the diffuse + specular GI
+/// composite, built from one shader module so `hdr_image` stays attachment-only and
+/// keeps lossless framebuffer compression.
 const RadianceCascadesPipelines = struct {
     downsample_layout: ComputeLayout = .{},
     downsample: vk.Pipeline = .null,
@@ -777,11 +862,13 @@ const RadianceCascadesPipelines = struct {
     fn init(
         device: *const Device,
         hdr_format: vk.Format,
-        downsampled_depth_format: DownsampledDepthFormat,
+        downsampled_formats: DownsampledSceneFormat,
+        packed_radiance: PackedRadianceFormat,
     ) RadianceCascadesPipelines.InitError!RadianceCascadesPipelines {
         assert(device.surface != .null);
         assert(hdr_format != .undefined);
-        assert(downsampled_depth_format.format != .undefined);
+        assert(downsampled_formats.depth_format != .undefined);
+        assert(packed_radiance.format != .undefined);
         const vk_device = device.vk_device;
         const logical_device = device.logical_device;
 
@@ -797,8 +884,8 @@ const RadianceCascadesPipelines = struct {
             stageBinding(0, .uniform_buffer, compute),
             stageBinding(1, .sampled_image, compute),
             stageBinding(4, .sampled_image, compute),
-            stageBinding(6, .storage_image, compute),
-            stageBinding(downsampled_depth_format.storage_binding, .storage_image, compute),
+            stageBinding(downsampled_formats.radiance_storage_binding, .storage_image, compute),
+            stageBinding(downsampled_formats.depth_storage_binding, .storage_image, compute),
         }, 0);
         errdefer downsample_layout.deinit(vk_device, logical_device);
 
@@ -832,16 +919,22 @@ const RadianceCascadesPipelines = struct {
             stageBinding(6, .storage_image, compute),
             stageBinding(9, .storage_image, compute),
             stageBinding(17, .sampled_image, compute),
+            stageBinding(22, .storage_image, compute),
+            stageBinding(packed_radiance.gather_light_binding, .storage_image, compute),
         }, 0);
         errdefer gather_layout.deinit(vk_device, logical_device);
 
+        const fragment: vk.ShaderStageFlags = .{ .fragment = true };
         const upsample_bindings = [_]vk.DescriptorSetLayoutBinding{
-            stageBinding(0, .uniform_buffer, .{ .fragment = true }),
-            stageBinding(1, .sampled_image, .{ .fragment = true }),
-            stageBinding(2, .sampled_image, .{ .fragment = true }),
-            stageBinding(3, .sampled_image, .{ .fragment = true }),
-            stageBinding(7, .sampled_image, .{ .fragment = true }),
-            stageBinding(8, .sampled_image, .{ .fragment = true }),
+            stageBinding(0, .uniform_buffer, fragment),
+            stageBinding(1, .sampled_image, fragment),
+            stageBinding(2, .sampled_image, fragment),
+            stageBinding(3, .sampled_image, fragment),
+            stageBinding(7, .sampled_image, fragment),
+            stageBinding(8, .sampled_image, fragment),
+            stageBinding(19, .sampled_image, fragment),
+            stageBinding(20, .sampled_image, fragment),
+            stageBinding(21, .sampled_image, fragment),
         };
         const upsample_descriptor_set_layout =
             try vk_device.createDescriptorSetLayout(logical_device, &.{
@@ -869,12 +962,16 @@ const RadianceCascadesPipelines = struct {
         const compute_infos = [_]vk.ComputePipelineCreateInfo{
             computePipelineInfo(
                 shader_module,
-                downsampled_depth_format.entry_point,
+                downsampled_formats.entry_point,
                 downsample_layout,
             ),
             computePipelineInfo(shader_module, "traceCascadeMain", trace_layout),
             computePipelineInfo(shader_module, "projectProbeMain", project_layout),
-            computePipelineInfo(shader_module, "gatherMain", gather_layout),
+            computePipelineInfo(
+                shader_module,
+                packed_radiance.gather_entry_point,
+                gather_layout,
+            ),
         };
         var compute_pipelines: [compute_infos.len]vk.Pipeline = @splat(.null);
         errdefer {
@@ -1017,7 +1114,7 @@ const RadianceCascadesPipelines = struct {
                 .base_pipeline_index = -1,
             },
         };
-        var graphics_pipelines = [_]vk.Pipeline{ .null, .null };
+        var graphics_pipelines: [graphics_infos.len]vk.Pipeline = @splat(.null);
         errdefer {
             for (graphics_pipelines) |pipeline| {
                 if (pipeline != .null) {
@@ -1033,8 +1130,7 @@ const RadianceCascadesPipelines = struct {
             &graphics_pipelines,
         );
         assert(graphics_result == .success);
-        assert(graphics_pipelines[0] != .null);
-        assert(graphics_pipelines[1] != .null);
+        for (graphics_pipelines) |pipeline| assert(pipeline != .null);
 
         return .{
             .downsample_layout = downsample_layout,
@@ -1122,7 +1218,7 @@ comptime {
     assert(shader_bytes.len % @sizeOf(u32) == 0);
     assert(workgroup_size > 0);
 
-    assert(@sizeOf(GIUniforms) == 300);
+    assert(@sizeOf(GIUniforms) == 308);
     assert(@offsetOf(GIUniforms, "view_matrix") == 0);
     assert(@offsetOf(GIUniforms, "inverse_view_matrix") == 64);
     assert(@offsetOf(GIUniforms, "projection_matrix") == 128);
@@ -1143,6 +1239,8 @@ comptime {
     assert(@offsetOf(GIUniforms, "probe_offset") == 276);
     assert(@offsetOf(GIUniforms, "downsample_offset") == 284);
     assert(@offsetOf(GIUniforms, "downsample_extent") == 292);
+    assert(@offsetOf(GIUniforms, "specular_enabled") == 300);
+    assert(@offsetOf(GIUniforms, "debug_specular_only") == 304);
 
     assert(@sizeOf(CascadePushConstants) == 64);
     assert(@sizeOf(CascadePushConstants) <= push_constant_size_max);
@@ -1154,7 +1252,8 @@ comptime {
     assert(@offsetOf(CascadePushConstants, "is_top_cascade") == 44);
     assert(@offsetOf(CascadePushConstants, "probe_offset") == 48);
     assert(@offsetOf(CascadePushConstants, "parent_probe_offset") == 56);
-    assert(cascade_count_max <= 8);
+    assert(gather_storage_image_count == 4);
+    assert(cascade_count_max == 8);
     assert(probe_sh_texel_count == 9);
     assert(latitude_band_count == 4);
 }
@@ -1162,6 +1261,10 @@ comptime {
 pub fn init(device: *const Device, hdr_format: vk.Format, extent: vk.Extent2D) InitError!Self {
     assert(device.surface != .null);
     assert(device.selected_device.supports_compute_on_graphics_queue);
+    assert(device.selected_device.properties.limits.max_per_stage_descriptor_storage_images >=
+        gather_storage_image_count);
+    assert(device.selected_device.properties.limits.max_descriptor_set_storage_images >=
+        gather_storage_image_count);
     assert(hdr_format != .undefined);
     assert(extent.width > 0);
     assert(extent.height > 0);
@@ -1195,18 +1298,29 @@ pub fn init(device: *const Device, hdr_format: vk.Format, extent: vk.Extent2D) I
     var atlas = try CascadeAtlas.init(device, CascadeLayout.compute(extent, initial_grid));
     errdefer atlas.deinit(device);
 
-    const downsampled_depth_format = DownsampledDepthFormat.select(device);
-    var downsampled = try DownsampledScene.init(device, extent, downsampled_depth_format.format);
+    const packed_radiance_format = PackedRadianceFormat.select(device);
+    const downsampled_formats = DownsampledSceneFormat.select(device, packed_radiance_format);
+    var downsampled = try DownsampledScene.init(
+        device,
+        extent,
+        downsampled_formats.radiance_format,
+        downsampled_formats.depth_format,
+    );
     errdefer downsampled.deinit(device);
 
     var linear_clamp_sampler = try LinearClampSampler.init(device);
     errdefer linear_clamp_sampler.deinit(device);
 
-    var half_resolution = try HalfResolutionIrradiance.init(device, extent);
+    var half_resolution =
+        try HalfResolutionIrradiance.init(device, extent, packed_radiance_format.format);
     errdefer half_resolution.deinit(device);
 
-    var pipelines =
-        try RadianceCascadesPipelines.init(device, hdr_format, downsampled_depth_format);
+    var pipelines = try RadianceCascadesPipelines.init(
+        device,
+        hdr_format,
+        downsampled_formats,
+        packed_radiance_format,
+    );
     errdefer pipelines.deinit(device);
 
     var uniform_buffers: [frames_in_flight_max]HostBuffer = undefined;
@@ -1233,7 +1347,8 @@ pub fn init(device: *const Device, hdr_format: vk.Format, extent: vk.Extent2D) I
     return .{
         .atlas = atlas,
         .downsampled = downsampled,
-        .downsampled_depth_format = downsampled_depth_format,
+        .downsampled_formats = downsampled_formats,
+        .packed_radiance_format = packed_radiance_format,
         .linear_clamp_sampler = linear_clamp_sampler,
         .half_resolution = half_resolution,
         .pipelines = pipelines,
@@ -1264,10 +1379,10 @@ pub fn deinit(self: *Self, device: *const Device) void {
     self.* = undefined;
 }
 
-/// Rebuilds the cascade atlas, the downsampled images, and the half-resolution irradiance when
-/// the swapchain extent needs different allocations. Allocates every replacement before freeing
-/// anything so OOM keeps the old configuration. Caller must already have drained the GPU via
-/// `deviceWaitIdle`.
+/// Rebuilds the cascade atlas, the downsampled images, and the half-resolution gather targets
+/// when the swapchain extent needs different allocations. Allocates every replacement before
+/// freeing anything so OOM keeps the old configuration. Caller must already have drained the GPU
+/// via `deviceWaitIdle`.
 pub fn onSwapchainRecreated(
     self: *Self,
     device: *const Device,
@@ -1295,14 +1410,19 @@ pub fn onSwapchainRecreated(
 
     var replacement_downsampled: ?DownsampledScene = null;
     if (!downsampled_match) {
-        replacement_downsampled =
-            try DownsampledScene.init(device, extent, self.downsampled_depth_format.format);
+        replacement_downsampled = try DownsampledScene.init(
+            device,
+            extent,
+            self.downsampled_formats.radiance_format,
+            self.downsampled_formats.depth_format,
+        );
     }
     errdefer if (replacement_downsampled) |*replacement| replacement.deinit(device);
 
     var replacement_half: ?HalfResolutionIrradiance = null;
     if (!half_match) {
-        replacement_half = try HalfResolutionIrradiance.init(device, extent);
+        replacement_half =
+            try HalfResolutionIrradiance.init(device, extent, self.packed_radiance_format.format);
     }
 
     if (replacement_atlas) |replacement| {
@@ -1344,6 +1464,8 @@ pub fn onSwapchainRecreated(
     assert(self.atlas.layout.screen_extent.height == extent.height);
     assert(self.downsampled.depth.width == self.downsampled.radiance.width);
     assert(self.downsampled.depth.height == self.downsampled.radiance.height);
+    assert(self.half_resolution.extent.width == desired_half.width);
+    assert(self.half_resolution.extent.height == desired_half.height);
 }
 
 /// Lazily recreates the cascade atlas when `gi.probe_spacing` or `gi.direction_multiplier` ask
@@ -1409,10 +1531,10 @@ pub fn rejectionReasonFromError(err: ResizeError) Renderer.GIRejectionReason {
     };
 }
 
-/// Downsamples the scene, traces and merges every cascade, projects Cascade 0 onto SH, gathers it
-/// at half resolution, then composites it with a fullscreen additive fragment pass onto
-/// `inputs.hdr_image`. Expects and leaves `inputs.hdr_image` in `.color_attachment_optimal` so it
-/// needs no `.storage` usage.
+/// Downsamples the scene, traces and merges every cascade through two parity ping-pong atlases,
+/// projects Cascade 0 onto L2 SH, gathers half-resolution irradiance plus the dominant light, and
+/// composites diffuse and specular GI onto `inputs.hdr_image` in one fullscreen pass. Expects and
+/// leaves `inputs.hdr_image` in `.color_attachment_optimal` so it needs no `.storage` usage.
 pub fn recordPass(
     self: *Self,
     device: *const Device,
@@ -1428,23 +1550,30 @@ pub fn recordPass(
     assert(self.linear_clamp_sampler.handle != .null);
     assert(self.half_resolution.irradiance.image != .null);
     assert(self.pipelines.upsample_additive != .null);
+    assert(self.pipelines.upsample_replace != .null);
     assert(hdr_image.image != .null);
     assert(hdr_image.width == layout.screen_extent.width);
     assert(hdr_image.height == layout.screen_extent.height);
     assert(inputs.hiz_view != .null);
     assert(inputs.normal_roughness_view != .null);
     assert(inputs.albedo_ao_view != .null);
+    assert(inputs.metallic_view != .null);
     assert(inputs.frame_index < frames_in_flight_max);
     assert(gi.enabled);
     if (inputs.debug_cascade_mask) assert(inputs.debug_irradiance_only);
+    if (inputs.debug_specular_only) assert(!inputs.debug_irradiance_only);
+    if (inputs.debug_specular_only) assert(gi.specular_enabled);
     if (inputs.pass_timestamps.query_pool != .null) {
-        assert(inputs.pass_timestamps.after_trace_query <
+        assert(inputs.pass_timestamps.after_project_query <
             inputs.pass_timestamps.after_gather_query);
     }
 
     const vk_device = device.vk_device;
     self.probe_grid_pan.update(view, layout.screen_extent);
+    const active_cascade_count = layout.cascadeCount(gi.cascade_zero_distance_scale);
     const cascade0_probe_count = layout.probeCount(0);
+    const specular_active = gi.specular_enabled and !inputs.debug_irradiance_only;
+
     const uniform_buffer = &self.uniform_buffers[@as(usize, inputs.frame_index)];
     const uniform_slice = uniform_buffer.mappedSlice(GIUniforms, 1);
     uniform_slice[0] = .{
@@ -1465,15 +1594,17 @@ pub fn recordPass(
         .occluder_thickness = gi.occluder_thickness_meters,
         .debug_cascade_mask = @intFromBool(inputs.debug_cascade_mask),
         .emitter_depth_weight = gi.emitter_depth_weight,
-        .probe_offset = self.probe_grid_pan.offsetPixels(layout.base_probe_spacing),
+        .probe_offset = self.probe_grid_pan.offsetPixels(layout.probeSpacing(0)),
         .downsample_offset = self.probe_grid_pan.downsampleOffsetPixels(),
         .downsample_extent = .{
             self.downsampled.radiance.width * DownsampledScene.texel_pixels,
             self.downsampled.radiance.height * DownsampledScene.texel_pixels,
         },
+        .specular_enabled = @intFromBool(specular_active),
+        .debug_specular_only = @intFromBool(inputs.debug_specular_only),
     };
 
-    // Publish `hdr_image` color attachment writes for compute reads.
+    // Publish `hdr_image` color attachment writes for downsample and Cascade 0 trace reads.
     const hdr_to_read_barriers = [_]vk.ImageMemoryBarrier2{
         makeColorImageBarrier(hdr_image.image, .{
             .source_stage_mask = .{ .color_attachment_output = true },
@@ -1494,39 +1625,7 @@ pub fn recordPass(
         .offset = 0,
         .range = @sizeOf(GIUniforms),
     };
-    self.recordCascades(device, command_buffer, inputs, &uniform_buffer_info);
-
-    // Publish the half-res irradiance and normals for the fragment upsample, and return
-    // `hdr_image` to `.color_attachment_optimal` for additive blending.
-    const half_irradiance = &self.half_resolution.irradiance;
-    const half_normal = &self.half_resolution.normal;
-    const half_publish: resources.ImageBarrierTransition = .{
-        .source_stage_mask = .{ .compute_shader = true },
-        .source_access_mask = .{ .shader_storage_write = true },
-        .target_stage_mask = .{ .fragment_shader = true },
-        .target_access_mask = .{ .shader_sampled_read = true },
-        .old_layout = .general,
-        .new_layout = .shader_read_only_optimal,
-    };
-    const pre_upsample_barriers = [_]vk.ImageMemoryBarrier2{
-        makeColorImageBarrier(half_irradiance.image, half_publish),
-        makeColorImageBarrier(half_normal.image, half_publish),
-        makeColorImageBarrier(hdr_image.image, .{
-            .source_stage_mask = .{ .compute_shader = true },
-            .source_access_mask = .{},
-            .target_stage_mask = .{ .color_attachment_output = true },
-            .target_access_mask = .{
-                .color_attachment_read = true,
-                .color_attachment_write = true,
-            },
-            .old_layout = .shader_read_only_optimal,
-            .new_layout = .color_attachment_optimal,
-        }),
-    };
-    vk_device.cmdPipelineBarrier2(command_buffer, &.{
-        .image_memory_barrier_count = pre_upsample_barriers.len,
-        .p_image_memory_barriers = &pre_upsample_barriers,
-    });
+    self.recordCascades(device, command_buffer, inputs, &uniform_buffer_info, active_cascade_count);
 
     if (inputs.pass_timestamps.query_pool != .null) {
         vk_device.cmdWriteTimestamp2(
@@ -1537,14 +1636,53 @@ pub fn recordPass(
         );
     }
 
-    // --- 4. Full-resolution bilateral upsample & additive diffuse GI HDR composite ---
+    const half_irradiance = &self.half_resolution.irradiance;
+    const half_normal = &self.half_resolution.normal;
+    const half_specular_light = &self.half_resolution.specular_light;
+    const half_specular_dir = &self.half_resolution.specular_dir;
+
+    const half_fragment_publish: resources.ImageBarrierTransition = .{
+        .source_stage_mask = .{ .compute_shader = true },
+        .source_access_mask = .{ .shader_storage_write = true },
+        .target_stage_mask = .{ .fragment_shader = true },
+        .target_access_mask = .{ .shader_sampled_read = true },
+        .old_layout = .general,
+        .new_layout = .shader_read_only_optimal,
+    };
+    const hdr_to_color: resources.ImageBarrierTransition = .{
+        .source_stage_mask = .{ .compute_shader = true },
+        .source_access_mask = .{},
+        .target_stage_mask = .{ .color_attachment_output = true },
+        .target_access_mask = .{
+            .color_attachment_read = true,
+            .color_attachment_write = true,
+        },
+        .old_layout = .shader_read_only_optimal,
+        .new_layout = .color_attachment_optimal,
+    };
+    // The dominant light is read even with specular GI off: the composite re-shades its diffuse
+    // share with the full-resolution normal.
+    const pre_composite_barriers = [_]vk.ImageMemoryBarrier2{
+        makeColorImageBarrier(half_irradiance.image, half_fragment_publish),
+        makeColorImageBarrier(half_normal.image, half_fragment_publish),
+        makeColorImageBarrier(half_specular_light.image, half_fragment_publish),
+        makeColorImageBarrier(half_specular_dir.image, half_fragment_publish),
+        makeColorImageBarrier(hdr_image.image, hdr_to_color),
+    };
+    vk_device.cmdPipelineBarrier2(command_buffer, &.{
+        .image_memory_barrier_count = pre_composite_barriers.len,
+        .p_image_memory_barriers = &pre_composite_barriers,
+    });
+
+    // --- 4. Full-resolution bilateral diffuse + specular GI composite ---
+    const replace_hdr = inputs.debug_irradiance_only or inputs.debug_specular_only;
     const color_attachments = [_]vk.RenderingAttachmentInfo{.{
         .image_view = hdr_image.view,
         .image_layout = .color_attachment_optimal,
         .resolve_mode = .{},
         .resolve_image_view = .null,
         .resolve_image_layout = .undefined,
-        .load_op = if (inputs.debug_irradiance_only) .dont_care else .load,
+        .load_op = if (replace_hdr) .dont_care else .load,
         .store_op = .store,
         .clear_value = .{ .color = .{ .float_32 = .{ 0.0, 0.0, 0.0, 1.0 } } },
     }};
@@ -1565,7 +1703,7 @@ pub fn recordPass(
         .max_depth = 1.0,
     };
     const scissor = vk.Rect2D{ .offset = .{ .x = 0, .y = 0 }, .extent = layout.screen_extent };
-    const upsample_pipeline = if (inputs.debug_irradiance_only)
+    const upsample_pipeline = if (replace_hdr)
         self.pipelines.upsample_replace
     else
         self.pipelines.upsample_additive;
@@ -1576,8 +1714,11 @@ pub fn recordPass(
     const hiz_info = readImageInfo(inputs.hiz_view);
     const normal_roughness_info = readImageInfo(inputs.normal_roughness_view);
     const albedo_ao_info = readImageInfo(inputs.albedo_ao_view);
+    const metallic_info = readImageInfo(inputs.metallic_view);
     const half_irradiance_info = readImageInfo(half_irradiance.view);
     const half_normal_info = readImageInfo(half_normal.view);
+    const half_specular_light_info = readImageInfo(half_specular_light.view);
+    const half_specular_dir_info = readImageInfo(half_specular_dir.view);
     vk_device.cmdPushDescriptorSet(
         command_buffer,
         .graphics,
@@ -1590,6 +1731,9 @@ pub fn recordPass(
             imageDescriptorWrite(3, .sampled_image, &albedo_ao_info),
             imageDescriptorWrite(7, .sampled_image, &half_irradiance_info),
             imageDescriptorWrite(8, .sampled_image, &half_normal_info),
+            imageDescriptorWrite(19, .sampled_image, &metallic_info),
+            imageDescriptorWrite(20, .sampled_image, &half_specular_light_info),
+            imageDescriptorWrite(21, .sampled_image, &half_specular_dir_info),
         },
     );
     vk_device.cmdDraw(command_buffer, fullscreen_triangle_vertex_count, 1, 0, 0);
@@ -1597,15 +1741,16 @@ pub fn recordPass(
 }
 
 /// Stages 0-3: downsamples radiance and depth to half resolution, traces and merges every cascade
-/// top-down into the parity ping-pong atlases (Cascade 0 ends in atlas 0), projects each Cascade 0
-/// probe onto L2 SH, then gathers it into the half-resolution irradiance buffers, leaving them in
-/// `.general`.
+/// top-down through the parity ping-pong atlases (Cascade 0 ends in slot 0), projects each Cascade
+/// 0 probe onto L2 SH, then gathers irradiance and the dominant light into the half-resolution
+/// buffers, leaving them in `.general`.
 fn recordCascades(
     self: *Self,
     device: *const Device,
     command_buffer: vk.CommandBuffer,
     inputs: *const PassInputs,
     uniform_buffer_info: *const vk.DescriptorBufferInfo,
+    active_cascade_count: u32,
 ) void {
     assert(self.pipelines.downsample != .null);
     assert(self.pipelines.trace != .null);
@@ -1613,12 +1758,13 @@ fn recordCascades(
     assert(self.pipelines.gather != .null);
     assert(self.atlas.radiance[0].image != .null);
     assert(self.downsampled.depth.width == self.downsampled.radiance.width);
+    assert(active_cascade_count >= 1);
+    assert(active_cascade_count <= cascade_count_max);
 
     const vk_device = device.vk_device;
     const atlas = &self.atlas;
     const layout = atlas.layout;
     const gi = inputs.gi;
-    const active_cascade_count = layout.cascadeCount(gi.cascade_zero_distance_scale);
     // Above 1600p (high DPI) Cascades 1+ take steps twice as long, so a step covers about as much
     // scene as at 720p. Cascade 0 always marches full resolution pixel by pixel: its samples lie
     // 1-8 px from the probe, where filtered depth error becomes a large angle and surfaces shadow
@@ -1628,11 +1774,10 @@ fn recordCascades(
     assert(std.math.isPowerOfTwo(gi.march_step_pixels_max));
     const step_shift_max = std.math.log2_int(u32, gi.march_step_pixels_max);
     const top_parity: u1 = @intCast((active_cascade_count - 1) % 2);
-    assert(active_cascade_count >= 1);
+    const other_parity: u1 = 1 - top_parity;
 
-    // Prepare the downsampled images and the top cascade's atlas for writes, and the other parity
-    // for sampled reads so the top cascade's (unused) parent bindings stay layout-valid. Contents
-    // are rewritten every frame, so earlier frames' data is discarded.
+    // Prepare the downsampled images and top cascade's parity slot for writes, and the opposite
+    // parity slot for sampled reads so the top cascade's unused parent bindings stay layout-valid.
     const discard_to_write: BarrierStages = .{
         .old_layout = .undefined,
         .new_layout = .general,
@@ -1648,8 +1793,8 @@ fn recordCascades(
         computeImageBarrier(self.downsampled.depth.image, color_level0, discard_to_write),
         computeImageBarrier(atlas.radiance[top_parity].image, color_level0, discard_to_write),
         computeImageBarrier(atlas.mask[top_parity].image, color_level0, discard_to_write),
-        computeImageBarrier(atlas.radiance[1 - top_parity].image, color_level0, discard_to_read),
-        computeImageBarrier(atlas.mask[1 - top_parity].image, color_level0, discard_to_read),
+        computeImageBarrier(atlas.radiance[other_parity].image, color_level0, discard_to_read),
+        computeImageBarrier(atlas.mask[other_parity].image, color_level0, discard_to_read),
     };
     vk_device.cmdPipelineBarrier2(command_buffer, &.{
         .image_memory_barrier_count = pre_trace_barriers.len,
@@ -1680,9 +1825,13 @@ fn recordCascades(
             bufferDescriptorWrite(0, uniform_buffer_info),
             imageDescriptorWrite(1, .sampled_image, &hiz_info),
             imageDescriptorWrite(4, .sampled_image, &hdr_info),
-            imageDescriptorWrite(6, .storage_image, &downsampled_radiance_target),
             imageDescriptorWrite(
-                self.downsampled_depth_format.storage_binding,
+                self.downsampled_formats.radiance_storage_binding,
+                .storage_image,
+                &downsampled_radiance_target,
+            ),
+            imageDescriptorWrite(
+                self.downsampled_formats.depth_storage_binding,
                 .storage_image,
                 &downsampled_depth_target,
             ),
@@ -1703,7 +1852,7 @@ fn recordCascades(
         .p_image_memory_barriers = &downsampled_to_read,
     });
 
-    // --- 1. Top-down cascades: trace each interval, merge the parent over the free bits ---
+    // --- 1. Top-down cascades: trace each interval, merge parent through parity ping-pong ---
     const downsampled_radiance_info = readImageInfo(self.downsampled.radiance.view);
     const downsampled_depth_info = readImageInfo(self.downsampled.depth.view);
     const interval_zero_pixels = layout.intervalZeroPixels(gi.cascade_zero_distance_scale);
@@ -1713,6 +1862,7 @@ fn recordCascades(
         cascade_step -= 1;
         const cascade_index = cascade_step;
         const parity: u1 = @intCast(cascade_index % 2);
+        const parent_parity: u1 = 1 - parity;
         const is_top = cascade_index == active_cascade_count - 1;
         const probe_count = layout.probeCount(cascade_index);
         const parent_probe_count: vk.Extent2D = if (is_top)
@@ -1733,8 +1883,8 @@ fn recordCascades(
         );
         const step_count = std.math.clamp(step_count_exact, 1, march_step_count_max);
 
-        const parent_radiance_info = readImageInfo(atlas.radiance[1 - parity].view);
-        const parent_mask_info = readImageInfo(atlas.mask[1 - parity].view);
+        const parent_radiance_info = readImageInfo(atlas.radiance[parent_parity].view);
+        const parent_mask_info = readImageInfo(atlas.mask[parent_parity].view);
         const target_radiance_info = storageImageInfo(atlas.radiance[parity].view);
         const target_mask_info = storageImageInfo(atlas.mask[parity].view);
         vk_device.cmdPushDescriptorSet(
@@ -1790,33 +1940,42 @@ fn recordCascades(
         vk_device.cmdDispatch(command_buffer, trace_groups_x, trace_groups_y, 1);
 
         if (cascade_index > 0) {
-            // This cascade becomes the next one's parent; the old parent atlas is overwritten.
-            const written = parity;
-            const next = 1 - parity;
+            // Publish this cascade as the next level's parent and discard the previous parent
+            // slot for writes in a single barrier.
             const ping_pong_barriers = [_]vk.ImageMemoryBarrier2{
-                computeImageBarrier(atlas.radiance[written].image, color_level0, publish_write),
-                computeImageBarrier(atlas.mask[written].image, color_level0, publish_write),
-                computeImageBarrier(atlas.radiance[next].image, color_level0, discard_to_write),
-                computeImageBarrier(atlas.mask[next].image, color_level0, discard_to_write),
+                computeImageBarrier(atlas.radiance[parity].image, color_level0, publish_write),
+                computeImageBarrier(atlas.mask[parity].image, color_level0, publish_write),
+                computeImageBarrier(
+                    atlas.radiance[parent_parity].image,
+                    color_level0,
+                    discard_to_write,
+                ),
+                computeImageBarrier(
+                    atlas.mask[parent_parity].image,
+                    color_level0,
+                    discard_to_write,
+                ),
             };
             vk_device.cmdPipelineBarrier2(command_buffer, &.{
                 .image_memory_barrier_count = ping_pong_barriers.len,
                 .p_image_memory_barriers = &ping_pong_barriers,
             });
+        } else {
+            // Publish Cascade 0 (slot 0) and prepare `probe_irradiance` for SH projection in one
+            // combined barrier.
+            assert(parity == 0);
+            const pre_project_barriers = [_]vk.ImageMemoryBarrier2{
+                computeImageBarrier(atlas.radiance[0].image, color_level0, publish_write),
+                computeImageBarrier(atlas.mask[0].image, color_level0, publish_write),
+                computeImageBarrier(atlas.probe_irradiance.image, color_level0, discard_to_write),
+            };
+            vk_device.cmdPipelineBarrier2(command_buffer, &.{
+                .image_memory_barrier_count = pre_project_barriers.len,
+                .p_image_memory_barriers = &pre_project_barriers,
+            });
         }
     }
     assert(cascade_step == 0);
-
-    // Publish Cascade 0 to the SH projection.
-    const pre_project_barriers = [_]vk.ImageMemoryBarrier2{
-        computeImageBarrier(atlas.radiance[0].image, color_level0, publish_write),
-        computeImageBarrier(atlas.mask[0].image, color_level0, publish_write),
-        computeImageBarrier(atlas.probe_irradiance.image, color_level0, discard_to_write),
-    };
-    vk_device.cmdPipelineBarrier2(command_buffer, &.{
-        .image_memory_barrier_count = pre_project_barriers.len,
-        .p_image_memory_barriers = &pre_project_barriers,
-    });
 
     // --- 2. Project every Cascade 0 probe onto L2 spherical harmonics ---
     const radiance_read_info = readImageInfo(atlas.radiance[0].view);
@@ -1845,46 +2004,46 @@ fn recordCascades(
         1,
     );
 
+    if (inputs.pass_timestamps.query_pool != .null) {
+        vk_device.cmdWriteTimestamp2(
+            command_buffer,
+            .{ .all_commands = true },
+            inputs.pass_timestamps.query_pool,
+            inputs.pass_timestamps.after_project_query,
+        );
+    }
+
     // Publish the SH to the gather and prepare this frame's half-res outputs, waiting on
-    // earlier frames' compute and fragment reads of the same images.
+    // earlier frames' fragment reads of the same images.
+    const half_prepare: resources.ImageBarrierTransition = .{
+        .source_stage_mask = .{ .fragment_shader = true },
+        .source_access_mask = .{},
+        .target_stage_mask = .{ .compute_shader = true },
+        .target_access_mask = .{ .shader_storage_write = true },
+        .old_layout = .undefined,
+        .new_layout = .general,
+    };
     const pre_gather_barriers = [_]vk.ImageMemoryBarrier2{
         computeImageBarrier(atlas.probe_irradiance.image, color_level0, publish_write),
-        makeColorImageBarrier(self.half_resolution.irradiance.image, .{
-            .source_stage_mask = .{ .compute_shader = true, .fragment_shader = true },
-            .source_access_mask = .{},
-            .target_stage_mask = .{ .compute_shader = true },
-            .target_access_mask = .{ .shader_storage_write = true },
-            .old_layout = .undefined,
-            .new_layout = .general,
-        }),
-        makeColorImageBarrier(self.half_resolution.normal.image, .{
-            .source_stage_mask = .{ .compute_shader = true, .fragment_shader = true },
-            .source_access_mask = .{},
-            .target_stage_mask = .{ .compute_shader = true },
-            .target_access_mask = .{ .shader_storage_write = true },
-            .old_layout = .undefined,
-            .new_layout = .general,
-        }),
+        makeColorImageBarrier(self.half_resolution.irradiance.image, half_prepare),
+        makeColorImageBarrier(self.half_resolution.normal.image, half_prepare),
+        makeColorImageBarrier(self.half_resolution.specular_light.image, half_prepare),
+        makeColorImageBarrier(self.half_resolution.specular_dir.image, half_prepare),
     };
     vk_device.cmdPipelineBarrier2(command_buffer, &.{
         .image_memory_barrier_count = pre_gather_barriers.len,
         .p_image_memory_barriers = &pre_gather_barriers,
     });
 
-    if (inputs.pass_timestamps.query_pool != .null) {
-        vk_device.cmdWriteTimestamp2(
-            command_buffer,
-            .{ .all_commands = true },
-            inputs.pass_timestamps.query_pool,
-            inputs.pass_timestamps.after_trace_query,
-        );
-    }
-
-    // --- 3. Half-resolution SH gather ---
+    // --- 3. Half-resolution SH gather (+ dominant specular light extraction) ---
     const normal_roughness_info = readImageInfo(inputs.normal_roughness_view);
     const probe_irradiance_read_info = readImageInfo(atlas.probe_irradiance.view);
     const half_irradiance_storage_info = storageImageInfo(self.half_resolution.irradiance.view);
     const half_normal_storage_info = storageImageInfo(self.half_resolution.normal.view);
+    const half_specular_light_storage_info =
+        storageImageInfo(self.half_resolution.specular_light.view);
+    const half_specular_dir_storage_info =
+        storageImageInfo(self.half_resolution.specular_dir.view);
     vk_device.cmdBindPipeline(command_buffer, .compute, self.pipelines.gather);
     vk_device.cmdPushDescriptorSet(
         command_buffer,
@@ -1898,6 +2057,12 @@ fn recordCascades(
             imageDescriptorWrite(6, .storage_image, &half_irradiance_storage_info),
             imageDescriptorWrite(9, .storage_image, &half_normal_storage_info),
             imageDescriptorWrite(17, .sampled_image, &probe_irradiance_read_info),
+            imageDescriptorWrite(22, .storage_image, &half_specular_dir_storage_info),
+            imageDescriptorWrite(
+                self.packed_radiance_format.gather_light_binding,
+                .storage_image,
+                &half_specular_light_storage_info,
+            ),
         },
     );
     const gather_groups_x = @divCeil(self.half_resolution.extent.width, workgroup_size);
@@ -2061,7 +2226,7 @@ test "CascadeLayout limits the direction multiplier by atlas height" {
     try std.testing.expect(!one_x.matchesAllocation(eight_x));
 }
 
-test "CascadeLayout sizes parity atlases for every cascade and caps the cascade count" {
+test "CascadeLayout sizes parity ping-pong atlases and caps the cascade count" {
     const retina: vk.Extent2D = .{ .width = 2324, .height = 1510 };
     const layout = CascadeLayout.compute(retina, testGrid(.medium_8px, 1));
     try std.testing.expectEqual(@as(u32, 8), layout.base_probe_spacing);
@@ -2074,17 +2239,10 @@ test "CascadeLayout sizes parity atlases for every cascade and caps the cascade 
     try std.testing.expectEqual(@as(u32, 3), layout.probeCount(7).height);
 
     for ([_]u1{ 0, 1 }) |parity| {
-        const atlas_extent = layout.atlasMaskExtent(parity);
-        var cascade_index: u32 = parity;
-        while (cascade_index < cascade_count_max) : (cascade_index += 2) {
-            const extent = layout.maskExtent(cascade_index);
-            try std.testing.expect(extent.width <= atlas_extent.width);
-            try std.testing.expect(extent.height <= atlas_extent.height);
-        }
-        try std.testing.expectEqual(
-            atlas_extent.width * latitude_band_count,
-            layout.atlasRadianceExtent(parity).width,
-        );
+        const mask_extent = layout.atlasMaskExtent(parity);
+        const radiance_extent = layout.atlasRadianceExtent(parity);
+        try std.testing.expectEqual(mask_extent.width * latitude_band_count, radiance_extent.width);
+        try std.testing.expectEqual(mask_extent.height, radiance_extent.height);
     }
 
     // Reach `L0 * (2^C - 1)` must cover 70% of the diagonal (~1940 px): 8 px * 255 at C = 8.

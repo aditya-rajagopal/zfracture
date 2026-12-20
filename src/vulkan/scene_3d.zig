@@ -54,11 +54,9 @@ pub const frames_in_flight_max: u32 = 2;
 /// `white_srgb`, `white_unorm`, and `flat_normal_unorm`.
 pub const builtin_texture_count: u32 = 3;
 pub const depth_format: vk.Format = .d32_sfloat;
-// TODO(specular-gi): If metallic specular GI or screen-space reflections are added later,
-// compress world normals to octahedral fp16 `(oct_n.xy, roughness, ao)` and switch target 2 to
-// `(raw_albedo.rgb, metallic)` so metallic F0 survives into screen-space lighting.
 pub const normal_roughness_format: vk.Format = .r16g16b16a16_sfloat;
 pub const albedo_ao_format: vk.Format = .r8g8b8a8_srgb;
+pub const metallic_format: vk.Format = .r8_unorm;
 
 /// Optional GPU timestamp query written after the shadow depth pass so callers can split shadow
 /// and MRT mesh GPU time without changing pass ownership.
@@ -770,6 +768,7 @@ const MeshPipeline = struct {
             opaque_blend_attachment,
             opaque_blend_attachment,
             opaque_blend_attachment,
+            opaque_blend_attachment,
         };
         const color_blend_state = vk.PipelineColorBlendStateCreateInfo{
             .logic_op_enable = .false,
@@ -787,6 +786,7 @@ const MeshPipeline = struct {
             color_format,
             normal_roughness_format,
             albedo_ao_format,
+            metallic_format,
         };
         const rendering_info = vk.PipelineRenderingCreateInfo{
             .view_mask = 0,
@@ -927,6 +927,7 @@ pipeline: MeshPipeline,
 depth_image: GPUImage,
 normal_roughness_image: GPUImage,
 albedo_ao_image: GPUImage,
+metallic_image: GPUImage,
 material_sampler: MaterialSampler,
 white_srgb_slot: u32,
 white_unorm_slot: u32,
@@ -1056,6 +1057,9 @@ pub fn init(
 
     var albedo_ao_image = try createAlbedoAOImage(device, extent);
     errdefer albedo_ao_image.deinit(device);
+
+    var metallic_image = try createMetallicImage(device, extent);
+    errdefer metallic_image.deinit(device);
 
     var material_sampler = try MaterialSampler.init(device);
     errdefer material_sampler.deinit(device);
@@ -1303,6 +1307,7 @@ pub fn init(
     depth_image.logSummary("3D depth buffer");
     normal_roughness_image.logSummary("3D G-Buffer normal/roughness");
     albedo_ao_image.logSummary("3D G-Buffer albedo/AO");
+    metallic_image.logSummary("3D G-Buffer metallic");
     vertex_buffer.logSummary("3D rigid vertex mega-buffer");
     index_buffer.logSummary("3D rigid index mega-buffer");
     skinned_vertex_buffer.logSummary("3D skinned vertex mega-buffer");
@@ -1320,6 +1325,7 @@ pub fn init(
         .depth_image = depth_image,
         .normal_roughness_image = normal_roughness_image,
         .albedo_ao_image = albedo_ao_image,
+        .metallic_image = metallic_image,
         .material_sampler = material_sampler,
         .white_srgb_slot = white_srgb_slot,
         .white_unorm_slot = white_unorm_slot,
@@ -1390,6 +1396,7 @@ pub fn deinit(self: *Self, gpa: std.mem.Allocator, device: *const Device) void {
     assert(self.depth_image.image != .null);
     assert(self.normal_roughness_image.image != .null);
     assert(self.albedo_ao_image.image != .null);
+    assert(self.metallic_image.image != .null);
 
     gpa.free(self.skinned_model_primitive_material_slots);
     gpa.free(self.skinned_instance_visibility);
@@ -1433,6 +1440,7 @@ pub fn deinit(self: *Self, gpa: std.mem.Allocator, device: *const Device) void {
     self.vertex_buffer.deinit(device);
     self.brdf_lut.deinit(device);
     self.material_sampler.deinit(device);
+    self.metallic_image.deinit(device);
     self.albedo_ao_image.deinit(device);
     self.normal_roughness_image.deinit(device);
     self.depth_image.deinit(device);
@@ -1458,18 +1466,24 @@ pub fn onSwapchainRecreated(
     var replacement_normal_roughness = try createNormalRoughnessImage(device, extent);
     errdefer replacement_normal_roughness.deinit(device);
 
-    const replacement_albedo_ao = try createAlbedoAOImage(device, extent);
+    var replacement_albedo_ao = try createAlbedoAOImage(device, extent);
+    errdefer replacement_albedo_ao.deinit(device);
 
+    const replacement_metallic = try createMetallicImage(device, extent);
+
+    self.metallic_image.deinit(device);
     self.albedo_ao_image.deinit(device);
     self.normal_roughness_image.deinit(device);
     self.depth_image.deinit(device);
     self.depth_image = replacement_depth;
     self.normal_roughness_image = replacement_normal_roughness;
     self.albedo_ao_image = replacement_albedo_ao;
+    self.metallic_image = replacement_metallic;
 
     self.depth_image.logSummary("3D depth buffer");
     self.normal_roughness_image.logSummary("3D G-Buffer normal/roughness");
     self.albedo_ao_image.logSummary("3D G-Buffer albedo/AO");
+    self.metallic_image.logSummary("3D G-Buffer metallic");
 }
 
 pub fn beginFrame(
@@ -2516,8 +2530,9 @@ pub fn skinnedModelJointCount(self: *const Self, model: SkinnedModelHandle) u32 
 /// directional depth-only shadow pass via `shadow_map`, and records the 3D MRT HDR Dynamic
 /// Rendering pass (`load_op = .clear`, `store_op = .store` on HDR color, G-Buffer targets, and
 /// depth). Leaves `color_image` in `.color_attachment_optimal`, `depth_image` in
-/// `.depth_stencil_attachment_optimal`, and transitions `normal_roughness_image` and
-/// `albedo_ao_image` to `.shader_read_only_optimal` for `gbuffer_read_stage`.
+/// `.depth_stencil_attachment_optimal`, and transitions `normal_roughness_image`,
+/// `albedo_ao_image`, and `metallic_image` to `.shader_read_only_optimal` for
+/// `gbuffer_read_stage`.
 pub fn recordMeshPass(
     self: *Self,
     device: *const Device,
@@ -2534,7 +2549,8 @@ pub fn recordMeshPass(
     clear_color_linear: [4]f32,
     lighting: Lighting3D,
     shadow: Shadow3D,
-    gi_enabled: bool,
+    gi_diffuse_enabled: bool,
+    gi_specular_enabled: bool,
     commands: *const CommandBuffer3D,
     pass_timestamps: PassTimestamps,
 ) DrawStats3D {
@@ -2552,6 +2568,9 @@ pub fn recordMeshPass(
     assert(self.normal_roughness_image.height == extent.height);
     assert(self.albedo_ao_image.width == extent.width);
     assert(self.albedo_ao_image.height == extent.height);
+    assert(self.metallic_image.width == extent.width);
+    assert(self.metallic_image.height == extent.height);
+    if (gi_specular_enabled) assert(gi_diffuse_enabled);
 
     const frame = &self.frame_buffers[@as(usize, frame_index)];
     const uniform_slice = frame.uniform_buffer.mappedSlice(FrameUniforms, 1);
@@ -2589,7 +2608,8 @@ pub fn recordMeshPass(
         .shadow_edge_fade_fraction = effective_shadow.edge_fade_fraction,
         .shadow_filter_mode = @backingInt(effective_shadow.filter),
         .shadow_enabled = @intFromBool(effective_shadow.enabled),
-        .gi_enabled = @intFromBool(gi_enabled),
+        .gi_enabled = @as(u32, @intFromBool(gi_diffuse_enabled)) |
+            (@as(u32, @intFromBool(gi_specular_enabled)) << 1),
     };
 
     const frame_instances = frame.instance_buffer.mappedSlice(GPUInstance, self.instance_capacity);
@@ -2840,7 +2860,15 @@ pub fn recordMeshPass(
             .new_layout = .color_attachment_optimal,
         }),
         makeColorImageBarrier(self.albedo_ao_image.image, .{
-            .source_stage_mask = gbuffer_read_stage,
+            .source_stage_mask = .{ .fragment_shader = true },
+            .source_access_mask = .{},
+            .target_stage_mask = .{ .color_attachment_output = true },
+            .target_access_mask = .{ .color_attachment_write = true },
+            .old_layout = .undefined,
+            .new_layout = .color_attachment_optimal,
+        }),
+        makeColorImageBarrier(self.metallic_image.image, .{
+            .source_stage_mask = .{ .fragment_shader = true },
             .source_access_mask = .{},
             .target_stage_mask = .{ .color_attachment_output = true },
             .target_access_mask = .{ .color_attachment_write = true },
@@ -2899,6 +2927,16 @@ pub fn recordMeshPass(
             .load_op = .clear,
             .store_op = .store,
             .clear_value = .{ .color = .{ .float_32 = .{ 0.0, 0.0, 0.0, 1.0 } } },
+        },
+        .{
+            .image_view = self.metallic_image.view,
+            .image_layout = .color_attachment_optimal,
+            .resolve_mode = .{},
+            .resolve_image_view = .null,
+            .resolve_image_layout = .undefined,
+            .load_op = .clear,
+            .store_op = .store,
+            .clear_value = .{ .color = .{ .float_32 = .{ 0.0, 0.0, 0.0, 0.0 } } },
         },
     };
     const depth_attachment = vk.RenderingAttachmentInfo{
@@ -3131,7 +3169,15 @@ pub fn recordMeshPass(
         makeColorImageBarrier(self.albedo_ao_image.image, .{
             .source_stage_mask = .{ .color_attachment_output = true },
             .source_access_mask = .{ .color_attachment_write = true },
-            .target_stage_mask = gbuffer_read_stage,
+            .target_stage_mask = .{ .fragment_shader = true },
+            .target_access_mask = .{ .shader_sampled_read = true },
+            .old_layout = .color_attachment_optimal,
+            .new_layout = .shader_read_only_optimal,
+        }),
+        makeColorImageBarrier(self.metallic_image.image, .{
+            .source_stage_mask = .{ .color_attachment_output = true },
+            .source_access_mask = .{ .color_attachment_write = true },
+            .target_stage_mask = .{ .fragment_shader = true },
             .target_access_mask = .{ .shader_sampled_read = true },
             .old_layout = .color_attachment_optimal,
             .new_layout = .shader_read_only_optimal,
@@ -3997,6 +4043,19 @@ fn createAlbedoAOImage(device: *const Device, extent: vk.Extent2D) GPUImage.Init
         .height = extent.height,
         .mip_levels = 1,
         .format = albedo_ao_format,
+        .usage = .{ .color_attachment = true, .sampled = true },
+        .aspect_mask = .{ .color = true },
+    });
+}
+
+fn createMetallicImage(device: *const Device, extent: vk.Extent2D) GPUImage.InitError!GPUImage {
+    assert(extent.width > 0);
+    assert(extent.height > 0);
+    return GPUImage.init(device, .{
+        .width = extent.width,
+        .height = extent.height,
+        .mip_levels = 1,
+        .format = metallic_format,
         .usage = .{ .color_attachment = true, .sampled = true },
         .aspect_mask = .{ .color = true },
     });

@@ -2668,7 +2668,18 @@ fn recordScene3DCommands(
 
     const environment = pipeline_3d.frame_environment.?;
     const hdr_image = &pipeline_3d.post_process.hdr_image;
-    const gi_active = environment.gi.enabled and commands_3d.debug_view.usesGI();
+    const debug_irradiance_only = commands_3d.debug_view == .gi_irradiance or
+        commands_3d.debug_view == .gi_cascade_mask;
+    const debug_specular_only = commands_3d.debug_view == .gi_specular;
+    const gi_active = environment.gi.enabled and
+        commands_3d.debug_view.usesGI() and
+        (!debug_specular_only or environment.gi.specular_enabled);
+    // Mesh shading matches `.lit` in the GI debug views, so they trace the same bounce light;
+    // `recordPass` itself suppresses specular output in the irradiance views.
+    const specular_gi_active = gi_active and environment.gi.specular_enabled;
+    // Cap consecutive compute timestamps between graphics passes at 4 (`2..5` between Mesh and
+    // GI Composite) so Metal's 4-slot `sampleBufferAttachments` limit on KosmicKrisp never drops
+    // a query.
     const offscreen_query_count: u32 = if (gi_active) 8 else 5;
     const present_first_query: u32 = offscreen_query_count;
     const present_query_count: u32 = 2;
@@ -2709,6 +2720,7 @@ fn recordScene3DCommands(
         environment.lighting,
         environment.shadow,
         gi_active,
+        specular_gi_active,
         commands_3d,
         .{
             .query_pool = timestamp_query_pool,
@@ -2734,16 +2746,17 @@ fn recordScene3DCommands(
             .hiz_view = pipeline_3d.hiz.chain.image.view,
             .normal_roughness_view = pipeline_3d.scene.normal_roughness_image.view,
             .albedo_ao_view = pipeline_3d.scene.albedo_ao_image.view,
+            .metallic_view = pipeline_3d.scene.metallic_image.view,
             .frame_index = frame_index,
             .view = commands_3d.view,
             .lighting = environment.lighting,
             .gi = environment.gi,
-            .debug_irradiance_only = commands_3d.debug_view == .gi_irradiance or
-                commands_3d.debug_view == .gi_cascade_mask,
+            .debug_irradiance_only = debug_irradiance_only,
             .debug_cascade_mask = commands_3d.debug_view == .gi_cascade_mask,
+            .debug_specular_only = debug_specular_only,
             .pass_timestamps = .{
                 .query_pool = timestamp_query_pool,
-                .after_trace_query = 4,
+                .after_project_query = 4,
                 .after_gather_query = 5,
             },
         });
@@ -2823,7 +2836,7 @@ fn recordScene3DCommands(
             .projection = commands_3d.view.projection,
             .clip_near = commands_3d.view.clip_near,
             .clip_far = commands_3d.view.clip_far,
-            .gi_active = gi_active,
+            .gi_active = if (debug_specular_only) specular_gi_active else gi_active,
             .hiz_view = pipeline_3d.hiz.chain.image.view,
             .hiz_mip_count = pipeline_3d.hiz.chain.mip_count,
             .normal_roughness_view = pipeline_3d.scene.normal_roughness_image.view,
@@ -2886,7 +2899,7 @@ const FrameSync = struct {
     quad_buffer: HostBuffer,
 
     const count_max: u32 = 2;
-    const timestamp_query_count_max: u32 = 10;
+    const timestamp_query_count_max: u32 = 12;
 
     const TimestampMode = enum {
         none,

@@ -13,7 +13,7 @@ struct ToneMapPushConstants {
     float bloom_intensity; // 0.0 skips sampling bloom_texture.
     // Matches `Renderer.DebugView`: 0 = lit, 1..3 = mesh bypass, 4 = G-Buf norm|rough,
     // 5 = G-Buf albedo|AO, 6 = Hi-Z min depth, 7 = Hi-Z max depth, 8 = GI irradiance,
-    // 9 = GI Cascade 0 mask.
+    // 9 = GI Cascade 0 mask, 10 = GI specular.
     uint debug_view;
     uint hiz_mip;
     float clip_near;
@@ -198,14 +198,17 @@ float4 fragmentMain(VertexOutput input) : SV_Target {
         return debugHiZDepth(input.uv, true);
     }
 
-    if ((push.debug_view == 8 || push.debug_view == 9) && push.gi_active == 0) {
+    if ((push.debug_view == 8 || push.debug_view == 9 || push.debug_view == 10) &&
+        push.gi_active == 0)
+    {
         return float4(0.25, 0.25, 0.25, 1.0);
     }
 
     // View 9 (GI C0 mask) writes raw occlusion fractions and returns below without tone mapping.
+    // Views 8 and 10 (GI irradiance and GI specular) flow through AgX like lit HDR.
     // Bilinear: exact at `render_scale = 1` (every UV is a texel centre), a soft upscale below.
     float3 hdr = hdr_texture.SampleLevel(linear_sampler, input.uv, 0.0).rgb;
-    if (push.debug_view != 0 && push.debug_view != 8) {
+    if (push.debug_view != 0 && push.debug_view != 8 && push.debug_view != 10) {
         return float4(hdr, 1.0);
     }
     if (push.bloom_intensity > 0.0) {

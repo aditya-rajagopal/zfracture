@@ -52,7 +52,9 @@ struct FrameUniforms {
     float shadow_edge_fade_fraction;
     uint shadow_filter_mode; // 0 = 2x2 PCF, 1 = 3x3 PCF, 2 = 5x5 tent, 3 = 7x7 tent.
     uint shadow_enabled;
-    uint gi_enabled; // When non-zero, omit hemispheric diffuse (replaced by Radiance Cascades).
+    // Bit 0: diffuse GI replaces hemispheric diffuse; bit 1: specular GI replaces hemispheric
+    // specular. Both bits are zero when GI is disabled.
+    uint gi_enabled;
 };
 
 [[vk::binding(0, 0)]]
@@ -407,20 +409,57 @@ VertexOutput vertexMainSkinned(
     );
 }
 
-// TODO(specular-gi): If metallic specular GI or screen-space reflections are added later,
-// compress world normals to octahedral fp16 `(oct_n.xy, roughness, ao)` and switch target 2 to
-// `(raw_albedo.rgb, metallic)` so metallic F0 survives into screen-space lighting.
+// Linear HDR plus a 3-target G-buffer, from which the GI composite rebuilds F0 and the energy
+// split: world normal + roughness, raw albedo + AO, metallic.
 struct FragmentOutput {
     float4 hdr : SV_Target0;
     float4 normal_roughness : SV_Target1;
     float4 albedo_ao : SV_Target2;
+    float metallic : SV_Target3;
 };
+
+// Specular anti-aliasing (Kaplanyan & Hoffman 2016, Tokuyoshi & Kaplanyan 2019; Filament's
+// defaults). When one pixel covers many normal-map bumps, a GGX lobe narrower than that spread
+// turns into isolated single-pixel glints that reshuffle whenever a light or the camera moves.
+// Widening `alpha^2` by the normal variance under the pixel turns them into a stable sheen.
+// - Geometric term: screen-space derivatives of the shaded normal.
+// - Toksvig term: linearly blitted normal-map mips average diverging normals into shorter vectors,
+//   so `(1 - |n|) / |n|` is the variance the mip already hid. A small dead zone ignores 8-bit
+//   quantization so smooth materials keep their mirror finish.
+// Largest sun highlight the mesh pass writes: well inside fp16's 65504, leaving headroom for the
+// GI composite added on top.
+static const float specular_highlight_max = 16384.0;
+
+static const float specular_aa_variance_scale = 0.15;
+static const float specular_aa_kernel_max = 0.2;
+static const float specular_aa_toksvig_dead_zone = 0.02;
+
+float filterSpecularRoughness(
+    float roughness,
+    float3 shaded_normal,
+    float normal_map_length,
+    float normal_scale
+) {
+    float3 normal_dx = ddx(shaded_normal);
+    float3 normal_dy = ddy(shaded_normal);
+    float geometric_variance =
+        specular_aa_variance_scale * (dot(normal_dx, normal_dx) + dot(normal_dy, normal_dy));
+    float shortening = max(1.0 - normal_map_length - specular_aa_toksvig_dead_zone, 0.0);
+    // `normal_scale` scales the tangent-plane slope, so it scales the slope variance squared.
+    float toksvig_variance =
+        (shortening / max(normal_map_length, 1e-4)) * (normal_scale * normal_scale);
+    float kernel = min(2.0 * (geometric_variance + toksvig_variance), specular_aa_kernel_max);
+    float alpha = roughness * roughness;
+    float filtered_alpha_sq = saturate(alpha * alpha + kernel);
+    return sqrt(sqrt(filtered_alpha_sq));
+}
 
 FragmentOutput makeDebugOutput(float4 color) {
     FragmentOutput output;
     output.hdr = color;
     output.normal_roughness = float4(0.0, 0.0, 0.0, 0.0);
     output.albedo_ao = float4(0.0, 0.0, 0.0, 1.0);
+    output.metallic = 0.0;
     return output;
 }
 
@@ -443,7 +482,10 @@ FragmentOutput fragmentMain(VertexOutput input) {
     float3 orthogonal_tangent = input.world_tangent.xyz -
         geometric_normal * dot(geometric_normal, input.world_tangent.xyz);
     float tangent_length_sq = dot(orthogonal_tangent, orthogonal_tangent);
+    // Specular AA widens roughness by the normal map's hidden variance only where it is applied.
+    float applied_normal_scale = 0.0;
     if (normal_scale != 0.0 && tangent_length_sq > 1e-12) {
+        applied_normal_scale = normal_scale;
         float3 tangent = orthogonal_tangent * rsqrt(tangent_length_sq);
         // Use only the sign of `w`: interpolating mixed +/-1 across a triangle would otherwise
         // shrink the bitangent toward zero.
@@ -509,7 +551,13 @@ FragmentOutput fragmentMain(VertexOutput input) {
         NonUniformResourceIndex(material.emissive_texture_index)
     ].Sample(material_sampler, input.uv).rgb;
     float3 albedo = material.base_color.rgb * base_color_sample.rgb;
-    float roughness = clamp(material.roughness * orm_sample.g, 0.04, 1.0);
+    // Derivatives stay valid here: every earlier `return` depends only on uniform `debug_view`.
+    float roughness = filterSpecularRoughness(
+        clamp(material.roughness * orm_sample.g, 0.04, 1.0),
+        normal,
+        length(map_sample),
+        applied_normal_scale
+    );
     float metallic = saturate(material.metallic * orm_sample.b);
     float occlusion = lerp(1.0, orm_sample.r, material.occlusion_strength);
 
@@ -546,44 +594,60 @@ FragmentOutput fragmentMain(VertexOutput input) {
             geo_n_dot_l
         );
         // Shadows attenuate direct sunlight only, not ambient or emissive.
-        direct = (diffuse + specular) * frame.light_color * n_dot_l * shadow_sample.visibility;
+        float3 light_scale = frame.light_color * n_dot_l * shadow_sample.visibility;
+        // A metal at roughness 0.04 facing the mirror angle peaks near `D = 1.2e5`: cap the
+        // highlight (hue-preserving) so fp16 `hdr_image` never holds inf, which AgX and bloom
+        // turn into NaN pixels. Tone mapping saturates far below the cap.
+        float3 specular_radiance = specular * light_scale;
+        float specular_peak =
+            max(specular_radiance.r, max(specular_radiance.g, specular_radiance.b));
+        if (specular_peak > specular_highlight_max) {
+            specular_radiance *= specular_highlight_max / specular_peak;
+        }
+        direct = diffuse * light_scale + specular_radiance;
     }
 
-    // Split hemispheric ambient into diffuse + reflection-vector specular using the precomputed
-    // Split-Sum GGX BRDF LUT with Fdez-Aguera (2019) multi-scattering energy conservation.
-    float2 brdf = brdf_lut.SampleLevel(brdf_lut_sampler, float2(n_dot_v, roughness), 0.0).rg;
-    float3 single_scatter_fresnel = f0 * brdf.x + brdf.y;
-    float single_scatter_energy = brdf.x + brdf.y;
-    float multi_scatter_energy = max(1.0 - single_scatter_energy, 0.0);
-    float3 average_fresnel = f0 + (1.0 - f0) * (1.0 / 21.0);
-    float3 multi_scatter_fresnel =
-        multi_scatter_energy * single_scatter_fresnel * average_fresnel /
-        max(1.0 - multi_scatter_energy * average_fresnel, 1e-4);
-    float3 indirect_specular_weight = single_scatter_fresnel + multi_scatter_fresnel;
-    float3 indirect_diffuse_albedo =
-        albedo * (1.0 - metallic) * saturate(1.0 - indirect_specular_weight);
-
-    float3 hemi_normal = hemisphereColor(normal);
-    // When Radiance Cascades GI is active, diffuse indirect lighting (including sky misses) is
-    // composited by the GI pass so sky illumination is never double-counted.
-    float3 indirect_diffuse = (frame.gi_enabled != 0)
-        ? float3(0.0, 0.0, 0.0)
-        : (indirect_diffuse_albedo * hemi_normal);
-    float3 reflection_dir = reflect(-view_dir, normal);
-    float3 env_specular = lerp(hemisphereColor(reflection_dir), hemi_normal, roughness);
-    float3 indirect_specular = indirect_specular_weight * env_specular;
-    // Ambient occlusion attenuates indirect ambient only, never direct light or self-emission.
-    float3 indirect = (indirect_diffuse + indirect_specular) * occlusion;
+    bool diffuse_gi_active = (frame.gi_enabled & 1u) != 0u;
+    bool specular_gi_active = (frame.gi_enabled & 2u) != 0u;
+    // Hemispheric ambient for whichever indirect lobes GI does not replace, so the sky is never
+    // counted twice.
+    float3 indirect = float3(0.0, 0.0, 0.0);
+    if (!diffuse_gi_active || !specular_gi_active) {
+        // Split-sum BRDF LUT with Fdez-Aguera (2019) multi-scattering energy conservation.
+        float2 brdf = brdf_lut.SampleLevel(brdf_lut_sampler, float2(n_dot_v, roughness), 0.0).rg;
+        float3 single_scatter_fresnel = f0 * brdf.x + brdf.y;
+        float single_scatter_energy = brdf.x + brdf.y;
+        float multi_scatter_energy = max(1.0 - single_scatter_energy, 0.0);
+        float3 average_fresnel = f0 + (1.0 - f0) * (1.0 / 21.0);
+        float3 multi_scatter_fresnel =
+            multi_scatter_energy * single_scatter_fresnel * average_fresnel /
+            max(1.0 - multi_scatter_energy * average_fresnel, 1e-4);
+        float3 indirect_specular_weight = single_scatter_fresnel + multi_scatter_fresnel;
+        float3 hemi_normal = hemisphereColor(normal);
+        if (!diffuse_gi_active) {
+            float3 indirect_diffuse_albedo =
+                albedo * (1.0 - metallic) * saturate(1.0 - indirect_specular_weight);
+            indirect += indirect_diffuse_albedo * hemi_normal;
+        }
+        if (!specular_gi_active) {
+            float3 reflection_dir = reflect(-view_dir, normal);
+            float3 env_specular = lerp(hemisphereColor(reflection_dir), hemi_normal, roughness);
+            indirect += indirect_specular_weight * env_specular;
+        }
+        // Ambient occlusion attenuates indirect ambient only, never direct light or self-emission.
+        indirect *= occlusion;
+    }
     float3 emissive = material.emissive_factor * emissive_sample;
 
     // Output scene-referred linear HDR radiance into `r16g16b16a16_sfloat` for post-processing,
-    // alongside world-space `(normal.xyz, roughness)` and `(indirect_diffuse_albedo.rgb, ao)`.
+    // alongside world-space `(normal.xyz, roughness)`, raw `(albedo.rgb, ao)`, and `metallic`.
     FragmentOutput output;
     output.hdr = float4(
         direct + indirect + emissive,
         material.base_color.a * base_color_sample.a
     );
     output.normal_roughness = float4(normal, roughness);
-    output.albedo_ao = float4(indirect_diffuse_albedo, occlusion);
+    output.albedo_ao = float4(albedo, occlusion);
+    output.metallic = metallic;
     return output;
 }

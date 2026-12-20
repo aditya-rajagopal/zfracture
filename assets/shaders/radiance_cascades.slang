@@ -1,20 +1,17 @@
-// Screen-plane radiance cascades with 128-bit latitude occlusion masks: screen-space diffuse
-// global illumination for a top-down ARPG camera (`docs/gi_screen_plane_cascades.md`).
+// Screen-plane radiance cascades with 128-bit latitude occlusion masks: screen-space diffuse and
+// glossy specular global illumination for a top-down ARPG camera
 //
-// Pipeline stages:
-// 0. `downsampleSceneMain`: averages `hdr_image` and luminance-weighted inverse Hi-Z depth
-//    `(sum w/z, sum w)` over 2x2 blocks into the half-resolution images Cascades 1+ march.
-// 1. `traceCascadeMain`: top-down, one thread per (probe, longitude) marches its screen direction
-//    over the cascade's interval, records a 128-bit latitude occlusion mask plus 4 horizon-aligned
-//    band radiances, then merges the 2x2 parent probes' 2 longitudes.
-// 2. `projectProbeMain`: projects each Cascade 0 probe's radiance (longitude x band x
-//    quarter-band) onto L2 spherical harmonics once per probe.
-// 3. `gatherMain` (half-res): evaluates the nearest probes' SH irradiance at the pixel normal.
-//    No temporal history, so moving lights leave no trails.
-// 4. `upsampleVertexMain` / `upsampleFragmentMain` (full-res graphics): 4-tap depth+normal
-//    bilateral upsample composited via hardware `ONE, ONE` additive blending (or opaque replace
-//    for the irradiance debug views) so `hdr_image` stays attachment-only and keeps lossless
-//    compression.
+// 0. `downsampleSceneMain`: 2x2 averages of `hdr_image` and weighted inverse depth, marched by
+//    Cascades 1+.
+// 1. `traceCascadeMain`: one thread per (probe, longitude) marches its screen direction over the
+//    cascade's interval into a latitude occlusion mask plus 4 band radiances, then merges the
+//    parent cascade over the bits it left free. Cascades run top-down.
+// 2. `projectProbeMain`: projects each Cascade 0 probe onto L2 spherical harmonics.
+// 3. `gatherMain` (half-res): blends probe SH into diffuse irradiance and extracts the dominant
+//    light (colour, direction, lobe concentration).
+// 4. `upsampleFragmentMain` (full-res): bilateral upsample, additively blended onto `hdr_image`.
+//    Shades the dominant light with the full-resolution normal and roughness (diffuse and GGX)
+//    and the remaining ambient with split-sum specular.
 
 struct GIUniforms {
     column_major float4x4 view_matrix;
@@ -40,6 +37,8 @@ struct GIUniforms {
     // `downsample_extent` is twice their size (see `downsampledUV`).
     int2 downsample_offset;
     uint2 downsample_extent;
+    uint specular_enabled;
+    uint debug_specular_only;
 };
 
 struct CascadePushConstants {
@@ -62,13 +61,12 @@ struct CascadePushConstants {
     int2 parent_probe_offset;
 };
 
-// Separate push-descriptor layouts prevent sampled/storage layout aliasing on the atlases and
-// downsampled images:
-// - `downsampleSceneMain` (compute):   {0, 1, 4, 6, 15} (`...WideMain`: 18, not 15)
+// Separate push-descriptor layouts prevent sampled/storage layout aliasing:
+// - `downsampleSceneMain` (compute):   {0, 1, 4, 23, 15} (`...WideMain`: {0, 1, 4, 6, 18})
 // - `traceCascadeMain` (compute):      {0, 1, 4, 5, 6, 10, 11, 12, 13, 14}
 // - `projectProbeMain` (compute):      {0, 2, 5, 12, 16}
-// - `gatherMain` (compute):            {0, 1, 2, 6, 9, 17}
-// - `upsampleFragmentMain` (graphics): {0, 1, 2, 3, 7, 8} -> writes `SV_Target0` (`hdr_image`)
+// - `gatherMain` (compute):            {0, 1, 2, 6, 9, 17, 22, 23} (`...WideMain`: 24)
+// - `upsampleFragmentMain` (graphics): {0, 1, 2, 3, 7, 8, 19, 20, 21} -> `hdr_image`
 [[vk::binding(0, 0)]]
 ConstantBuffer<GIUniforms> gi;
 
@@ -141,6 +139,35 @@ RWTexture2D<float4> probe_irradiance_storage;
 [[vk::binding(17, 0)]]
 Texture2D<float4> probe_irradiance_texture;
 
+[[vk::binding(19, 0)]]
+Texture2D<float> metallic_texture;
+
+// Half-resolution dominant directional bounce/emitter irradiance (`I_dir`, RGB) extracted from
+// the blended probe L0/L1 SH inside `gatherMain` for full-resolution normal-mapped GGX specular.
+[[vk::binding(20, 0)]]
+Texture2D<float4> half_specular_light_texture;
+
+// Half-resolution dominant incoming light vector (`light_dir * directionality` in `rgba8_snorm`).
+[[vk::binding(21, 0)]]
+Texture2D<float4> half_specular_dir_texture;
+
+[[vk::binding(22, 0)]]
+[[vk::image_format("rgba8_snorm")]]
+RWTexture2D<float4> half_specular_dir_storage;
+
+// Packed 32-bit `r11g11b10f` storage target shared by `downsampleSceneMain` (`downsampled`
+// radiance) and `gatherMain` (`half_specular_light`), halving VRAM and bandwidth wherever the
+// device supports `b10g11r11_ufloat_pack32` storage writes.
+[[vk::binding(23, 0)]]
+[[vk::image_format("r11f_g11f_b10f")]]
+RWTexture2D<float3> target_rgb_storage;
+
+// Wide `rgba16f` fallback for `half_specular_light` in `gatherWideMain` when `r11g11b10f` storage
+// writes are unavailable (binding 6 is occupied by `half_irradiance`).
+[[vk::binding(24, 0)]]
+[[vk::image_format("rgba16f")]]
+RWTexture2D<float4> half_specular_light_storage_wide;
+
 // Sentinel stored as the depth of sky probes (atlas and SH `.a`) and sky half-res irradiance
 // texels: within fp16 finite range, and below any real linear depth for both perspective and
 // signed-near orthographic cameras (`clip_near <= 0`, so real depths can be negative).
@@ -201,8 +228,7 @@ struct HalfResSurface {
     float3 normal;
 };
 
-// Resolves a half-resolution irradiance texel to a representative full-resolution surface pixel
-// inside its 2x2 quad, falling back to non-sky neighbors so silhouettes keep valid coverage.
+// The first non-sky full-resolution pixel of a half-resolution texel's 2x2 quad, with its normal.
 HalfResSurface resolveHalfResSurface(int2 half_pixel) {
     int2 base = half_pixel * 2;
     int2 max_pixel = int2(gi.screen_extent) - 1;
@@ -218,11 +244,11 @@ HalfResSurface resolveHalfResSurface(int2 half_pixel) {
     [unroll]
     for (int index = 0; index < 4; ++index) {
         int2 candidate = min(base + offsets[index], max_pixel);
-        float3 candidate_normal = normal_roughness_texture.Load(int3(candidate, 0)).xyz;
-        if (dot(candidate_normal, candidate_normal) >= 1e-4) {
+        float4 candidate_nr = normal_roughness_texture.Load(int3(candidate, 0));
+        if (dot(candidate_nr.xyz, candidate_nr.xyz) >= 1e-4) {
             HalfResSurface result;
             result.full_pixel = candidate;
-            result.normal = candidate_normal;
+            result.normal = candidate_nr.xyz;
             return result;
         }
     }
@@ -296,21 +322,21 @@ UpsampleVertexOutput upsampleVertexMain(uint vertex_id : SV_VertexID) {
     return output;
 }
 
-// Full-resolution 4-tap bilateral upsample of the half-resolution irradiance buffer, composited
-// onto `hdr_image` via hardware additive blending (or opaque replace when
-// `debug_irradiance_only != 0`).
+// Full-resolution 4-tap bilateral diffuse + specular GI composite, additively blended onto
+// `hdr_image` (opaque replace for the debug views).
 [shader("fragment")]
 float4 upsampleFragmentMain(UpsampleVertexOutput input) : SV_Target {
     int2 pixel_coord = int2(input.position.xy);
-    float3 pixel_normal = normal_roughness_texture.Load(int3(pixel_coord, 0)).xyz;
+    float4 nr = normal_roughness_texture.Load(int3(pixel_coord, 0));
+    float3 pixel_normal = nr.xyz;
+    bool replace_output = (gi.debug_irradiance_only != 0u) || (gi.debug_specular_only != 0u);
     if (dot(pixel_normal, pixel_normal) < 1e-4) {
-        return (gi.debug_irradiance_only != 0u)
-            ? float4(0.0, 0.0, 0.0, 1.0)
-            : float4(0.0, 0.0, 0.0, 0.0);
+        return replace_output ? float4(0.0, 0.0, 0.0, 1.0) : float4(0.0, 0.0, 0.0, 0.0);
     }
     pixel_normal = normalize(pixel_normal);
+    float roughness = clamp(nr.w, 0.04, 1.0);
     float pixel_z = hiz_texture.Load(int3(pixel_coord, 0)).x;
-    float4 albedo_ao = albedo_ao_texture.Load(int3(pixel_coord, 0));
+    bool specular_active = gi.specular_enabled != 0u;
 
     // Half-res texel `h` samples full-res pixel `2 * h`, so `pixel_coord * 0.5` aligns exact
     // centers on even pixels and blends 50/50 on odd pixels without a half-pixel offset.
@@ -319,10 +345,21 @@ float4 upsampleFragmentMain(UpsampleVertexOutput input) : SV_Target {
     float2 frac = half_coord - float2(base_half);
     int2 max_half = int2(gi.half_extent) - 1;
 
-    float3 weighted_sum = float3(0.0, 0.0, 0.0);
-    float weight_total = 0.0;
-    float3 unweighted_sum = float3(0.0, 0.0, 0.0);
-    float valid_count = 0.0;
+    float3 diff_weighted_sum = float3(0.0, 0.0, 0.0);
+    float3 irrad_normal_sum = float3(0.0, 0.0, 0.0);
+    float diff_weight_total = 0.0;
+
+    float3 dom_light_weighted_sum = float3(0.0, 0.0, 0.0);
+    float4 dom_dir_weighted_sum = float4(0.0, 0.0, 0.0, 0.0);
+    float spec_weight_total = 0.0;
+
+    float3 best_diff_irrad = float3(0.0, 0.0, 0.0);
+    float3 best_irrad_normal = pixel_normal;
+    float best_diff_geom = -1.0;
+
+    float3 best_dom_light = float3(0.0, 0.0, 0.0);
+    float4 best_dom_dir = float4(0.0, 0.0, 0.0, 0.0);
+    float best_spec_geom = -1.0;
 
     [unroll]
     for (int offset_y = 0; offset_y < 2; ++offset_y) {
@@ -334,41 +371,203 @@ float4 upsampleFragmentMain(UpsampleVertexOutput input) : SV_Target {
                 continue;
             }
 
-            float3 sample_normal_raw =
-                half_normal_texture.Load(int3(sample_half, 0)).xyz;
-            float normal_dot = (dot(sample_normal_raw, sample_normal_raw) >= 1e-4)
-                ? max(dot(normalize(sample_normal_raw), pixel_normal), 0.0)
-                : 0.0;
-            float normal_weight = normal_dot * normal_dot;
-            normal_weight *= normal_weight;
+            float3 sample_normal = half_normal_texture.Load(int3(sample_half, 0)).xyz;
+            float normal_dot = max(dot(sample_normal, pixel_normal), 0.0);
             float depth_weight = depthBilateralWeight(pixel_z, sample_irradiance.a, 0.12, 0.02);
             float bilinear_weight =
                 ((offset_x == 0) ? (1.0 - frac.x) : frac.x) *
                 ((offset_y == 0) ? (1.0 - frac.y) : frac.y);
-            float weight = bilinear_weight * depth_weight * normal_weight;
 
-            weighted_sum += sample_irradiance.rgb * weight;
-            weight_total += weight;
-            unweighted_sum += sample_irradiance.rgb;
-            valid_count += 1.0;
+            // Irradiance was evaluated with the half-res normal: a sharp `dot^4` keeps bumps.
+            float diff_normal_weight = normal_dot * normal_dot;
+            diff_normal_weight *= diff_normal_weight;
+            float diff_geom = depth_weight * diff_normal_weight;
+            float diff_weight = bilinear_weight * diff_geom;
+            diff_weighted_sum += sample_irradiance.rgb * diff_weight;
+            irrad_normal_sum += sample_normal * diff_weight;
+            diff_weight_total += diff_weight;
+            if (diff_geom > best_diff_geom) {
+                best_diff_geom = diff_geom;
+                best_diff_irrad = sample_irradiance.rgb;
+                best_irrad_normal = sample_normal;
+            }
+
+            // The dominant light does not depend on the normal (it is shaded with
+            // `pixel_normal` below), so only stop at wall/floor corners, not across bumps.
+            float spec_normal_weight = smoothstep(0.20, 0.70, normal_dot);
+            float spec_geom = depth_weight * spec_normal_weight;
+            float spec_weight = bilinear_weight * spec_geom;
+            float3 sample_dom_light = half_specular_light_texture.Load(int3(sample_half, 0)).rgb;
+            // `.xyz` = light_dir * directionality, `.w` = lobe concentration.
+            float4 sample_dom_dir = half_specular_dir_texture.Load(int3(sample_half, 0));
+            dom_light_weighted_sum += sample_dom_light * spec_weight;
+            dom_dir_weighted_sum += sample_dom_dir * spec_weight;
+            spec_weight_total += spec_weight;
+            if (spec_geom > best_spec_geom) {
+                best_spec_geom = spec_geom;
+                best_dom_light = sample_dom_light;
+                best_dom_dir = sample_dom_dir;
+            }
         }
     }
 
-    float3 irradiance = float3(0.0, 0.0, 0.0);
-    if (weight_total > 1e-4) {
-        irradiance = weighted_sum / weight_total;
-    } else if (valid_count > 0.0) {
-        irradiance = unweighted_sum / valid_count;
+    float3 irradiance;
+    float3 irrad_normal = pixel_normal;
+    if (diff_weight_total > 1e-4) {
+        float inv_weight = 1.0 / diff_weight_total;
+        irradiance = diff_weighted_sum * inv_weight;
+        float normal_len_sq = dot(irrad_normal_sum, irrad_normal_sum);
+        if (normal_len_sq > 1e-8) {
+            irrad_normal = irrad_normal_sum * rsqrt(normal_len_sq);
+        }
+    } else if (best_diff_geom >= 0.0) {
+        irradiance = best_diff_irrad;
+        float normal_len_sq = dot(best_irrad_normal, best_irrad_normal);
+        if (normal_len_sq > 1e-8) {
+            irrad_normal = best_irrad_normal * rsqrt(normal_len_sq);
+        }
     } else {
         irradiance = hemisphereColor(pixel_normal);
+    }
+
+    float3 dom_light_color = float3(0.0, 0.0, 0.0);
+    float4 dom_light_dir_and_concentration = float4(0.0, 0.0, 0.0, 0.0);
+    if (spec_weight_total > 1e-4) {
+        float inv_spec_weight = 1.0 / spec_weight_total;
+        dom_light_color = dom_light_weighted_sum * inv_spec_weight;
+        dom_light_dir_and_concentration = dom_dir_weighted_sum * inv_spec_weight;
+    } else if (best_spec_geom >= 0.0) {
+        dom_light_color = best_dom_light;
+        dom_light_dir_and_concentration = best_dom_dir;
+    }
+    float3 dom_light_vec = dom_light_dir_and_concentration.xyz;
+    float lobe_concentration = saturate(dom_light_dir_and_concentration.w);
+
+    // Half-res irradiance shaded the dominant light with one normal per 2x2 quad, so bump
+    // shading was subsampled and reshuffled as lights moved. Re-shade that share with
+    // `pixel_normal`, as a difference so flat surfaces are unchanged.
+    float3 residual_ambient = irradiance;
+    float3 light_dir = float3(0.0, 0.0, 0.0);
+    float directionality = length(dom_light_vec);
+    if (directionality > 1e-4) {
+        light_dir = dom_light_vec / directionality;
+        float irrad_n_dot_l = max(dot(irrad_normal, light_dir), 0.0);
+        float pixel_n_dot_l = max(dot(pixel_normal, light_dir), 0.0);
+        residual_ambient = max(irradiance - dom_light_color * (irrad_n_dot_l / pi), 0.0);
+        irradiance =
+            max(irradiance + dom_light_color * ((pixel_n_dot_l - irrad_n_dot_l) / pi), 0.0);
     }
 
     if (gi.debug_irradiance_only != 0u) {
         return float4(irradiance, 1.0);
     }
 
-    float3 gi_diffuse = albedo_ao.rgb * albedo_ao.a * irradiance * gi.gi_intensity;
-    return float4(gi_diffuse, 0.0);
+    // Fdez-Aguera multi-scattering split: metals get no diffuse bounce, both lobes conserve
+    // energy.
+    float4 albedo_ao = albedo_ao_texture.Load(int3(pixel_coord, 0));
+    float metallic = saturate(metallic_texture.Load(int3(pixel_coord, 0)));
+    float2 pixel_uv = (float2(pixel_coord) + 0.5) / float2(gi.screen_extent);
+    float3 pixel_view = reconstructViewPosition(pixel_uv, pixel_z);
+    float3 view_dir_view = viewAxisAt(pixel_view);
+    // `inverse_view_matrix` is a rigid orthonormal rotation, so `view_dir_world` is unit length.
+    float3 view_dir_world = mul(gi.inverse_view_matrix, float4(view_dir_view, 0.0)).xyz;
+    float n_dot_v = max(dot(pixel_normal, view_dir_world), 1e-4);
+
+    float3 f0 = lerp(float3(0.04, 0.04, 0.04), albedo_ao.rgb, metallic);
+    float3 indirect_specular_weight = computeIndirectSpecularWeight(f0, n_dot_v, roughness);
+
+    float3 gi_specular = float3(0.0, 0.0, 0.0);
+    if (specular_active) {
+        // GGX for the dominant light plus split-sum specular for `residual_ambient`, which
+        // excludes the dominant light's share so an emitter is not also reflected as a blur.
+        float3 spec_dominant = float3(0.0, 0.0, 0.0);
+        if (directionality > 1e-4) {
+            float n_dot_l = max(dot(pixel_normal, light_dir), 0.0);
+            float3 half_sum = light_dir + view_dir_world;
+            float half_len_sq = dot(half_sum, half_sum);
+            if (n_dot_l > 1e-4 && half_len_sq > 1e-8) {
+                float3 half_vec = half_sum * rsqrt(half_len_sq);
+                float n_dot_h = max(dot(pixel_normal, half_vec), 0.0);
+                float h_dot_v = max(dot(half_vec, view_dir_world), 0.0);
+
+                // GGX toward the light, like the sun in `mesh.slang`, with the light's own spread
+                // added to the lobe (`dominantLobeConcentration`). The spread stays far below a
+                // polished surface's roughness for a concentrated emitter, so the roughness map
+                // breaks the highlight up into a bright core with vein sparkle around it, and only
+                // broad light (low `R`) widens it into a soft sheen.
+                float alpha = roughness * roughness;
+                float one_minus_concentration = 1.0 - lobe_concentration;
+                float alpha_light_sq =
+                    0.25 * pow(one_minus_concentration, light_spread_exponent);
+                float alpha_sq = min(alpha * alpha + alpha_light_sq, 1.0);
+                // `D = alpha^2 / (pi denom^2)`, grouped as `(alpha^2 / denom)^2 / (pi alpha^2)` so
+                // it never divides by `pi alpha^4`, which underflows below roughness 0.087.
+                float distribution_denominator = n_dot_h * n_dot_h * (alpha_sq - 1.0) + 1.0;
+                float ndf_ratio = alpha_sq / max(distribution_denominator, 1e-12);
+                float distribution = (ndf_ratio * ndf_ratio) / (pi * alpha_sq);
+                // Height-correlated Smith visibility `V = G / (4 n.l n.v)`.
+                float vis_v = n_dot_l * sqrt(n_dot_v * n_dot_v * (1.0 - alpha_sq) + alpha_sq);
+                float vis_l = n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - alpha_sq) + alpha_sq);
+                float visibility = 0.5 / max(vis_v + vis_l, 1e-5);
+
+                float one_minus_hv = 1.0 - h_dot_v;
+                float one_minus_hv2 = one_minus_hv * one_minus_hv;
+                float3 fresnel = f0 + (1.0 - f0) * (one_minus_hv2 * one_minus_hv2 * one_minus_hv);
+                float lobe = distribution * visibility * n_dot_l;
+                spec_dominant = (lobe * fresnel) * dom_light_color;
+            }
+        }
+        float3 spec_ambient = residual_ambient * indirect_specular_weight;
+
+        float specular_occlusion = computeSpecularOcclusion(n_dot_v, albedo_ao.a, roughness);
+        gi_specular =
+            (spec_ambient + spec_dominant) * specular_occlusion * gi.gi_intensity;
+        // A delta-like light (`R = 1`) on roughness 0.04 peaks near `D = 1.2e5`; cap (hue-
+        // preserving, after `gi_intensity`) so the additive blend cannot overflow fp16
+        // `hdr_image` into inf, which AgX and bloom turn into NaN pixels. The cap sits far above
+        // where tone mapping saturates, so it never changes a visible highlight.
+        float spec_peak = max(gi_specular.r, max(gi_specular.g, gi_specular.b));
+        if (spec_peak > specular_highlight_max) {
+            gi_specular *= specular_highlight_max / spec_peak;
+        }
+        if (gi.debug_specular_only != 0u) {
+            return float4(gi_specular, 1.0);
+        }
+    }
+
+    float3 indirect_diffuse_albedo =
+        albedo_ao.rgb * (1.0 - metallic) * saturate(1.0 - indirect_specular_weight);
+    float3 gi_diffuse = indirect_diffuse_albedo * albedo_ao.a * irradiance * gi.gi_intensity;
+    return float4(gi_diffuse + gi_specular, 0.0);
+}
+
+// Analytic Split-Sum GGX BRDF approximation (Lazarov 2013 / Karis 2014) paired with Fdez-Aguera
+// (2019) multi-scattering energy conservation, avoiding a BRDF LUT texture + sampler binding.
+float3 computeIndirectSpecularWeight(float3 f0, float n_dot_v, float roughness) {
+    static const float4 c0 = float4(-1.0, -0.0275, -0.572, 0.022);
+    static const float4 c1 = float4(1.0, 0.0425, 1.04, -0.04);
+    float4 r = roughness * c0 + c1;
+    float a004 = min(r.x * r.x, exp2(-9.28 * n_dot_v)) * r.x + r.y;
+    float2 brdf = saturate(float2(-1.04, 1.04) * a004 + r.zw);
+
+    float3 single_scatter_fresnel = f0 * brdf.x + brdf.y;
+    float single_scatter_energy = brdf.x + brdf.y;
+    float multi_scatter_energy = max(1.0 - single_scatter_energy, 0.0);
+    float3 average_fresnel = f0 + (1.0 - f0) * (1.0 / 21.0);
+    float3 multi_scatter_fresnel =
+        multi_scatter_energy * single_scatter_fresnel * average_fresnel /
+        max(1.0 - multi_scatter_energy * average_fresnel, 1e-4);
+    return single_scatter_fresnel + multi_scatter_fresnel;
+}
+
+// Lagarde & de Rousiers (2014) Frostbite specular occlusion (using linear GGX roughness
+// `alpha = roughness^2`): matches diffuse AO on rough surfaces, darkens grazing crevices, and
+// preserves physically plausible specular on smooth/wet floors viewed steeply.
+float computeSpecularOcclusion(float n_dot_v, float occlusion, float roughness) {
+    float alpha = roughness * roughness;
+    return saturate(
+        pow(max(n_dot_v + occlusion, 1e-4), exp2(-16.0 * alpha - 1.0)) - 1.0 + occlusion
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -383,10 +582,13 @@ float4 upsampleFragmentMain(UpsampleVertexOutput input) : SV_Target {
 // Band `b` is component `b` of a uint4.
 // Atlas layout for probe `p`, longitude `i`: row `p.y * longitude_count + i`; mask column `p.x`,
 // radiance columns `4 * p.x + b` (`.rgb` = band-average radiance over all 32 bits with only the
-// mask's bits carrying light, `.a` = the probe's origin linear depth, -1 for sky probes).
+// mask's bits carrying light; band 0 `.a` = the probe's origin linear depth, `sky_depth_sentinel`
+// for sky probes; band `azimuth_band` `.a` = the sub-longitude azimuth offset, see
+// `azimuthOffsetOf`).
 // ---------------------------------------------------------------------------------------------
 
 static const float pi = 3.14159265358979;
+static const float3 luminance_weights = float3(0.2126, 0.7152, 0.0722); // Rec. 709.
 static const float horizon_band_width = 0.523598776; // 30 degrees.
 // The horizon reaches ~31 or ~149 degrees at the top of an ARPG view. The clamp only guards the
 // `.orbit` debug camera; near the poles the near-horizon bands narrow instead.
@@ -527,9 +729,25 @@ float2 longitudeDirection(uint longitude, uint longitude_count) {
     return float2(cos(angle), sin(angle));
 }
 
-// Picks the pixel a probe's rays start from, returning its linear depth, or
-// `sky_depth_sentinel` for sky. Every
-// cascade uses the tile centre. Picking the deepest of several pixels kept coarse probes off fox
+// Sub-longitude azimuth. Each (probe, longitude) atlas entry stores, in the `.a` of band texel
+// `azimuth_band`, the luminance-weighted azimuth its light arrived from, as an offset from the
+// longitude's centre in longitude widths (`[-0.5, 0.5]`). Without it Cascade 0's few longitudes
+// (4 at 4 px probes) snap every light to a bin centre: harmless for diffuse, but GGX highlights
+// break into squares and bumpy floors reshuffle their glints as lights move. Band 0's `.a` keeps
+// the probe depth; sky probes write the sky sentinel to every band.
+static const int azimuth_band = 1;
+
+float azimuthOffsetOf(float azimuth_sum, float azimuth_weight) {
+    return (azimuth_weight > 1e-8) ? clamp(azimuth_sum / azimuth_weight, -0.5, 0.5) : 0.0;
+}
+
+float2 longitudeDirectionWithOffset(uint longitude, uint longitude_count, float azimuth_offset) {
+    float angle = 2.0 * pi * (float(longitude) + 0.5 + azimuth_offset) / float(longitude_count);
+    return float2(cos(angle), sin(angle));
+}
+
+// Picks the pixel a probe's rays start from (the tile centre), returning its linear depth, or
+// `sky_depth_sentinel` for sky. Picking the deepest of several pixels kept coarse probes off fox
 // backs, but the pick jumped between pixels as foxes walked through the tile, which flickered the
 // coarse cascades; the merge's depth weight already discounts parents that sit on a fox.
 int2 resolveProbePixel(int2 probe, uint spacing, int2 probe_offset, out float probe_z) {
@@ -545,6 +763,11 @@ int2 resolveProbePixel(int2 probe, uint spacing, int2 probe_offset, out float pr
 // child leaves free is how much of it reaches the child. The merged mask ORs every parent mask
 // so it still covers all bits that carry radiance at the next merge
 // (`docs/gi_screen_plane_cascades.md` section 7).
+//
+// Every parent contribution also adds its luminance-weighted azimuth to `azimuth_sum` /
+// `azimuth_weight`, in units of this cascade's longitude width relative to the bin centre:
+// parent longitude `2i + s` is centred at `(s - 0.5) / 2`, and its own stored offset is half as
+// wide here (see `azimuthOffsetOf`).
 uint4 mergeParentCascade(
     int2 probe,
     uint longitude,
@@ -552,8 +775,15 @@ uint4 mergeParentCascade(
     SliceFrame frame,
     uint4 child_mask,
     inout float3 band_radiance[4],
+    inout float azimuth_sum,
+    inout float azimuth_weight,
     CascadePushConstants push
 ) {
+    uint4 child_free = ~child_mask;
+    if (all(child_free == 0u)) {
+        return child_mask;
+    }
+
     int2 parent_max = int2(int(push.parent_probe_count_x), int(push.parent_probe_count_y)) - 1;
     uint parent_longitude_count = push.longitude_count * 2u;
     float2 child_center = probeNominalCenter(probe, push.probe_spacing, push.probe_offset);
@@ -572,8 +802,8 @@ uint4 mergeParentCascade(
         int2 parent = clamp(base_parent + int2(offset_x, offset_y), int2(0, 0), parent_max);
         parents[slot] = parent;
         parent_weights[slot] = 0.0;
-        // Every band texel's `.a` holds the parent probe's origin depth (`sky_depth_sentinel` for
-        // sky). Read it from the first longitude merged below so both reads share cache lines.
+        // Band 0's `.a` holds the parent probe's origin depth (`sky_depth_sentinel` for sky).
+        // Read it from the first longitude merged below so both reads share cache lines.
         int parent_row = parent.y * int(parent_longitude_count) + int(longitude * 2u);
         float parent_z = source_cascade_texture.Load(int3(parent.x * 4, parent_row, 0)).a;
         if (isSkyProbeDepth(parent_z)) {
@@ -593,7 +823,6 @@ uint4 mergeParentCascade(
         return injectSkyRadiance(child_mask, frame, band_radiance);
     }
 
-    uint4 child_free = ~child_mask;
     uint4 merged_mask = child_mask;
     [unroll]
     for (int slot = 0; slot < 4; ++slot) {
@@ -607,17 +836,37 @@ uint4 mergeParentCascade(
                 int(longitude * 2u) + sub_longitude;
             uint4 parent_mask = mask_read_texture.Load(int3(parents[slot].x, row, 0));
             merged_mask |= parent_mask;
+            float4 azimuth_texel = source_cascade_texture.Load(
+                int3(parents[slot].x * 4 + azimuth_band, row, 0)
+            );
+            float child_azimuth = (float(sub_longitude) - 0.5) * 0.5 + 0.5 * azimuth_texel.a;
+            float contribution_luminance = 0.0;
             [unroll]
             for (int band = 0; band < 4; ++band) {
+                uint free_band = child_free[band];
+                if (free_band == 0u) {
+                    continue;
+                }
                 uint support = parent_mask[band];
                 uint support_count = countbits(support);
+                uint visible_bits = (support_count > 0u)
+                    ? countbits(support & free_band)
+                    : countbits(free_band);
+                if (visible_bits == 0u) {
+                    continue;
+                }
                 float visibility = (support_count > 0u)
-                    ? float(countbits(support & child_free[band])) / float(support_count)
-                    : float(countbits(child_free[band])) / 32.0;
-                int2 texel = int2(parents[slot].x * 4 + band, row);
-                float3 parent_radiance = source_cascade_texture.Load(int3(texel, 0)).rgb;
-                band_radiance[band] += (0.5 * weight * visibility) * parent_radiance;
+                    ? (float(visible_bits) / float(support_count))
+                    : (float(visible_bits) / 32.0);
+                float3 parent_radiance = (band == azimuth_band)
+                    ? azimuth_texel.rgb
+                    : source_cascade_texture.Load(int3(parents[slot].x * 4 + band, row, 0)).rgb;
+                float3 contribution = (0.5 * weight * visibility) * parent_radiance;
+                band_radiance[band] += contribution;
+                contribution_luminance += dot(contribution, luminance_weights);
             }
+            azimuth_sum += contribution_luminance * child_azimuth;
+            azimuth_weight += contribution_luminance;
         }
     }
     return merged_mask;
@@ -722,7 +971,8 @@ void traceCascadeMain(
         float3 sample_view;
         float3 sample_radiance;
         if (push.step_pixels == 1u) {
-            // Full resolution: point-sample the pixel the ray crosses.
+            // Full resolution: point-sample the pixel the ray crosses. Issue depth and radiance
+            // loads together so memory latencies overlap.
             int2 sample_pixel = int2(sample_position);
             float2 sample_depth_range = hiz_texture.Load(int3(sample_pixel, 0));
             if (isSkyDepth(sample_depth_range)) {
@@ -733,10 +983,8 @@ void traceCascadeMain(
             sample_radiance =
                 sanitizeBounceRadiance(hdr_read_texture.Load(int3(sample_pixel, 0)).rgb);
         } else {
-            // Half resolution: bilinear 2x2-averaged depth and radiance exactly on the ray. Coarser
-            // prefiltered levels were measured and rejected: averaging a small emitter's
-            // radiance and its height over a big texel lost ~40% of the GI energy against a
-            // full-resolution reference (`docs/gi_screen_plane_cascades.md` section 6).
+            // Half resolution: issue depth and radiance bilinear taps together so latencies
+            // overlap across the SIMD group.
             float2 sample_uv = sample_position / screen_size;
             float2 downsampled_uv = downsampledUV(sample_position);
             float2 weighted_depth = downsampled_depth_texture.SampleLevel(
@@ -757,18 +1005,35 @@ void traceCascadeMain(
 
         float3 front_offset = sample_view - probe_view;
         float3 back_offset = front_offset - gi.occluder_thickness * viewAxisAt(sample_view);
-        // The back point lies on the camera ray through the sample, so both offsets share the
-        // slice through the sample.
-        float3 sample_tangent = front_offset - dot(front_offset, view_axis) * view_axis;
-        float sample_tangent_length = length(sample_tangent);
-        if (sample_tangent_length < 1e-7) {
-            continue;
+        float front_latitude;
+        float back_latitude;
+        if (push.step_pixels == 1u) {
+            // Pixel-centered samples can lie slightly off the marched ray, so measure elevation
+            // in the sample's own slice and place it at the same elevation in `frame`.
+            float3 sample_tangent = front_offset - dot(front_offset, view_axis) * view_axis;
+            float sample_tangent_length = length(sample_tangent);
+            if (sample_tangent_length < 1e-7) {
+                continue;
+            }
+            sample_tangent /= sample_tangent_length;
+            float sample_horizon =
+                sliceHorizonLatitude(view_axis, sample_tangent, frame.world_up_view);
+            front_latitude = sliceLatitude(front_offset, sample_tangent, sample_horizon, frame);
+            back_latitude = sliceLatitude(back_offset, sample_tangent, sample_horizon, frame);
+        } else {
+            // Continuous half-res samples sit directly on `screen_direction`, so they already lie
+            // in `frame` (`sample_tangent == frame.tangent`, `sample_horizon == frame.edges[2]`).
+            float front_axis = dot(front_offset, frame.view_axis);
+            float front_tan = max(dot(front_offset, frame.tangent), 0.0);
+            float back_axis = dot(back_offset, frame.view_axis);
+            float back_tan = max(dot(back_offset, frame.tangent), 0.0);
+            front_latitude = (front_axis == 0.0 && front_tan == 0.0)
+                ? 0.5 * pi
+                : atan2(front_tan, front_axis);
+            back_latitude = (back_axis == 0.0 && back_tan == 0.0)
+                ? 0.5 * pi
+                : atan2(back_tan, back_axis);
         }
-        sample_tangent /= sample_tangent_length;
-        float sample_horizon =
-            sliceHorizonLatitude(view_axis, sample_tangent, frame.world_up_view);
-        float front_latitude = sliceLatitude(front_offset, sample_tangent, sample_horizon, frame);
-        float back_latitude = sliceLatitude(back_offset, sample_tangent, sample_horizon, frame);
         float bit_start = latitudeToBit(min(front_latitude, back_latitude), frame);
         float bit_end = latitudeToBit(max(front_latitude, back_latitude), frame);
 
@@ -781,16 +1046,37 @@ void traceCascadeMain(
                 band_radiance[band] += sample_radiance * fraction;
             }
             occluded |= range;
+            if (all(occluded == 0xFFFFFFFFu)) {
+                break;
+            }
         }
     }
 
+    // The ray flies along the longitude centre, so its own hits weigh in at offset 0.
+    float azimuth_sum = 0.0;
+    float azimuth_weight = dot(
+        band_radiance[0] + band_radiance[1] + band_radiance[2] + band_radiance[3],
+        luminance_weights
+    );
     uint4 mask = (push.is_top_cascade != 0u)
         ? injectSkyRadiance(occluded, frame, band_radiance)
-        : mergeParentCascade(probe, longitude, probe_z, frame, occluded, band_radiance, push);
+        : mergeParentCascade(
+            probe,
+            longitude,
+            probe_z,
+            frame,
+            occluded,
+            band_radiance,
+            azimuth_sum,
+            azimuth_weight,
+            push
+        );
+    float azimuth_offset = azimuthOffsetOf(azimuth_sum, azimuth_weight);
 
     [unroll]
     for (int band = 0; band < 4; ++band) {
-        target_storage[radiance_texel + int2(band, 0)] = float4(band_radiance[band], probe_z);
+        float alpha = (band == azimuth_band) ? azimuth_offset : probe_z;
+        target_storage[radiance_texel + int2(band, 0)] = float4(band_radiance[band], alpha);
     }
     mask_storage[mask_texel] = mask;
 }
@@ -815,7 +1101,7 @@ float2 weightedSceneDepth(int2 pixel) {
         return float2(inverse_depth, 1.0);
     }
     float3 radiance = sanitizeBounceRadiance(hdr_read_texture.Load(int3(pixel, 0)).rgb);
-    float luminance = dot(radiance, float3(0.2126, 0.7152, 0.0722));
+    float luminance = dot(radiance, luminance_weights);
     // The cap bounds how far one bright pixel pulls the average, and keeps `weight / depth`
     // within fp16 (max 65504) down to `downsampled_depth_min`.
     float weight = min(1.0 + gi.emitter_depth_weight * luminance, emitter_depth_weight_cap);
@@ -840,8 +1126,8 @@ bool isOutsideDownsampledImages(uint2 texel) {
     return texel.x >= extent.x || texel.y >= extent.y;
 }
 
-// Builds the half-resolution radiance (`target_storage`) and depth (`downsampled_depth_storage`)
-// that Cascades 1+ march, from `hdr_image` (binding 4) and Hi-Z (binding 1).
+// Builds the half-resolution radiance (`target_rgb_storage`, `r11g11b10f`) and inverse depth
+// (`downsampled_depth_storage`, `rg16f`) that Cascades 1+ march, from `hdr_image` and Hi-Z.
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void downsampleSceneMain(uint3 thread_id : SV_DispatchThreadID) {
@@ -849,11 +1135,11 @@ void downsampleSceneMain(uint3 thread_id : SV_DispatchThreadID) {
     if (isOutsideDownsampledImages(texel)) {
         return;
     }
-    target_storage[texel] = float4(downsampleRadianceTexel(texel), 1.0);
+    target_rgb_storage[texel] = downsampleRadianceTexel(texel);
     downsampled_depth_storage[texel] = downsampleDepthTexel(texel);
 }
 
-// `downsampleSceneMain` for devices without `r16g16_sfloat` storage images.
+// `downsampleSceneMain` fallback for devices without `r11g11b10f` or `rg16f` storage images.
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void downsampleSceneWideMain(uint3 thread_id : SV_DispatchThreadID) {
@@ -919,15 +1205,26 @@ void projectProbeMain(uint3 thread_id : SV_DispatchThreadID) {
     float occluded_below = 0.0;
 
     for (uint longitude = 0u; longitude < longitude_count; ++longitude) {
-        float2 screen_direction = longitudeDirection(longitude, longitude_count);
+        int row = first_row + int(longitude);
+        // The mask bits and band edges were recorded in the centre slice; the light is placed at
+        // the same elevation above the horizon in the slice of its actual azimuth.
         SliceFrame frame = makeSliceFrame(
             probe_view,
             probe_uv,
             probe_z,
             view_axis,
-            screen_direction
+            longitudeDirection(longitude, longitude_count)
         );
-        int row = first_row + int(longitude);
+        float azimuth_offset =
+            source_cascade_texture.Load(int3(int(probe.x) * 4 + azimuth_band, row, 0)).a;
+        SliceFrame light_frame = makeSliceFrame(
+            probe_view,
+            probe_uv,
+            probe_z,
+            view_axis,
+            longitudeDirectionWithOffset(longitude, longitude_count, azimuth_offset)
+        );
+        float horizon_shift = light_frame.edges[2] - frame.edges[2];
         uint4 mask = mask_read_texture.Load(int3(int(probe.x), row, 0));
         occluded_above += float(countbits(mask.x) + countbits(mask.y));
         occluded_below += float(countbits(mask.z) + countbits(mask.w));
@@ -944,9 +1241,14 @@ void projectProbeMain(uint3 thread_id : SV_DispatchThreadID) {
                 float sub_hit = float(countbits(mask[band] & (0xFFu << uint(8 * sub)))) / 8.0;
                 float latitude_low = band_start + band_size * (float(sub) * 0.25);
                 float latitude_high = latitude_low + band_size * 0.25;
-                float latitude_mid = 0.5 * (latitude_low + latitude_high);
+                float latitude_mid = clamp(
+                    0.5 * (latitude_low + latitude_high) + horizon_shift,
+                    0.0,
+                    pi
+                );
                 float3 direction_view =
-                    cos(latitude_mid) * frame.view_axis + sin(latitude_mid) * frame.tangent;
+                    cos(latitude_mid) * light_frame.view_axis +
+                    sin(latitude_mid) * light_frame.tangent;
                 float3 direction_world =
                     mul(gi.inverse_view_matrix, float4(direction_view, 0.0)).xyz;
                 float3 incoming = (1.0 - sub_hit) * skyRadiance(direction_world);
@@ -1008,30 +1310,129 @@ float gatherGeometryWeight(int2 probe, float pixel_z, float3 pixel_normal) {
         probe_irradiance_texture.Load(int3(first_texel + int2(5, 0), 0)).a
     );
     float normal_dot = max(dot(probe_normal, pixel_normal), 0.0);
-    float normal_weight = normal_dot * normal_dot;
-    normal_weight *= normal_weight;
+    // Probes store the macro incoming SH light field (independent of micro bump tilt): stop
+    // strictly at 90-degree wall/floor corners (`dot <= 0.20`) without rejecting adjacent floor
+    // probes on deeply normal-mapped mud or brick surfaces.
+    float normal_weight = smoothstep(0.20, 0.70, normal_dot);
     float sigma_z = max(0.06, 0.01 * abs(pixel_z));
     float depth_delta = (probe_z - pixel_z) / sigma_z;
     return exp(-0.5 * depth_delta * depth_delta) * normal_weight;
 }
 
-// Half-resolution gather of Cascade 0: blends the nearest probes' SH with bilinear x depth x
-// normal weights (plus a fallback ring, see above) and evaluates cosine-convolved irradiance at
-// the pixel normal, divided by pi (the upsample multiplies by albedo).
-[shader("compute")]
-[numthreads(8, 8, 1)]
-void gatherMain(uint3 thread_id : SV_DispatchThreadID) {
-    uint2 half_pixel = thread_id.xy;
-    if (half_pixel.x >= gi.half_extent.x || half_pixel.y >= gi.half_extent.y) {
-        return;
-    }
+// Extracts the dominant light from the L0/L1 SH: `out_dom_light_color` in direct-light units and
+// `out_dom_light_vec = light_dir * directionality`, where `directionality = |L1| / (sqrt(3) L0)`
+// is the mean cosine of the incoming light.
+void extractDominantLightSh(
+    float3 coefficients[9],
+    float inv_weight,
+    out float3 out_dom_light_color,
+    out float3 out_dom_light_vec
+) {
+    float3 c0 = coefficients[0] * inv_weight;
+    float3 c1_y = coefficients[1] * inv_weight;
+    float3 c1_z = coefficients[2] * inv_weight;
+    float3 c1_x = coefficients[3] * inv_weight;
 
+    float l0 = max(dot(c0, luminance_weights), 0.0);
+    float3 l1_vec = float3(
+        dot(c1_x, luminance_weights),
+        dot(c1_y, luminance_weights),
+        dot(c1_z, luminance_weights)
+    );
+    float l1_len = length(l1_vec);
+
+    out_dom_light_color = float3(0.0, 0.0, 0.0);
+    out_dom_light_vec = float3(0.0, 0.0, 0.0);
+
+    // A uniform hemisphere has `directionality = 0.5`, so sky stays entirely ambient while
+    // concentrated lights move fully into the dominant light by 0.66.
+    if (l0 > 1e-5 && l1_len > 1e-5) {
+        float directionality = saturate(l1_len / (l0 * 1.7320508));
+        float dir_fraction = smoothstep(0.50, 0.66, directionality);
+        if (dir_fraction > 1e-4) {
+            float3 light_dir = l1_vec / l1_len;
+            float3 c1_along_dir = c1_x * light_dir.x + c1_y * light_dir.y + c1_z * light_dir.z;
+            // `1 / Y1` converts the L1 projection to `mesh.slang`'s `light_color` units.
+            out_dom_light_color = max(c1_along_dir, 0.0) * (dir_fraction / 0.488603);
+            out_dom_light_vec = light_dir * directionality;
+        }
+    }
+}
+
+// Concentration `R` of the dominant light's own lobe, in `[0, 1]`: `E[P2(cos)] / E[P1(cos)]`
+// about its axis, from the L1 and L2 bands evaluated along it (`R = 3 e2 / (5 e1)`). Uniform
+// ambient adds to L0 only, so unlike `directionality` it does not dilute `R`: a small emitter over
+// bright bounce still reads as sharp. A delta light has `R = 1`, a uniform hemisphere `R = 0`.
+//
+// A von Mises-Fisher lobe has `R ~= 1 - 2 / k`, which spreads the GGX lobe by
+// `alpha^2 ~= (1 - R) / 4`. The cascades blur concentrated lights well below their true `R`
+// (latitude bands, probe blending), so the composite uses `(1 - R)^light_spread_exponent`
+// instead: broad light keeps nearly the full spread (no bright band where the mirror angle lines
+// up on glossy walls) while an emitter's spread falls below polished stone's roughness. Tuned by
+// eye.
+static const float light_spread_exponent = 4.0;
+
+// Largest specular GI the composite adds: well inside fp16's 65504, leaving headroom for the
+// lighting already in `hdr_image`.
+static const float specular_highlight_max = 16384.0;
+
+float dominantLobeConcentration(float3 coefficients[9], float inv_weight, float3 dom_light_vec) {
+    float axis_length = length(dom_light_vec);
+    if (axis_length <= 1e-4) {
+        return 0.0;
+    }
+    float basis[9];
+    evaluateShBasis(dom_light_vec / axis_length, basis);
+    float band1 = 0.0;
+    [unroll]
+    for (int index = 1; index < 4; ++index) {
+        band1 += dot(coefficients[index], luminance_weights) * basis[index];
+    }
+    float band2 = 0.0;
+    [unroll]
+    for (int index = 4; index < 9; ++index) {
+        band2 += dot(coefficients[index], luminance_weights) * basis[index];
+    }
+    // The ratio is scale-free; only the guard needs the normalized magnitude.
+    return (band1 * inv_weight > 1e-8) ? saturate(0.6 * band2 / band1) : 0.0;
+}
+
+void accumulateGatherProbe(
+    int2 probe,
+    float weight,
+    inout float3 coefficients[9],
+    inout float2 occlusion
+) {
+    int2 first_texel = int2(probe.x * int(probe_sh_texel_count), probe.y);
+    [unroll]
+    for (int index = 0; index < 9; ++index) {
+        float4 texel = probe_irradiance_texture.Load(int3(first_texel + int2(index, 0), 0));
+        coefficients[index] += weight * texel.rgb;
+        if (index == 1) {
+            occlusion.x += weight * texel.a;
+        } else if (index == 2) {
+            occlusion.y += weight * texel.a;
+        }
+    }
+}
+
+// Half-resolution SH gather shared by `gatherMain` and `gatherWideMain`: diffuse irradiance plus
+// the dominant light for `upsampleFragmentMain`.
+void gatherHalfResCore(
+    uint2 half_pixel,
+    out float4 out_irradiance,
+    out float4 out_normal,
+    out float3 out_specular_light,
+    out float4 out_specular_dir
+) {
+    out_specular_light = float3(0.0, 0.0, 0.0);
+    out_specular_dir = float4(0.0, 0.0, 0.0, 0.0);
     HalfResSurface surface = resolveHalfResSurface(int2(half_pixel));
     int2 full_pixel = surface.full_pixel;
     float3 pixel_normal = surface.normal;
     if (dot(pixel_normal, pixel_normal) < 1e-4) {
-        target_storage[half_pixel] = float4(0.0, 0.0, 0.0, sky_depth_sentinel);
-        half_normal_storage[half_pixel] = float4(0.0, 0.0, 0.0, 0.0);
+        out_irradiance = float4(0.0, 0.0, 0.0, sky_depth_sentinel);
+        out_normal = float4(0.0, 0.0, 0.0, 0.0);
         return;
     }
     pixel_normal = normalize(pixel_normal);
@@ -1048,55 +1449,75 @@ void gatherMain(uint3 thread_id : SV_DispatchThreadID) {
     for (int index = 0; index < 9; ++index) {
         coefficients[index] = float3(0.0, 0.0, 0.0);
     }
+
     // Inner 2x2: bilinear x depth x normal. `inner_quality` is how much of that bilinear weight
     // survives the depth and normal tests; when a fox stands on the inner probes it drops and the
     // outer ring of the 4x4 fades in, so floor pixels keep floor probes instead of the fox's.
+    int2 inner_probes[4];
     float inner_geometry[4];
+    float inner_tent[4];
     float inner_quality = 0.0;
     [unroll]
     for (int slot = 0; slot < 4; ++slot) {
         int2 offset = int2(slot & 1, slot >> 1);
         int2 probe = clamp(base_probe + offset, int2(0, 0), probe_max);
+        inner_probes[slot] = probe;
         inner_geometry[slot] = gatherGeometryWeight(probe, pixel_z, pixel_normal);
         float2 tent = max(1.0 - abs(float2(offset) - frac), 0.0);
-        inner_quality += tent.x * tent.y * max(inner_geometry[slot], 0.0);
+        float tent_weight = tent.x * tent.y;
+        inner_tent[slot] = tent_weight;
+        inner_quality += tent_weight * max(inner_geometry[slot], 0.0);
     }
     float ring_scale =
         gather_fallback_weight * saturate(1.0 - inner_quality / gather_inner_quality_full);
 
     float2 occlusion = float2(0.0, 0.0);
     float weight_total = 0.0;
-    for (int slot = 0; slot < 16; ++slot) {
-        int2 offset = int2((slot & 3) - 1, (slot >> 2) - 1);
-        float2 distance = abs(float2(offset) - frac);
-        float2 spatial =
-            max(1.0 - distance, 0.0) + ring_scale * max(2.0 - distance, 0.0);
-        float spatial_weight = spatial.x * spatial.y;
-        if (spatial_weight <= 0.0) {
-            continue;
-        }
-        int2 probe = clamp(base_probe + offset, int2(0, 0), probe_max);
-        bool is_inner = all(offset >= int2(0, 0)) && all(offset <= int2(1, 1));
-        float geometry = is_inner
-            ? inner_geometry[offset.x + 2 * offset.y]
-            : gatherGeometryWeight(probe, pixel_z, pixel_normal);
+    [unroll]
+    for (int slot = 0; slot < 4; ++slot) {
+        float geometry = inner_geometry[slot];
         if (geometry < 0.0) {
             continue;
         }
-        // A small floor keeps valid probes contributing when every weight underflows.
+        int2 offset = int2(slot & 1, slot >> 1);
+        float spatial_weight = inner_tent[slot];
+        if (ring_scale > 0.0) {
+            float2 distance = abs(float2(offset) - frac);
+            float2 spatial = max(1.0 - distance, 0.0) + ring_scale * max(2.0 - distance, 0.0);
+            spatial_weight = spatial.x * spatial.y;
+        }
+        if (spatial_weight <= 0.0) {
+            continue;
+        }
         float weight = max(spatial_weight * geometry, 1e-8);
         weight_total += weight;
+        accumulateGatherProbe(inner_probes[slot], weight, coefficients, occlusion);
+    }
 
-        int2 first_texel = int2(probe.x * int(probe_sh_texel_count), probe.y);
-        [unroll]
-        for (int index = 0; index < 9; ++index) {
-            float4 texel = probe_irradiance_texture.Load(int3(first_texel + int2(index, 0), 0));
-            coefficients[index] += weight * texel.rgb;
-            if (index == 1) {
-                occlusion.x += weight * texel.a;
-            } else if (index == 2) {
-                occlusion.y += weight * texel.a;
+    // Outer 12 probes of the 4x4 neighborhood: skipped completely on ~95% of pixels where the
+    // inner 2x2 already passed the depth/normal test cleanly.
+    if (ring_scale > 0.0) {
+        for (int slot = 0; slot < 16; ++slot) {
+            int2 offset = int2((slot & 3) - 1, (slot >> 2) - 1);
+            if (all(offset >= int2(0, 0)) && all(offset <= int2(1, 1))) {
+                continue;
             }
+            float2 distance = abs(float2(offset) - frac);
+            // Keep the inner tent term on the shared axis so edge-adjacent outer probes retain
+            // their full fallback weight when a foreground character occludes the inner 2x2.
+            float2 spatial = max(1.0 - distance, 0.0) + ring_scale * max(2.0 - distance, 0.0);
+            float spatial_weight = spatial.x * spatial.y;
+            if (spatial_weight <= 0.0) {
+                continue;
+            }
+            int2 probe = clamp(base_probe + offset, int2(0, 0), probe_max);
+            float geometry = gatherGeometryWeight(probe, pixel_z, pixel_normal);
+            if (geometry < 0.0) {
+                continue;
+            }
+            float weight = max(spatial_weight * geometry, 1e-8);
+            weight_total += weight;
+            accumulateGatherProbe(probe, weight, coefficients, occlusion);
         }
     }
 
@@ -1121,8 +1542,73 @@ void gatherMain(uint3 thread_id : SV_DispatchThreadID) {
         for (int index = 4; index < 9; ++index) {
             irradiance += coefficients[index] * (basis[index] * band_scale[2]);
         }
-        result = max(irradiance / weight_total, 0.0);
+        float inv_weight = 1.0 / weight_total;
+        result = max(irradiance * inv_weight, 0.0);
+
+        // Extracted even with specular GI off: the composite re-shades the dominant light's
+        // diffuse share with the full-resolution normal.
+        float3 dom_light_vec;
+        extractDominantLightSh(
+            coefficients,
+            inv_weight,
+            out_specular_light,
+            dom_light_vec
+        );
+        float lobe_concentration =
+            dominantLobeConcentration(coefficients, inv_weight, dom_light_vec);
+        out_specular_dir = float4(dom_light_vec, lobe_concentration);
     }
-    target_storage[half_pixel] = float4(result, pixel_z);
-    half_normal_storage[half_pixel] = float4(pixel_normal, 0.0);
+    out_irradiance = float4(result, pixel_z);
+    out_normal = float4(pixel_normal, 0.0);
 }
+
+// Half-resolution SH gather (packed `r11g11b10f` dominant specular light target).
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void gatherMain(uint3 thread_id : SV_DispatchThreadID) {
+    uint2 half_pixel = thread_id.xy;
+    if (half_pixel.x >= gi.half_extent.x || half_pixel.y >= gi.half_extent.y) {
+        return;
+    }
+    float4 out_irradiance;
+    float4 out_normal;
+    float3 out_specular_light;
+    float4 out_specular_dir;
+    gatherHalfResCore(
+        half_pixel,
+        out_irradiance,
+        out_normal,
+        out_specular_light,
+        out_specular_dir
+    );
+    target_storage[half_pixel] = out_irradiance;
+    half_normal_storage[half_pixel] = out_normal;
+    target_rgb_storage[half_pixel] = out_specular_light;
+    half_specular_dir_storage[half_pixel] = out_specular_dir;
+}
+
+// Half-resolution SH gather fallback when `r11g11b10f` storage writes are unavailable.
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void gatherWideMain(uint3 thread_id : SV_DispatchThreadID) {
+    uint2 half_pixel = thread_id.xy;
+    if (half_pixel.x >= gi.half_extent.x || half_pixel.y >= gi.half_extent.y) {
+        return;
+    }
+    float4 out_irradiance;
+    float4 out_normal;
+    float3 out_specular_light;
+    float4 out_specular_dir;
+    gatherHalfResCore(
+        half_pixel,
+        out_irradiance,
+        out_normal,
+        out_specular_light,
+        out_specular_dir
+    );
+    target_storage[half_pixel] = out_irradiance;
+    half_normal_storage[half_pixel] = out_normal;
+    half_specular_light_storage_wide[half_pixel] = float4(out_specular_light, 1.0);
+    half_specular_dir_storage[half_pixel] = out_specular_dir;
+}
+
