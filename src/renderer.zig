@@ -1712,6 +1712,14 @@ comptime {
 /// surface (excluding backend-specific `init` and `deinit`). Error-returning methods must return
 /// an error union with the exact expected payload type, while backend error sets may differ.
 pub fn assertBackendApi(comptime Backend: type) void {
+    if (!@hasDecl(Backend, "supports_3d")) {
+        @compileError(
+            @typeName(Backend) ++ " is missing required renderer capability: supports_3d",
+        );
+    }
+    if (@TypeOf(Backend.supports_3d) != bool) {
+        @compileError(@typeName(Backend) ++ ".supports_3d must be a bool");
+    }
     assertMethod(Backend, "drawableSize", .const_self, &.{}, Platform.PixelSize, false);
     assertMethod(
         Backend,

@@ -56,6 +56,8 @@ swapchain_needs_recreate: bool,
 last_frame_stats: Renderer.DrawStats,
 last_frame_stats_3d: Renderer.DrawStats3D,
 
+pub const supports_3d: bool = true;
+
 pub const Config = struct {
     common: Renderer.CommonConfig = .{},
     platform: *Platform,

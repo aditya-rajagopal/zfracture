@@ -542,6 +542,120 @@ pub const Mat4 = extern struct {
             },
         };
     }
+
+    /// Computes the column-major 4x4 cofactor inverse in `f64` so chained unprojection on deep
+    /// perspective frustums avoids intermediate `f32` cancellation.
+    /// Rejects singular matrices using a scale-invariant Hadamard cutoff
+    /// (`|determinant| <= ||c0|| * ||c1|| * ||c2|| * ||c3|| * 1e-12`) so small uniform scales and
+    /// large-extent orthographic projections invert cleanly while singular matrices return `null`.
+    pub fn inverseColumnsF64(self: Mat4) ?[4][4]f64 {
+        var rows: [4][4]f64 = undefined;
+        var column_norm_product: f64 = 1.0;
+        for (0..4) |column| {
+            var length_sq: f64 = 0.0;
+            for (0..4) |row| {
+                const entry: f64 = @floatCast(self.columns[column][row]);
+                rows[row][column] = entry;
+                length_sq += entry * entry;
+            }
+            if (!std.math.isFinite(length_sq) or length_sq == 0.0) return null;
+            column_norm_product *= @sqrt(length_sq);
+        }
+
+        // Pair 2x2 minors from rows (0, 1) with complementary minors from rows (2, 3) so the
+        // 4x4 determinant and every 3x3 cofactor reuse the same 12 sub-determinants.
+        const top_01 = rows[0][0] * rows[1][1] - rows[1][0] * rows[0][1];
+        const top_02 = rows[0][0] * rows[1][2] - rows[1][0] * rows[0][2];
+        const top_03 = rows[0][0] * rows[1][3] - rows[1][0] * rows[0][3];
+        const top_12 = rows[0][1] * rows[1][2] - rows[1][1] * rows[0][2];
+        const top_13 = rows[0][1] * rows[1][3] - rows[1][1] * rows[0][3];
+        const top_23 = rows[0][2] * rows[1][3] - rows[1][2] * rows[0][3];
+
+        const bottom_23 = rows[2][2] * rows[3][3] - rows[3][2] * rows[2][3];
+        const bottom_13 = rows[2][1] * rows[3][3] - rows[3][1] * rows[2][3];
+        const bottom_12 = rows[2][1] * rows[3][2] - rows[3][1] * rows[2][2];
+        const bottom_03 = rows[2][0] * rows[3][3] - rows[3][0] * rows[2][3];
+        const bottom_02 = rows[2][0] * rows[3][2] - rows[3][0] * rows[2][2];
+        const bottom_01 = rows[2][0] * rows[3][1] - rows[3][0] * rows[2][1];
+
+        const determinant =
+            top_01 * bottom_23 -
+            top_02 * bottom_13 +
+            top_03 * bottom_12 +
+            top_12 * bottom_03 -
+            top_13 * bottom_02 +
+            top_23 * bottom_01;
+        // Hadamard's inequality guarantees `|det(A)| <= column_norm_product`, making the cutoff
+        // dimensionless and invariant to uniform or per-column scaling.
+        if (!std.math.isFinite(determinant) or
+            !std.math.isFinite(column_norm_product) or
+            @abs(determinant) <= column_norm_product * 1e-12)
+        {
+            return null;
+        }
+
+        const inverse_determinant = 1.0 / determinant;
+
+        // Column `i` of `A^-1` stores row `i`'s cofactors divided by `det(A)` (adjugate = C^T).
+        return .{
+            .{
+                (rows[1][1] * bottom_23 - rows[1][2] * bottom_13 + rows[1][3] * bottom_12) *
+                    inverse_determinant,
+                (-rows[1][0] * bottom_23 + rows[1][2] * bottom_03 - rows[1][3] * bottom_02) *
+                    inverse_determinant,
+                (rows[1][0] * bottom_13 - rows[1][1] * bottom_03 + rows[1][3] * bottom_01) *
+                    inverse_determinant,
+                (-rows[1][0] * bottom_12 + rows[1][1] * bottom_02 - rows[1][2] * bottom_01) *
+                    inverse_determinant,
+            },
+            .{
+                (-rows[0][1] * bottom_23 + rows[0][2] * bottom_13 - rows[0][3] * bottom_12) *
+                    inverse_determinant,
+                (rows[0][0] * bottom_23 - rows[0][2] * bottom_03 + rows[0][3] * bottom_02) *
+                    inverse_determinant,
+                (-rows[0][0] * bottom_13 + rows[0][1] * bottom_03 - rows[0][3] * bottom_01) *
+                    inverse_determinant,
+                (rows[0][0] * bottom_12 - rows[0][1] * bottom_02 + rows[0][2] * bottom_01) *
+                    inverse_determinant,
+            },
+            .{
+                (rows[3][1] * top_23 - rows[3][2] * top_13 + rows[3][3] * top_12) *
+                    inverse_determinant,
+                (-rows[3][0] * top_23 + rows[3][2] * top_03 - rows[3][3] * top_02) *
+                    inverse_determinant,
+                (rows[3][0] * top_13 - rows[3][1] * top_03 + rows[3][3] * top_01) *
+                    inverse_determinant,
+                (-rows[3][0] * top_12 + rows[3][1] * top_02 - rows[3][2] * top_01) *
+                    inverse_determinant,
+            },
+            .{
+                (-rows[2][1] * top_23 + rows[2][2] * top_13 - rows[2][3] * top_12) *
+                    inverse_determinant,
+                (rows[2][0] * top_23 - rows[2][2] * top_03 + rows[2][3] * top_02) *
+                    inverse_determinant,
+                (-rows[2][0] * top_13 + rows[2][1] * top_03 - rows[2][3] * top_01) *
+                    inverse_determinant,
+                (rows[2][0] * top_12 - rows[2][1] * top_02 + rows[2][2] * top_01) *
+                    inverse_determinant,
+            },
+        };
+    }
+
+    /// Computes the 4x4 matrix inverse via cofactor expansion using `f64` intermediates for strong
+    /// conditioning on large `clip_far / clip_near` perspective matrices.
+    /// Returns `null` when the matrix is singular/ill-conditioned or its inverse overflows `f32`.
+    pub fn inverse(self: Mat4) ?Mat4 {
+        const columns_f64 = self.inverseColumnsF64() orelse return null;
+        var result: Mat4 = undefined;
+        for (0..4) |column| {
+            for (0..4) |row| {
+                const entry: f32 = @floatCast(columns_f64[column][row]);
+                if (!std.math.isFinite(entry)) return null;
+                result.columns[column][row] = entry;
+            }
+        }
+        return result;
+    }
 };
 
 /// Three-dimensional axis-aligned bounding box.
@@ -581,6 +695,214 @@ pub const AABB3 = extern struct {
         assert(std.math.isFinite(point.z));
         self.min = self.min.min(point);
         self.max = self.max.max(point);
+    }
+};
+
+/// Three-dimensional half-line with a finite `origin` and unit-length `direction`.
+pub const Ray3 = struct {
+    origin: Vec3,
+    direction: Vec3,
+
+    /// Parallel-ray cutoff for `intersectPlane` and `intersectPlaneY`.
+    const parallel_direction_epsilon: f32 = 1e-6;
+
+    pub fn init(origin: Vec3, direction: Vec3) Ray3 {
+        assert(std.math.isFinite(origin.x));
+        assert(std.math.isFinite(origin.y));
+        assert(std.math.isFinite(origin.z));
+        assert(std.math.isFinite(direction.x));
+        assert(std.math.isFinite(direction.y));
+        assert(std.math.isFinite(direction.z));
+        const direction_length_sq = direction.lengthSquared();
+        assert(std.math.isFinite(direction_length_sq));
+        assert(direction_length_sq > 0.0);
+
+        const unit_direction = direction.normalize();
+        assert(@abs(unit_direction.lengthSquared() - 1.0) < 1e-3);
+        return .{
+            .origin = origin,
+            .direction = unit_direction,
+        };
+    }
+
+    pub fn pointAt(self: Ray3, distance: f32) Vec3 {
+        assert(std.math.isFinite(distance));
+        assert(@abs(self.direction.lengthSquared() - 1.0) < 1e-3);
+        return self.origin.add(self.direction.scale(distance));
+    }
+
+    /// Intersects the ray with the horizontal plane `y = plane_y`.
+    /// Returns `null` when the ray is parallel (`|direction.y| <= 1e-6`) or hits behind `origin`.
+    pub fn intersectPlaneY(self: Ray3, plane_y: f32) ?Vec3 {
+        assert(std.math.isFinite(plane_y));
+        assert(@abs(self.direction.lengthSquared() - 1.0) < 1e-3);
+        if (@abs(self.direction.y) <= parallel_direction_epsilon) return null;
+
+        const distance = (plane_y - self.origin.y) / self.direction.y;
+        if (!std.math.isFinite(distance) or distance < 0.0) return null;
+
+        // Pin `y` to `plane_y` directly so callers never observe rounding drift off the plane.
+        return Vec3.init(
+            self.origin.x + self.direction.x * distance,
+            plane_y,
+            self.origin.z + self.direction.z * distance,
+        );
+    }
+
+    /// Intersects the ray with the plane passing through `plane_point` with normal `plane_normal`.
+    /// Normalizes `plane_normal` so the parallel threshold is invariant to normal scale, and
+    /// returns `null` when parallel or when the intersection lies behind `origin`.
+    pub fn intersectPlane(self: Ray3, plane_point: Vec3, plane_normal: Vec3) ?Vec3 {
+        assert(@abs(self.direction.lengthSquared() - 1.0) < 1e-3);
+        assert(std.math.isFinite(plane_point.x));
+        assert(std.math.isFinite(plane_point.y));
+        assert(std.math.isFinite(plane_point.z));
+        assert(std.math.isFinite(plane_normal.x));
+        assert(std.math.isFinite(plane_normal.y));
+        assert(std.math.isFinite(plane_normal.z));
+        const normal_length_sq = plane_normal.lengthSquared();
+        assert(std.math.isFinite(normal_length_sq));
+        assert(normal_length_sq > 0.0);
+
+        const unit_normal = plane_normal.normalize();
+        const denominator = self.direction.dot(unit_normal);
+        if (@abs(denominator) <= parallel_direction_epsilon) return null;
+
+        const distance = plane_point.sub(self.origin).dot(unit_normal) / denominator;
+        if (!std.math.isFinite(distance) or distance < 0.0) return null;
+        return self.pointAt(distance);
+    }
+};
+
+/// Inward-facing half-space plane (`normal.dot(point) + distance >= 0` is inside the frustum).
+pub const FrustumPlane = struct {
+    normal: Vec3,
+    distance: f32,
+};
+
+/// Clip-space frustum extracted from a Vulkan `[0, 1]` depth view-projection matrix.
+/// Planes are ordered `[left, right, top, bottom, far, near]` so depth-clamped shadow frustums
+/// can drop the near plane cleanly by setting `plane_count = 5`.
+pub const Frustum = struct {
+    planes: [6]FrustumPlane,
+    plane_count: u32,
+
+    pub fn fromViewProjection(view_projection: Mat4, include_near_plane: bool) Frustum {
+        const row_x = matrixRow(view_projection, 0);
+        const row_y = matrixRow(view_projection, 1);
+        const row_z = matrixRow(view_projection, 2);
+        const row_w = matrixRow(view_projection, 3);
+        const plane_count: u32 = if (include_near_plane) 6 else 5;
+        assert(plane_count == 5 or plane_count == 6);
+        return .{
+            .planes = .{
+                normalizePlane(addRow(row_w, row_x)),
+                normalizePlane(subRow(row_w, row_x)),
+                normalizePlane(addRow(row_w, row_y)),
+                normalizePlane(subRow(row_w, row_y)),
+                normalizePlane(subRow(row_w, row_z)),
+                normalizePlane(row_z),
+            },
+            .plane_count = plane_count,
+        };
+    }
+
+    pub fn intersectsOrientedBox(
+        self: *const Frustum,
+        world_center: Vec3,
+        axis_x: Vec3,
+        axis_y: Vec3,
+        axis_z: Vec3,
+    ) bool {
+        assert(self.plane_count == 5 or self.plane_count == 6);
+
+        for (self.planes[0..@as(usize, self.plane_count)]) |plane| {
+            const signed_distance = plane.normal.dot(world_center) + plane.distance;
+            const projected_radius =
+                @abs(plane.normal.dot(axis_x)) +
+                @abs(plane.normal.dot(axis_y)) +
+                @abs(plane.normal.dot(axis_z));
+            if (signed_distance + projected_radius < 0.0) return false;
+        }
+        return true;
+    }
+
+    pub fn intersectsAABB(self: *const Frustum, bounds: AABB3) bool {
+        assert(self.plane_count == 5 or self.plane_count == 6);
+        assert(bounds.min.x <= bounds.max.x);
+        assert(bounds.min.y <= bounds.max.y);
+        assert(bounds.min.z <= bounds.max.z);
+
+        const box_center = bounds.center();
+        const half_extents = bounds.extent().scale(0.5);
+        for (self.planes[0..@as(usize, self.plane_count)]) |plane| {
+            const signed_distance = plane.normal.dot(box_center) + plane.distance;
+            const projected_radius =
+                @abs(plane.normal.x) * half_extents.x +
+                @abs(plane.normal.y) * half_extents.y +
+                @abs(plane.normal.z) * half_extents.z;
+            if (signed_distance + projected_radius < 0.0) return false;
+        }
+        return true;
+    }
+
+    pub fn intersectsSphere(self: *const Frustum, center: Vec3, radius: f32) bool {
+        assert(self.plane_count == 5 or self.plane_count == 6);
+        assert(std.math.isFinite(radius));
+        assert(radius >= 0.0);
+
+        for (self.planes[0..@as(usize, self.plane_count)]) |plane| {
+            const signed_distance = plane.normal.dot(center) + plane.distance;
+            if (signed_distance + radius < 0.0) return false;
+        }
+        return true;
+    }
+
+    fn matrixRow(matrix: Mat4, row: u32) [4]f32 {
+        assert(row < 4);
+        const row_index: usize = @intCast(row);
+        return .{
+            matrix.columns[0][row_index],
+            matrix.columns[1][row_index],
+            matrix.columns[2][row_index],
+            matrix.columns[3][row_index],
+        };
+    }
+
+    fn addRow(left: [4]f32, right: [4]f32) [4]f32 {
+        return .{
+            left[0] + right[0],
+            left[1] + right[1],
+            left[2] + right[2],
+            left[3] + right[3],
+        };
+    }
+
+    fn subRow(left: [4]f32, right: [4]f32) [4]f32 {
+        return .{
+            left[0] - right[0],
+            left[1] - right[1],
+            left[2] - right[2],
+            left[3] - right[3],
+        };
+    }
+
+    fn normalizePlane(raw: [4]f32) FrustumPlane {
+        const length_sq = raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2];
+        assert(std.math.isFinite(length_sq));
+        assert(std.math.isFinite(raw[3]));
+        if (length_sq <= 1e-20) {
+            return .{ .normal = Vec3.zero, .distance = 1.0 };
+        }
+        const inverse_length = 1.0 / @sqrt(length_sq);
+        return .{
+            .normal = Vec3.init(
+                raw[0] * inverse_length,
+                raw[1] * inverse_length,
+                raw[2] * inverse_length,
+            ),
+            .distance = raw[3] * inverse_length,
+        };
     }
 };
 
@@ -731,4 +1053,277 @@ test "Mat4.fromTRS matches scale-rotate-translate including zero and negative sc
     const unpacked = Mat4.fromColumnMajorArray(flat);
     try std.testing.expectEqual(@as(f32, 6.0), unpacked.columns[1][1]);
     try std.testing.expectEqual(@as(f32, 15.0), unpacked.columns[3][2]);
+}
+
+fn expectMat4ApproxEq(expected: Mat4, actual: Mat4, tolerance: f32) !void {
+    for (0..4) |column| {
+        for (0..4) |row| {
+            try std.testing.expectApproxEqAbs(
+                expected.columns[column][row],
+                actual.columns[column][row],
+                tolerance,
+            );
+        }
+    }
+}
+
+test "Mat4.inverse inverts identity, rigid view, non-uniform TRS, perspective, and ortho" {
+    // Verify both `M * M^-1 = I` and `M^-1 * M = I` across every standard 3D matrix family.
+    const identity_inverse = Mat4.identity.inverse().?;
+    try expectMat4ApproxEq(Mat4.identity, identity_inverse, 1e-6);
+
+    const eye = Vec3.init(4.5, 12.0, -7.25);
+    const target = Vec3.init(-1.0, 0.5, 2.0);
+    const view_matrix = Mat4.lookAt(eye, target, Vec3.unit_y);
+    const view_inverse = view_matrix.inverse().?;
+    try expectMat4ApproxEq(Mat4.identity, view_matrix.mul(view_inverse), 1e-5);
+    try expectMat4ApproxEq(Mat4.identity, view_inverse.mul(view_matrix), 1e-5);
+    const recovered_eye = view_inverse.mulVec4(.{ 0.0, 0.0, 0.0, 1.0 });
+    try std.testing.expectApproxEqAbs(eye.x, recovered_eye[0], 1e-5);
+    try std.testing.expectApproxEqAbs(eye.y, recovered_eye[1], 1e-5);
+    try std.testing.expectApproxEqAbs(eye.z, recovered_eye[2], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), recovered_eye[3], 1e-5);
+
+    const trs_matrix = Mat4.fromTRS(
+        Vec3.init(-3.2, 7.5, 1.8),
+        Quaternion.fromAxisAngle(Vec3.init(1.0, -2.0, 0.5), 1.23),
+        Vec3.init(2.5, -0.4, 6.0),
+    );
+    const trs_inverse = trs_matrix.inverse().?;
+    try expectMat4ApproxEq(Mat4.identity, trs_matrix.mul(trs_inverse), 1e-5);
+    try expectMat4ApproxEq(Mat4.identity, trs_inverse.mul(trs_matrix), 1e-5);
+
+    // Exercise a wide `clip_far / clip_near` ratio (100,000:1) to verify `f64` conditioning.
+    const perspective_matrix = Mat4.perspectiveVulkan(
+        std.math.degreesToRadians(55.0),
+        16.0 / 9.0,
+        0.05,
+        5000.0,
+    );
+    const perspective_inverse = perspective_matrix.inverse().?;
+    try expectMat4ApproxEq(Mat4.identity, perspective_matrix.mul(perspective_inverse), 1e-4);
+    try expectMat4ApproxEq(Mat4.identity, perspective_inverse.mul(perspective_matrix), 1e-4);
+
+    const view_projection = perspective_matrix.mul(view_matrix);
+    const view_projection_inverse = view_projection.inverse().?;
+    try expectMat4ApproxEq(Mat4.identity, view_projection.mul(view_projection_inverse), 1e-3);
+    try expectMat4ApproxEq(Mat4.identity, view_projection_inverse.mul(view_projection), 1e-3);
+
+    const orthographic_matrix = Mat4.orthographicVulkan(-12.0, 8.0, -5.0, 15.0, -10.0, 40.0);
+    const orthographic_inverse = orthographic_matrix.inverse().?;
+    try expectMat4ApproxEq(Mat4.identity, orthographic_matrix.mul(orthographic_inverse), 1e-5);
+    try expectMat4ApproxEq(Mat4.identity, orthographic_inverse.mul(orthographic_matrix), 1e-5);
+
+    // Small uniform scales (`det = 1e-12`) and huge whole-map orthographic projections have tiny
+    // raw determinants despite being well-conditioned and must invert cleanly.
+    const small_scale_matrix: Mat4 = .{ .columns = .{
+        .{ 1e-4, 0.0, 0.0, 0.0 },
+        .{ 0.0, 1e-4, 0.0, 0.0 },
+        .{ 0.0, 0.0, 1e-4, 0.0 },
+        .{ 0.0, 0.0, 0.0, 1.0 },
+    } };
+    const small_scale_inverse = small_scale_matrix.inverse().?;
+    try expectMat4ApproxEq(Mat4.identity, small_scale_matrix.mul(small_scale_inverse), 1e-5);
+    try expectMat4ApproxEq(Mat4.identity, small_scale_inverse.mul(small_scale_matrix), 1e-5);
+
+    const wide_ortho = Mat4.orthographicVulkan(-5000.0, 5000.0, -5000.0, 5000.0, -1000.0, 5000.0);
+    const wide_ortho_inverse = wide_ortho.inverse().?;
+    try expectMat4ApproxEq(Mat4.identity, wide_ortho.mul(wide_ortho_inverse), 1e-5);
+    // `M^-1 * M` cancels `1000 m` translation terms in `f32` (1 ULP at 1000 is `2^-14 ~= 6.1e-5`).
+    try expectMat4ApproxEq(Mat4.identity, wide_ortho_inverse.mul(wide_ortho), 1e-4);
+}
+
+test "Mat4.inverse rejects singular, zero-scale, near-collinear, and overflowing matrices" {
+    const zero_matrix: Mat4 = .{ .columns = .{
+        .{ 0.0, 0.0, 0.0, 0.0 },
+        .{ 0.0, 0.0, 0.0, 0.0 },
+        .{ 0.0, 0.0, 0.0, 0.0 },
+        .{ 0.0, 0.0, 0.0, 0.0 },
+    } };
+    try std.testing.expectEqual(@as(?Mat4, null), zero_matrix.inverse());
+
+    const zero_scale_trs = Mat4.fromTRS(
+        Vec3.init(1.0, 2.0, 3.0),
+        Quaternion.rotateY(0.5),
+        Vec3.init(2.0, 0.0, 3.0),
+    );
+    try std.testing.expectEqual(@as(?Mat4, null), zero_scale_trs.inverse());
+
+    const duplicate_column_matrix: Mat4 = .{ .columns = .{
+        .{ 1.0, 2.0, 3.0, 0.0 },
+        .{ 1.0, 2.0, 3.0, 0.0 },
+        .{ 0.0, 0.0, 1.0, 0.0 },
+        .{ 0.0, 0.0, 0.0, 1.0 },
+    } };
+    try std.testing.expectEqual(@as(?Mat4, null), duplicate_column_matrix.inverse());
+
+    // Two nearly collinear unit-scale column pairs give `|det| / norm_product = 1e-14 <= 1e-12`.
+    const near_collinear_matrix: Mat4 = .{ .columns = .{
+        .{ 1.0, 0.0, 0.0, 0.0 },
+        .{ 1.0, 1e-7, 0.0, 0.0 },
+        .{ 0.0, 0.0, 1.0, 0.0 },
+        .{ 0.0, 0.0, 1.0, 1e-7 },
+    } };
+    try std.testing.expectEqual(@as(?Mat4, null), near_collinear_matrix.inverse());
+
+    // Well-conditioned in `f64`, but `1 / 1e-39` overflows `f32`.
+    const overflowing_inverse_matrix: Mat4 = .{ .columns = .{
+        .{ 1e-39, 0.0, 0.0, 0.0 },
+        .{ 0.0, 1e-39, 0.0, 0.0 },
+        .{ 0.0, 0.0, 1e-39, 0.0 },
+        .{ 0.0, 0.0, 0.0, 1.0 },
+    } };
+    try std.testing.expectEqual(@as(?Mat4, null), overflowing_inverse_matrix.inverse());
+}
+
+test "Ray3 normalizes direction, evaluates pointAt, and intersects horizontal and general planes" {
+    const ray = Ray3.init(Vec3.init(1.0, 6.0, -2.0), Vec3.init(3.0, -4.0, 0.0));
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), ray.direction.length(), 1e-6);
+
+    const point_five = ray.pointAt(5.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0), point_five.x, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), point_five.y, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, -2.0), point_five.z, 1e-5);
+
+    // Downward ray hits both ground (`y = 0`) and an elevated plane (`y = 2`).
+    const ground_hit = ray.intersectPlaneY(0.0).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 5.5), ground_hit.x, 1e-5);
+    try std.testing.expectEqual(@as(f32, 0.0), ground_hit.y);
+    try std.testing.expectApproxEqAbs(@as(f32, -2.0), ground_hit.z, 1e-5);
+
+    const elevated_hit = ray.intersectPlaneY(2.0).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0), elevated_hit.x, 1e-5);
+    try std.testing.expectEqual(@as(f32, 2.0), elevated_hit.y);
+    try std.testing.expectApproxEqAbs(@as(f32, -2.0), elevated_hit.z, 1e-5);
+
+    // Plane above origin lies behind the downward ray and must return `null`.
+    try std.testing.expectEqual(@as(?Vec3, null), ray.intersectPlaneY(8.0));
+
+    // Ray starting right on the plane hits at distance 0.
+    const on_plane_hit = ray.intersectPlaneY(6.0).?;
+    try std.testing.expectApproxEqAbs(ray.origin.x, on_plane_hit.x, 1e-6);
+    try std.testing.expectEqual(@as(f32, 6.0), on_plane_hit.y);
+    try std.testing.expectApproxEqAbs(ray.origin.z, on_plane_hit.z, 1e-6);
+
+    // Parallel and near-parallel horizontal rays return `null`.
+    const parallel_ray = Ray3.init(Vec3.init(0.0, 5.0, 0.0), Vec3.init(1.0, 0.0, 2.0));
+    try std.testing.expectEqual(@as(?Vec3, null), parallel_ray.intersectPlaneY(0.0));
+    const nearly_parallel = Ray3.init(Vec3.init(0.0, 5.0, 0.0), Vec3.init(1.0, -1e-7, 0.0));
+    try std.testing.expectEqual(@as(?Vec3, null), nearly_parallel.intersectPlaneY(0.0));
+
+    // General tilted plane intersection must be invariant to normal scale and sign.
+    const plane_point = Vec3.init(0.0, 0.0, 4.0);
+    const plane_normal = Vec3.init(0.0, 2.0, 2.0);
+    const angled_ray = Ray3.init(Vec3.init(2.0, 3.0, -2.0), Vec3.init(0.0, -1.0, 2.0));
+    const hit_positive = angled_ray.intersectPlane(plane_point, plane_normal).?;
+    const hit_negative = angled_ray.intersectPlane(plane_point, plane_normal.negate()).?;
+    try std.testing.expectApproxEqAbs(hit_positive.x, hit_negative.x, 1e-5);
+    try std.testing.expectApproxEqAbs(hit_positive.y, hit_negative.y, 1e-5);
+    try std.testing.expectApproxEqAbs(hit_positive.z, hit_negative.z, 1e-5);
+    try std.testing.expectApproxEqAbs(
+        @as(f32, 0.0),
+        hit_positive.sub(plane_point).dot(plane_normal.normalize()),
+        1e-5,
+    );
+
+    // Ray parallel to or pointing away from the tilted plane returns `null`.
+    const plane_parallel = Ray3.init(Vec3.zero, Vec3.init(0.0, 1.0, -1.0));
+    try std.testing.expectEqual(@as(?Vec3, null), plane_parallel.intersectPlane(
+        plane_point,
+        plane_normal,
+    ));
+    const away_ray = Ray3.init(Vec3.init(0.0, 0.0, -2.0), Vec3.init(0.0, -1.0, -1.0));
+    try std.testing.expectEqual(@as(?Vec3, null), away_ray.intersectPlane(
+        plane_point,
+        plane_normal,
+    ));
+}
+
+test "Frustum tests OBB, AABB, and sphere against perspective and depth-clamped ortho bounds" {
+    // Orthographic box spanning x in [-5, 5], y in [-4, 4], z in [-10, 5] (`-far..-near`).
+    const orthographic_view_projection = Mat4.orthographicVulkan(-5.0, 5.0, -4.0, 4.0, -5.0, 10.0);
+    const strict_frustum = Frustum.fromViewProjection(orthographic_view_projection, true);
+    const clamped_frustum = Frustum.fromViewProjection(orthographic_view_projection, false);
+    try std.testing.expectEqual(@as(u32, 6), strict_frustum.plane_count);
+    try std.testing.expectEqual(@as(u32, 5), clamped_frustum.plane_count);
+
+    // Center inside frustum.
+    try std.testing.expect(strict_frustum.intersectsAABB(
+        AABB3.init(Vec3.init(-1.0, -1.0, -1.0), Vec3.init(1.0, 1.0, 1.0)),
+    ));
+    try std.testing.expect(strict_frustum.intersectsSphere(Vec3.zero, 0.5));
+    try std.testing.expect(strict_frustum.intersectsOrientedBox(
+        Vec3.zero,
+        Vec3.unit_x,
+        Vec3.unit_y,
+        Vec3.unit_z,
+    ));
+
+    // Straddling the right boundary (`x = 5.0`).
+    try std.testing.expect(strict_frustum.intersectsAABB(
+        AABB3.init(Vec3.init(4.5, -0.5, -0.5), Vec3.init(6.5, 0.5, 0.5)),
+    ));
+    try std.testing.expect(strict_frustum.intersectsSphere(Vec3.init(5.5, 0.0, 0.0), 0.75));
+    const rotated = Quaternion.rotateZ(std.math.pi * 0.25);
+    try std.testing.expect(strict_frustum.intersectsOrientedBox(
+        Vec3.init(5.8, 0.0, 0.0),
+        rotated.rotateVector(Vec3.unit_x),
+        rotated.rotateVector(Vec3.unit_y),
+        rotated.rotateVector(Vec3.unit_z),
+    ));
+
+    // Strictly outside each of the 6 planes (left, right, bottom, top, far, near).
+    const outside_centers = [_]Vec3{
+        Vec3.init(-7.0, 0.0, 0.0),
+        Vec3.init(7.0, 0.0, 0.0),
+        Vec3.init(0.0, -6.0, 0.0),
+        Vec3.init(0.0, 6.0, 0.0),
+        Vec3.init(0.0, 0.0, -12.0),
+        Vec3.init(0.0, 0.0, 7.0),
+    };
+    for (outside_centers) |center| {
+        const half = Vec3.splat(0.5);
+        try std.testing.expect(!strict_frustum.intersectsAABB(
+            AABB3.init(center.sub(half), center.add(half)),
+        ));
+        try std.testing.expect(!strict_frustum.intersectsSphere(center, 0.5));
+        try std.testing.expect(!strict_frustum.intersectsOrientedBox(
+            center,
+            Vec3.init(0.5, 0.0, 0.0),
+            Vec3.init(0.0, 0.5, 0.0),
+            Vec3.init(0.0, 0.0, 0.5),
+        ));
+    }
+
+    // Point ahead of `clip_near` (`z = +7 > +5`) is kept only when `include_near_plane = false`.
+    const behind_near_center = Vec3.init(0.0, 0.0, 7.0);
+    const behind_near_box = AABB3.init(
+        behind_near_center.sub(Vec3.splat(0.5)),
+        behind_near_center.add(Vec3.splat(0.5)),
+    );
+    try std.testing.expect(!strict_frustum.intersectsAABB(behind_near_box));
+    try std.testing.expect(clamped_frustum.intersectsAABB(behind_near_box));
+    try std.testing.expect(!strict_frustum.intersectsSphere(behind_near_center, 0.5));
+    try std.testing.expect(clamped_frustum.intersectsSphere(behind_near_center, 0.5));
+    try std.testing.expect(clamped_frustum.intersectsOrientedBox(
+        behind_near_center,
+        Vec3.init(0.5, 0.0, 0.0),
+        Vec3.init(0.0, 0.5, 0.0),
+        Vec3.init(0.0, 0.0, 0.5),
+    ));
+
+    // Perspective frustum from `(0, 0, 10)` looking at the origin (`near = 1`, `far = 30`).
+    const perspective_view_projection = Mat4.perspectiveVulkan(
+        std.math.pi * 0.5,
+        1.0,
+        1.0,
+        30.0,
+    ).mul(Mat4.lookAt(Vec3.init(0.0, 0.0, 10.0), Vec3.zero, Vec3.unit_y));
+    const perspective_frustum = Frustum.fromViewProjection(perspective_view_projection, true);
+    // At world origin (`distance = 10`), visible half-extent is `10 * tan(45 deg) = 10`.
+    try std.testing.expect(perspective_frustum.intersectsSphere(Vec3.init(9.5, 0.0, 0.0), 0.1));
+    try std.testing.expect(!perspective_frustum.intersectsSphere(Vec3.init(12.0, 0.0, 0.0), 0.5));
+    // Behind camera (`z = 15`) and past far plane (`z = -25`) are culled.
+    try std.testing.expect(!perspective_frustum.intersectsSphere(Vec3.init(0.0, 0.0, 15.0), 0.5));
+    try std.testing.expect(!perspective_frustum.intersectsSphere(Vec3.init(0.0, 0.0, -25.0), 0.5));
 }
