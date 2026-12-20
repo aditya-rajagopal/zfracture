@@ -99,7 +99,7 @@ const LaunchOptions = struct {
     bloom_enabled: bool = true,
     hud_visible: bool = true,
     animation_paused: bool = false,
-    bench_frames: u32 = 120,
+    bench_frames: u32 = 0,
     bench_suite: bool = false,
 
     const RoomPreset = enum {

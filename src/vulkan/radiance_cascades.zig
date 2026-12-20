@@ -842,7 +842,8 @@ const RadianceCascadesPipelines = struct {
     downsample_layout: ComputeLayout = .{},
     downsample: vk.Pipeline = .null,
     trace_layout: ComputeLayout = .{},
-    trace: vk.Pipeline = .null,
+    trace_full_resolution: vk.Pipeline = .null,
+    trace_half_resolution: vk.Pipeline = .null,
     project_layout: ComputeLayout = .{},
     project: vk.Pipeline = .null,
     gather_layout: ComputeLayout = .{},
@@ -965,7 +966,8 @@ const RadianceCascadesPipelines = struct {
                 downsampled_formats.entry_point,
                 downsample_layout,
             ),
-            computePipelineInfo(shader_module, "traceCascadeMain", trace_layout),
+            computePipelineInfo(shader_module, "traceCascadeFullResolutionMain", trace_layout),
+            computePipelineInfo(shader_module, "traceCascadeHalfResolutionMain", trace_layout),
             computePipelineInfo(shader_module, "projectProbeMain", project_layout),
             computePipelineInfo(
                 shader_module,
@@ -1136,11 +1138,12 @@ const RadianceCascadesPipelines = struct {
             .downsample_layout = downsample_layout,
             .downsample = compute_pipelines[0],
             .trace_layout = trace_layout,
-            .trace = compute_pipelines[1],
+            .trace_full_resolution = compute_pipelines[1],
+            .trace_half_resolution = compute_pipelines[2],
             .project_layout = project_layout,
-            .project = compute_pipelines[2],
+            .project = compute_pipelines[3],
             .gather_layout = gather_layout,
-            .gather = compute_pipelines[3],
+            .gather = compute_pipelines[4],
             .upsample_descriptor_set_layout = upsample_descriptor_set_layout,
             .upsample_layout = upsample_layout,
             .upsample_additive = graphics_pipelines[0],
@@ -1150,7 +1153,8 @@ const RadianceCascadesPipelines = struct {
 
     fn deinit(self: *RadianceCascadesPipelines, device: *const Device) void {
         assert(self.downsample != .null);
-        assert(self.trace != .null);
+        assert(self.trace_full_resolution != .null);
+        assert(self.trace_half_resolution != .null);
         assert(self.project != .null);
         assert(self.gather != .null);
         assert(self.upsample_additive != .null);
@@ -1170,7 +1174,8 @@ const RadianceCascadesPipelines = struct {
         self.gather_layout.deinit(vk_device, logical_device);
         vk_device.destroyPipeline(logical_device, self.project, null);
         self.project_layout.deinit(vk_device, logical_device);
-        vk_device.destroyPipeline(logical_device, self.trace, null);
+        vk_device.destroyPipeline(logical_device, self.trace_half_resolution, null);
+        vk_device.destroyPipeline(logical_device, self.trace_full_resolution, null);
         self.trace_layout.deinit(vk_device, logical_device);
         vk_device.destroyPipeline(logical_device, self.downsample, null);
         self.downsample_layout.deinit(vk_device, logical_device);
@@ -1364,7 +1369,7 @@ pub fn deinit(self: *Self, device: *const Device) void {
     assert(self.downsampled.depth.image != .null);
     assert(self.linear_clamp_sampler.handle != .null);
     assert(self.half_resolution.irradiance.image != .null);
-    assert(self.pipelines.trace != .null);
+    assert(self.pipelines.trace_full_resolution != .null);
 
     var buffer_index: u32 = frames_in_flight_max;
     while (buffer_index > 0) {
@@ -1753,7 +1758,8 @@ fn recordCascades(
     active_cascade_count: u32,
 ) void {
     assert(self.pipelines.downsample != .null);
-    assert(self.pipelines.trace != .null);
+    assert(self.pipelines.trace_full_resolution != .null);
+    assert(self.pipelines.trace_half_resolution != .null);
     assert(self.pipelines.project != .null);
     assert(self.pipelines.gather != .null);
     assert(self.atlas.radiance[0].image != .null);
@@ -1856,7 +1862,6 @@ fn recordCascades(
     const downsampled_radiance_info = readImageInfo(self.downsampled.radiance.view);
     const downsampled_depth_info = readImageInfo(self.downsampled.depth.view);
     const interval_zero_pixels = layout.intervalZeroPixels(gi.cascade_zero_distance_scale);
-    vk_device.cmdBindPipeline(command_buffer, .compute, self.pipelines.trace);
     var cascade_step: u32 = active_cascade_count;
     while (cascade_step > 0) {
         cascade_step -= 1;
@@ -1883,6 +1888,11 @@ fn recordCascades(
         );
         const step_count = std.math.clamp(step_count_exact, 1, march_step_count_max);
 
+        const trace_pipeline = if (step_pixels == 1)
+            self.pipelines.trace_full_resolution
+        else
+            self.pipelines.trace_half_resolution;
+        vk_device.cmdBindPipeline(command_buffer, .compute, trace_pipeline);
         const parent_radiance_info = readImageInfo(atlas.radiance[parent_parity].view);
         const parent_mask_info = readImageInfo(atlas.mask[parent_parity].view);
         const target_radiance_info = storageImageInfo(atlas.radiance[parity].view);

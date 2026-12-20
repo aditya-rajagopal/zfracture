@@ -903,16 +903,34 @@ uint4 injectSkyRadiance(uint4 occluded, SliceFrame frame, inout float3 band_radi
     return uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
 }
 
+// Cascades marched pixel by pixel in the full-resolution Hi-Z and HDR images
+// (`step_pixels == 1`).
+[shader("compute")]
+[numthreads(4, 16, 1)]
+void traceCascadeFullResolutionMain(
+    uint3 thread_id : SV_DispatchThreadID,
+    uniform CascadePushConstants push
+) {
+    traceCascade(thread_id, push, true);
+}
+
+// Cascades marched with bilinear taps of the half-resolution images (`step_pixels > 1`). A
+// separate pipeline because each sampling path alone needs fewer registers, so more threads stay
+// resident to hide texture latency.
+[shader("compute")]
+[numthreads(4, 16, 1)]
+void traceCascadeHalfResolutionMain(
+    uint3 thread_id : SV_DispatchThreadID,
+    uniform CascadePushConstants push
+) {
+    traceCascade(thread_id, push, false);
+}
+
 // One thread per (probe, longitude). Marches the screen ray over this cascade's interval at
 // step midpoints, treating every depth sample as a slab `occluder_thickness` deep behind its
 // front face. Newly occluded bits take the sample's radiance; earlier samples win. Then merges
 // the parent cascade over the bits this interval left free.
-[shader("compute")]
-[numthreads(4, 16, 1)]
-void traceCascadeMain(
-    uint3 thread_id : SV_DispatchThreadID,
-    uniform CascadePushConstants push
-) {
+void traceCascade(uint3 thread_id, CascadePushConstants push, bool full_resolution) {
     uint probe_x = thread_id.x;
     uint row = thread_id.y;
     uint probe_y = row / push.longitude_count;
@@ -970,7 +988,7 @@ void traceCascadeMain(
 
         float3 sample_view;
         float3 sample_radiance;
-        if (push.step_pixels == 1u) {
+        if (full_resolution) {
             // Full resolution: point-sample the pixel the ray crosses. Issue depth and radiance
             // loads together so memory latencies overlap.
             int2 sample_pixel = int2(sample_position);
@@ -1007,7 +1025,7 @@ void traceCascadeMain(
         float3 back_offset = front_offset - gi.occluder_thickness * viewAxisAt(sample_view);
         float front_latitude;
         float back_latitude;
-        if (push.step_pixels == 1u) {
+        if (full_resolution) {
             // Pixel-centered samples can lie slightly off the marched ray, so measure elevation
             // in the sample's own slice and place it at the same elevation in `frame`.
             float3 sample_tangent = front_offset - dot(front_offset, view_axis) * view_axis;
