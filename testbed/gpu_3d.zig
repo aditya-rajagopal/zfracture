@@ -28,6 +28,16 @@ const Environment3D = Renderer.Environment3D;
 const CommandBuffer3D = Renderer.CommandBuffer3D;
 const DrawStats3D = Renderer.DrawStats3D;
 
+const dungeon = @import("dungeon_scene.zig");
+const DungeonAssets = dungeon.DungeonAssets;
+const SceneCamera = dungeon.SceneCamera;
+const WorkTimingSummary = dungeon.WorkTimingSummary;
+const WorkTimingHistory = dungeon.WorkTimingHistory;
+const background_clear_srgb = dungeon.background_clear_srgb;
+const buildSceneLighting = dungeon.buildSceneLighting;
+const ticksToNs = dungeon.ticksToNs;
+const paceMinimizedFrame = dungeon.paceMinimizedFrame;
+
 const FoxLayer = enum {
     locomotion,
     look_around,
@@ -36,35 +46,9 @@ const FoxLayer = enum {
 const roaming_fox_count: u32 = 3;
 const fox_model_scale: f32 = 0.015;
 
-// sRGB background equivalent to linear `(0.015, 0.017, 0.024)`.
-const background_clear_srgb: fr.Color = .{ .r = 0.130, .g = 0.139, .b = 0.168, .a = 1.0 };
-
-const PBRTextureSet = struct {
-    base_color: fr.TextureSRGB,
-    orm: fr.TextureLinear,
-    normal: fr.TextureLinear,
-};
-
 const SceneAssets = struct {
-    courtyard_floor: MeshHandle,
-    wing_floor: MeshHandle,
-    shrine_floor: MeshHandle,
-    mud_garden_floor: MeshHandle,
-    brick_walls: [brick_dungeon_walls.len]MeshHandle,
-    metal_walls: [metallic_accent_walls.len]MeshHandle,
-    pillar_shaft: MeshHandle,
-    pillar_plinth: MeshHandle,
-    shrine_dais: MeshHandle,
-    receiver_column: MeshHandle,
-    cube: MeshHandle,
+    dungeon: DungeonAssets,
     pyramid: MeshHandle,
-    cobblestone_srgb: fr.TextureSRGB,
-    courtyard_wet_orm: fr.TextureLinear,
-    courtyard_wet_normal: fr.TextureLinear,
-    bricks: PBRTextureSet,
-    mud: PBRTextureSet,
-    marble: PBRTextureSet,
-    metal: PBRTextureSet,
     avocado: ModelHandle,
     water_bottle: ModelHandle,
     fox_model: SkinnedModelHandle,
@@ -72,8 +56,6 @@ const SceneAssets = struct {
     fox_clips: [3]animation.ClipHandle,
     fox_neck_head_mask: animation.MaskHandle,
     fox_head_node: ?u16,
-    character_large: SkinnedModelHandle,
-    font: fr.TexturePremultipliedSRGB,
 };
 
 const RoamingFoxRender = struct {
@@ -269,7 +251,7 @@ pub fn main(init: std.process.Init) !void {
         .application_name = "gpu-3d-testbed",
         .preferred_present_mode = .immediate_khr,
         .enable_validation = (builtin.mode == .debug),
-        .enable_gpu_timestamps = true,
+        .gpu_timing_mode = .passes,
         .scene_3d = .{},
     });
     defer renderer.deinit(gpa);
@@ -361,7 +343,7 @@ pub fn main(init: std.process.Init) !void {
     var direction_multiplier: u32 = launch.direction_multiplier;
     var use_punchy_look = true;
     var bloom_enabled = launch.bloom_enabled;
-    var gpu_timestamps_enabled = renderer.gpuTimestampsEnabled();
+    var gpu_passes_enabled = renderer.gpuTimingMode() == .passes;
     var hud_visible = launch.hud_visible;
     var exposure_ev: f32 = launch.exposure_ev;
     var presented_frame_count: u32 = 0;
@@ -502,11 +484,11 @@ pub fn main(init: std.process.Init) !void {
             bloom_enabled = !bloom_enabled;
             std.log.info("Bloom: {s}", .{if (bloom_enabled) "on" else "off"});
         }
-        if (action.toggle_gpu_timestamps) {
-            gpu_timestamps_enabled = !gpu_timestamps_enabled;
-            renderer.setGPUTimestampsEnabled(gpu_timestamps_enabled);
+        if (action.toggle_gpu_passes) {
+            gpu_passes_enabled = !gpu_passes_enabled;
+            renderer.setGPUTimingMode(if (gpu_passes_enabled) .passes else .total);
             work_timings = .{};
-            std.log.info("GPU timestamps: {s}", .{if (gpu_timestamps_enabled) "on" else "off"});
+            std.log.info("GPU pass timings: {s}", .{if (gpu_passes_enabled) "on" else "off"});
         }
         if (action.toggle_hud) {
             hud_visible = !hud_visible;
@@ -541,7 +523,7 @@ pub fn main(init: std.process.Init) !void {
                 io,
                 gpa,
                 reload_scratch_arena.allocator(),
-                assets.cobblestone_srgb,
+                assets.dungeon.cobblestone_srgb,
                 next_path,
                 .{},
             )) {
@@ -595,7 +577,17 @@ pub fn main(init: std.process.Init) !void {
             debug_hiz_mip = @min(debug_hiz_mip, hiz_mip_max);
         }
 
-        scene_camera.update(input_state, action, drawable_size.height, delta_time_seconds);
+        scene_camera.update(.{
+            .move_forward = input_state.move_forward,
+            .move_backward = input_state.move_backward,
+            .move_left = input_state.move_left,
+            .move_right = input_state.move_right,
+            .scroll_steps = action.scroll_steps,
+            .orbit_delta_x = action.orbit_delta_x,
+            .orbit_delta_y = action.orbit_delta_y,
+            .pan_delta_x = action.pan_delta_x,
+            .pan_delta_y = action.pan_delta_y,
+        }, drawable_size.height, delta_time_seconds);
 
         const aspect_ratio: f32 = @as(f32, @floatFromInt(drawable_size.width)) /
             @as(f32, @floatFromInt(drawable_size.height));
@@ -681,7 +673,7 @@ pub fn main(init: std.process.Init) !void {
             recordHudOverlay(
                 command_buffer,
                 drawable_size,
-                assets.font,
+                assets.dungeon.font,
                 scene_camera.modeLabel(),
                 debug_view,
                 debug_hiz_mip,
@@ -696,7 +688,7 @@ pub fn main(init: std.process.Init) !void {
                 active_render_scale,
                 use_punchy_look,
                 bloom_enabled,
-                gpu_timestamps_enabled,
+                gpu_passes_enabled,
                 exposure_ev,
                 animation_paused,
                 animation_store.clipName(assets.fox_clips[@as(usize, active_fox_clip_index)]),
@@ -860,180 +852,13 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-fn loadPBRTextureSet(
-    io: std.Io,
-    gpa: std.mem.Allocator,
-    renderer: *VulkanRenderer,
-    png_scratch_arena: *std.heap.ArenaAllocator,
-    base_color_path: []const u8,
-    orm_path: []const u8,
-    normal_path: []const u8,
-) PBRTextureSet {
-    assert(base_color_path.len > 0);
-    assert(orm_path.len > 0);
-    assert(normal_path.len > 0);
-
-    const base_color = renderer.loadTextureSRGB(
-        io,
-        gpa,
-        png_scratch_arena.allocator(),
-        base_color_path,
-        .{},
-    );
-    assert(base_color != .missing_texture);
-    _ = png_scratch_arena.reset(.retain_capacity);
-
-    const orm = renderer.loadTextureLinear(
-        io,
-        gpa,
-        png_scratch_arena.allocator(),
-        orm_path,
-        .{},
-    );
-    assert(orm != .missing_texture);
-    _ = png_scratch_arena.reset(.retain_capacity);
-
-    const normal = renderer.loadTextureLinear(
-        io,
-        gpa,
-        png_scratch_arena.allocator(),
-        normal_path,
-        .{},
-    );
-    assert(normal != .missing_texture);
-    _ = png_scratch_arena.reset(.retain_capacity);
-
-    return .{
-        .base_color = base_color,
-        .orm = orm,
-        .normal = normal,
-    };
-}
-
 fn loadSceneAssets(
     io: std.Io,
     gpa: std.mem.Allocator,
     renderer: *VulkanRenderer,
     animation_store: *animation.AnimationStore,
 ) !SceneAssets {
-    var png_scratch_arena = std.heap.ArenaAllocator.init(gpa);
-    defer png_scratch_arena.deinit();
-
-    const cobblestone_srgb = renderer.loadTextureSRGB(
-        io,
-        gpa,
-        png_scratch_arena.allocator(),
-        "assets/textures/cobblestone.png",
-        .{},
-    );
-    assert(cobblestone_srgb != .missing_texture);
-    _ = png_scratch_arena.reset(.retain_capacity);
-
-    const bricks = loadPBRTextureSet(
-        io,
-        gpa,
-        renderer,
-        &png_scratch_arena,
-        "assets/textures/pbr/bricks_color.png",
-        "assets/textures/pbr/bricks_orm.png",
-        "assets/textures/pbr/bricks_normal.png",
-    );
-    const mud = loadPBRTextureSet(
-        io,
-        gpa,
-        renderer,
-        &png_scratch_arena,
-        "assets/textures/pbr/mud_color.png",
-        "assets/textures/pbr/mud_orm.png",
-        "assets/textures/pbr/mud_normal.png",
-    );
-    const marble = loadPBRTextureSet(
-        io,
-        gpa,
-        renderer,
-        &png_scratch_arena,
-        "assets/textures/pbr/marble_color.png",
-        "assets/textures/pbr/marble_vein_orm.png",
-        "assets/textures/pbr/marble_normal.png",
-    );
-    const metal = loadPBRTextureSet(
-        io,
-        gpa,
-        renderer,
-        &png_scratch_arena,
-        "assets/textures/pbr/metal_color.png",
-        "assets/textures/pbr/metal_orm.png",
-        "assets/textures/pbr/metal_normal.png",
-    );
-
-    const procedural_surface = try generateProceduralSurfaceTextures(
-        renderer,
-        &png_scratch_arena,
-    );
-
-    const courtyard_floor = try renderer.createMesh(
-        &courtyard_floor_vertices,
-        &unit_cube_indices,
-    );
-    const wing_floor = try renderer.createMesh(&wing_floor_vertices, &unit_cube_indices);
-    const shrine_floor = try renderer.createMesh(&shrine_floor_vertices, &unit_cube_indices);
-    const mud_garden_floor = try renderer.createMesh(
-        &mud_garden_floor_vertices,
-        &unit_cube_indices,
-    );
-
-    // Pre-build world-scaled box meshes for each brick and metal wall segment so textures tile at
-    // uniform world texel density without horizontal stretching along long corridor walls.
-    var brick_walls: [brick_dungeon_walls.len]MeshHandle = undefined;
-    for (brick_dungeon_walls, 0..) |wall, index| {
-        const vertices = makeWorldScaledBoxVertices(
-            wall.size_x,
-            wall.size_y,
-            wall.size_z,
-            brick_meters_per_tile,
-        );
-        brick_walls[index] = try renderer.createMesh(&vertices, &unit_cube_indices);
-    }
-    var metal_walls: [metallic_accent_walls.len]MeshHandle = undefined;
-    for (metallic_accent_walls, 0..) |wall, index| {
-        const vertices = makeWorldScaledBoxVertices(
-            wall.size_x,
-            wall.size_y,
-            wall.size_z,
-            metal_meters_per_tile,
-        );
-        metal_walls[index] = try renderer.createMesh(&vertices, &unit_cube_indices);
-    }
-    const pillar_shaft_vertices = makeWorldScaledBoxVertices(
-        0.85,
-        2.85,
-        0.85,
-        brick_meters_per_tile,
-    );
-    const pillar_shaft = try renderer.createMesh(&pillar_shaft_vertices, &unit_cube_indices);
-    const pillar_plinth_vertices = makeWorldScaledBoxVertices(
-        1.15,
-        0.35,
-        1.15,
-        metal_meters_per_tile,
-    );
-    const pillar_plinth = try renderer.createMesh(&pillar_plinth_vertices, &unit_cube_indices);
-    const shrine_dais_vertices = makeWorldScaledBoxVertices(
-        5.4,
-        0.32,
-        3.0,
-        marble_meters_per_tile,
-    );
-    const shrine_dais = try renderer.createMesh(&shrine_dais_vertices, &unit_cube_indices);
-    const receiver_column_vertices = makeWorldScaledBoxVertices(
-        0.70,
-        1.70,
-        0.70,
-        metal_meters_per_tile,
-    );
-    const receiver_column = try renderer.createMesh(&receiver_column_vertices, &unit_cube_indices);
-
-    const cube = try renderer.createMesh(&unit_cube_vertices, &unit_cube_indices);
+    const dungeon_assets = try dungeon.loadDungeonAssets(io, gpa, renderer);
     const pyramid = try renderer.createMesh(&unit_pyramid_vertices, &unit_pyramid_indices);
 
     // @TODO(adi): Move runtime GLB loading to a cooked binary asset format in a later phase.
@@ -1104,41 +929,9 @@ fn loadSceneAssets(
     );
     const fox_head_node = animation_store.findNode(fox_anim.skeleton, "b_Head_05");
 
-    const character_large = try renderer.loadSkinnedGLB(
-        io,
-        gpa,
-        "assets/mesh/character-large.glb",
-        .{},
-    );
-
-    const monogram = fr.Renderer.monogram;
-    const font = try renderer.createTexturePremultipliedSRGB(gpa, .{
-        .width = monogram.width,
-        .height = monogram.height,
-        .pixels = &monogram.pixels,
-    });
-    assert(font != .missing_texture);
-
     return .{
-        .courtyard_floor = courtyard_floor,
-        .wing_floor = wing_floor,
-        .shrine_floor = shrine_floor,
-        .mud_garden_floor = mud_garden_floor,
-        .brick_walls = brick_walls,
-        .metal_walls = metal_walls,
-        .pillar_shaft = pillar_shaft,
-        .pillar_plinth = pillar_plinth,
-        .shrine_dais = shrine_dais,
-        .receiver_column = receiver_column,
-        .cube = cube,
+        .dungeon = dungeon_assets,
         .pyramid = pyramid,
-        .cobblestone_srgb = cobblestone_srgb,
-        .courtyard_wet_orm = procedural_surface.courtyard_wet_orm,
-        .courtyard_wet_normal = procedural_surface.courtyard_wet_normal,
-        .bricks = bricks,
-        .mud = mud,
-        .marble = marble,
-        .metal = metal,
         .avocado = avocado,
         .water_bottle = water_bottle,
         .fox_model = fox_model,
@@ -1146,260 +939,8 @@ fn loadSceneAssets(
         .fox_clips = fox_clips,
         .fox_neck_head_mask = fox_neck_head_mask,
         .fox_head_node = fox_head_node,
-        .character_large = character_large,
-        .font = font,
     };
 }
-
-const ProceduralSurfaceTextures = struct {
-    courtyard_wet_orm: fr.TextureLinear,
-    courtyard_wet_normal: fr.TextureLinear,
-};
-
-fn tileHash(cell_x: u32, cell_y: u32, seed: u32) f32 {
-    var state: u32 = cell_x *% 374_761_393 +% cell_y *% 668_265_263 +% seed *% 2_246_822_519;
-    state = (state ^ (state >> 13)) *% 1_274_126_177;
-    state ^= state >> 16;
-    const denominator: f32 = @floatFromInt(@as(u32, 0x0100_0000));
-    return @as(f32, @floatFromInt(state & 0x00FF_FFFF)) / denominator;
-}
-
-/// Seamless tileable value noise over `[0, 1)^2` with integer frequency `period`.
-fn tileValueNoise(u: f32, v: f32, period: u32, seed: u32) f32 {
-    assert(period > 0);
-    const period_f: f32 = @floatFromInt(period);
-    const scaled_x = u * period_f;
-    const scaled_y = v * period_f;
-    const base_x_i: i32 = @intFromFloat(@floor(scaled_x));
-    const base_y_i: i32 = @intFromFloat(@floor(scaled_y));
-    const frac_x = scaled_x - @floor(scaled_x);
-    const frac_y = scaled_y - @floor(scaled_y);
-    const smooth_x = frac_x * frac_x * (3.0 - 2.0 * frac_x);
-    const smooth_y = frac_y * frac_y * (3.0 - 2.0 * frac_y);
-
-    const period_i: i32 = @intCast(period);
-    const x0: u32 = @intCast(@mod(base_x_i, period_i));
-    const y0: u32 = @intCast(@mod(base_y_i, period_i));
-    const x1: u32 = @intCast(@mod(base_x_i + 1, period_i));
-    const y1: u32 = @intCast(@mod(base_y_i + 1, period_i));
-
-    const c00 = tileHash(x0, y0, seed);
-    const c10 = tileHash(x1, y0, seed);
-    const c01 = tileHash(x0, y1, seed);
-    const c11 = tileHash(x1, y1, seed);
-    const top = c00 + (c10 - c00) * smooth_x;
-    const bottom = c01 + (c11 - c01) * smooth_x;
-    return top + (bottom - top) * smooth_y;
-}
-
-fn tileFbm(u: f32, v: f32, base_period: u32, seed: u32) f32 {
-    assert(base_period > 0);
-    const n0 = tileValueNoise(u, v, base_period, seed);
-    const n1 = tileValueNoise(u, v, base_period * 2, seed +% 17);
-    const n2 = tileValueNoise(u, v, base_period * 4, seed +% 53);
-    return n0 * 0.57 + n1 * 0.29 + n2 * 0.14;
-}
-
-fn smoothstepFloat(edge0: f32, edge1: f32, x: f32) f32 {
-    assert(edge1 > edge0);
-    const t = std.math.clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
-    return t * t * (3.0 - 2.0 * t);
-}
-
-fn encodeUnorm8(value: f32) u8 {
-    assert(std.math.isFinite(value));
-    return @intFromFloat(@round(std.math.clamp(value, 0.0, 1.0) * 255.0));
-}
-
-/// Generates the tileable procedural courtyard cobblestone ORM and normal textures (wet puddles in
-/// the mortar grooves) at startup.
-fn generateProceduralSurfaceTextures(
-    renderer: *VulkanRenderer,
-    scratch_arena: *std.heap.ArenaAllocator,
-) !ProceduralSurfaceTextures {
-    const size: u32 = 256;
-    const pixel_count: usize = @as(usize, size) * @as(usize, size);
-    const byte_count: usize = pixel_count * 4;
-    defer _ = scratch_arena.reset(.retain_capacity);
-    const scratch = scratch_arena.allocator();
-
-    const height_field = try scratch.alloc(f32, pixel_count);
-    const puddle_mask = try scratch.alloc(f32, pixel_count);
-    const rgba_bytes = try scratch.alloc(u8, byte_count);
-
-    const size_f: f32 = @floatFromInt(size);
-    const stone_grid: f32 = 6.0;
-
-    // --- 1. Courtyard wet cobblestone ORM + puddle-masked heightfield ---
-    for (0..@as(usize, size)) |y_index| {
-        const v = (@as(f32, @floatFromInt(y_index)) + 0.5) / size_f;
-        const row_f = @floor(v * stone_grid);
-        const row_shift: f32 = if ((@as(u32, @intFromFloat(row_f)) & 1) != 0) 0.5 else 0.0;
-        for (0..@as(usize, size)) |x_index| {
-            const u = (@as(f32, @floatFromInt(x_index)) + 0.5) / size_f;
-            const flat_index = y_index * @as(usize, size) + x_index;
-
-            const puddle_noise = tileFbm(u, v, 2, 101);
-            const wetness = smoothstepFloat(0.42, 0.58, puddle_noise);
-            const damp_rim = smoothstepFloat(0.28, 0.48, puddle_noise);
-            puddle_mask[flat_index] = wetness;
-
-            // Staggered rounded cobblestone cells for subtle stone bevels and mortar AO.
-            const cell_u = @mod(u * stone_grid + row_shift, 1.0);
-            const cell_v = @mod(v * stone_grid, 1.0);
-            const dist_edge_u = @min(cell_u, 1.0 - cell_u);
-            const dist_edge_v = @min(cell_v, 1.0 - cell_v);
-            const bevel_u = smoothstepFloat(0.03, 0.16, dist_edge_u);
-            const bevel_v = smoothstepFloat(0.03, 0.16, dist_edge_v);
-            const stone_profile = bevel_u * bevel_v;
-            const micro_grain = tileFbm(u, v, 8, 211);
-            const raw_height = stone_profile * (0.78 + 0.22 * micro_grain);
-            // Standing water fills low mortar grooves and flattens puddle surfaces.
-            height_field[flat_index] = raw_height * (1.0 - wetness);
-
-            const dry_roughness = 0.42 + 0.20 * micro_grain;
-            const damp_roughness = dry_roughness - 0.14 * damp_rim;
-            const roughness = damp_roughness + (0.06 - damp_roughness) * wetness;
-            const dry_ao = 0.60 + 0.40 * stone_profile;
-            const ao = dry_ao + (1.0 - dry_ao) * wetness;
-
-            const offset = flat_index * 4;
-            rgba_bytes[offset + 0] = encodeUnorm8(ao);
-            rgba_bytes[offset + 1] = encodeUnorm8(roughness);
-            rgba_bytes[offset + 2] = 0;
-            rgba_bytes[offset + 3] = 255;
-        }
-    }
-    const courtyard_wet_orm = try renderer.createTextureLinear(
-        size,
-        size,
-        rgba_bytes,
-        "procedural:courtyard_wet_orm",
-        .{},
-    );
-    assert(courtyard_wet_orm != .missing_texture);
-
-    // --- 2. Courtyard wet cobblestone tangent-space normal map (flat inside puddles) ---
-    const bump_strength: f32 = 2.4;
-    for (0..@as(usize, size)) |y_index| {
-        const y_prev: usize = if (y_index == 0) @as(usize, size - 1) else y_index - 1;
-        const y_next: usize = if (y_index + 1 == size) 0 else y_index + 1;
-        for (0..@as(usize, size)) |x_index| {
-            const x_prev: usize = if (x_index == 0) @as(usize, size - 1) else x_index - 1;
-            const x_next: usize = if (x_index + 1 == size) 0 else x_index + 1;
-            const flat_index = y_index * @as(usize, size) + x_index;
-
-            const h_left = height_field[y_index * @as(usize, size) + x_prev];
-            const h_right = height_field[y_index * @as(usize, size) + x_next];
-            const h_up = height_field[y_prev * @as(usize, size) + x_index];
-            const h_down = height_field[y_next * @as(usize, size) + x_index];
-
-            const flatness = 1.0 - puddle_mask[flat_index];
-            // `makeQuadFace` top face has `B = cross(N, T) = (0, 0, -1) = -dP/dv`, so `+B`
-            // points toward `y_prev` (`h_up`) and a convex bump tilts `+B` when `h_down > h_up`.
-            const dx = (h_left - h_right) * bump_strength * flatness;
-            const dy = (h_down - h_up) * bump_strength * flatness;
-            const normal = Vec3.init(dx, dy, 1.0).normalize();
-
-            const offset = flat_index * 4;
-            rgba_bytes[offset + 0] = encodeUnorm8(normal.x * 0.5 + 0.5);
-            rgba_bytes[offset + 1] = encodeUnorm8(normal.y * 0.5 + 0.5);
-            rgba_bytes[offset + 2] = encodeUnorm8(normal.z * 0.5 + 0.5);
-            rgba_bytes[offset + 3] = 255;
-        }
-    }
-    const courtyard_wet_normal = try renderer.createTextureLinear(
-        size,
-        size,
-        rgba_bytes,
-        "procedural:courtyard_wet_normal",
-        .{},
-    );
-    assert(courtyard_wet_normal != .missing_texture);
-
-    return .{
-        .courtyard_wet_orm = courtyard_wet_orm,
-        .courtyard_wet_normal = courtyard_wet_normal,
-    };
-}
-
-const wall_height: f32 = 2.6;
-const parapet_height: f32 = 0.85;
-const wall_thickness: f32 = 0.55;
-const brick_meters_per_tile: f32 = 2.2;
-const metal_meters_per_tile: f32 = 2.2;
-const marble_meters_per_tile: f32 = 3.0;
-const mud_meters_per_tile: f32 = 2.4;
-
-const WallSegment = struct {
-    center_x: f32,
-    center_z: f32,
-    size_x: f32,
-    size_y: f32,
-    size_z: f32,
-
-    fn init(
-        center_x: f32,
-        center_z: f32,
-        size_x: f32,
-        size_y: f32,
-        size_z: f32,
-    ) WallSegment {
-        return .{
-            .center_x = center_x,
-            .center_z = center_z,
-            .size_x = size_x,
-            .size_y = size_y,
-            .size_z = size_z,
-        };
-    }
-};
-
-const brick_dungeon_walls = [_]WallSegment{
-    // Wing south parapets.
-    WallSegment.init(-12.0, 6.0, 9.2, parapet_height, wall_thickness),
-    WallSegment.init(12.0, 6.0, 9.2, parapet_height, wall_thickness),
-    // Courtyard low south parapet split by a 4.0m south entrance.
-    WallSegment.init(-4.5, 6.0, 4.2, parapet_height, wall_thickness),
-    WallSegment.init(4.5, 6.0, 4.2, parapet_height, wall_thickness),
-    // North Shrine outer walls (north z = -15, west x = -7, east x = +7).
-    WallSegment.init(0.0, -15.0, 13.2, wall_height, wall_thickness),
-    WallSegment.init(-7.0, -10.5, wall_thickness, wall_height, 8.2),
-    WallSegment.init(7.0, -10.5, wall_thickness, wall_height, 8.2),
-    // South Fox Garden outer walls (west x = -7, east x = +7, low south parapet z = +15).
-    WallSegment.init(-7.0, 10.5, wall_thickness, wall_height, 8.2),
-    WallSegment.init(7.0, 10.5, wall_thickness, wall_height, 8.2),
-    WallSegment.init(0.0, 15.0, 13.2, parapet_height, wall_thickness),
-    // West doorway divider at x = -7 (3.2m open doorway z in [-1.6, 1.6]).
-    WallSegment.init(-7.0, -3.9, wall_thickness, wall_height, 3.4),
-    WallSegment.init(-7.0, 3.9, wall_thickness, wall_height, 3.4),
-    // East doorway divider at x = +7 (3.2m open doorway z in [-1.6, 1.6]).
-    WallSegment.init(7.0, -3.9, wall_thickness, wall_height, 3.4),
-    WallSegment.init(7.0, 3.9, wall_thickness, wall_height, 3.4),
-    // North doorway divider at z = -6 (3.6m open doorway x in [-1.8, 1.8]).
-    WallSegment.init(-4.5, -6.0, 4.2, wall_height, wall_thickness),
-    WallSegment.init(4.5, -6.0, 4.2, wall_height, wall_thickness),
-    // Interior GI baffle in West Sanctum (blocks cyan emitter horizontally).
-    WallSegment.init(-12.0, -1.2, 0.5, 2.2, 4.0),
-    // Interior divider in East Chamber (isolates north green vs. south magenta emitters).
-    WallSegment.init(13.4, 0.0, 6.2, 2.3, 0.5),
-};
-
-const metallic_accent_walls = [_]WallSegment{
-    // West Sanctum outer walls (x = -17, north z = -6).
-    WallSegment.init(-17.0, 0.0, wall_thickness, wall_height, 11.2),
-    WallSegment.init(-12.0, -6.0, 9.2, wall_height, wall_thickness),
-    // East Chamber outer walls (x = +17, north z = -6).
-    WallSegment.init(17.0, 0.0, wall_thickness, wall_height, 11.2),
-    WallSegment.init(12.0, -6.0, 9.2, wall_height, wall_thickness),
-};
-
-const PillarSpec = struct {
-    x: f32,
-    z: f32,
-    width: f32 = 0.85,
-    height: f32 = 2.85,
-};
 
 const EmitterSpec = struct {
     x: f32,
@@ -1423,289 +964,7 @@ fn recordDungeonScene(
     assert(std.math.isFinite(elapsed_seconds));
     assert(elapsed_seconds >= 0.0);
 
-    // --- 1. Tiled room floors (top surface sits cleanly at y = 0.0) ---
-    // Central Courtyard: damp cobblestone (`r ~0.36..0.62`) with flat puddles (`r ~0.06`).
-    const courtyard_floor_material = command_buffer.pushMaterial(.{
-        .base_color = .{ 0.92, 0.92, 0.94, 1.0 },
-        .roughness = 1.0,
-        .metallic = 0.0,
-        .normal_scale = 0.55,
-        .occlusion_strength = 0.85,
-        .base_color_texture = assets.cobblestone_srgb,
-        .orm_texture = assets.courtyard_wet_orm,
-        .normal_texture = assets.courtyard_wet_normal,
-    });
-    command_buffer.pushMesh(
-        assets.courtyard_floor,
-        Transform.init(Vec3.init(0.0, -0.2, 0.0), Quaternion.identity, Vec3.init(14.0, 0.4, 12.0)),
-        courtyard_floor_material,
-    );
-    // North Crimson Shrine: polished veined marble floor (`Marble012`, `r ~0.04..0.14`).
-    const shrine_floor_material = command_buffer.pushMaterial(.{
-        .base_color = .{ 0.74, 0.74, 0.78, 1.0 },
-        .roughness = 1.0,
-        .metallic = 0.0,
-        .normal_scale = 0.60,
-        .base_color_texture = assets.marble.base_color,
-        .orm_texture = assets.marble.orm,
-        .normal_texture = assets.marble.normal,
-    });
-    command_buffer.pushMesh(
-        assets.shrine_floor,
-        Transform.init(
-            Vec3.init(0.0, -0.2, -10.5),
-            Quaternion.identity,
-            Vec3.init(14.0, 0.4, 9.0),
-        ),
-        shrine_floor_material,
-    );
-    // South Fox Garden: damp brown mud (`brown_mud_03`) near its authored roughness
-    // (`r ~0.42..0.56`), so ridges glint without washing out the crevices.
-    const south_garden_floor_material = command_buffer.pushMaterial(.{
-        .base_color = .{ 1.0, 1.0, 1.0, 1.0 },
-        .roughness = 0.95,
-        .metallic = 0.0,
-        .normal_scale = 0.90,
-        .occlusion_strength = 0.85,
-        .base_color_texture = assets.mud.base_color,
-        .orm_texture = assets.mud.orm,
-        .normal_texture = assets.mud.normal,
-    });
-    command_buffer.pushMesh(
-        assets.mud_garden_floor,
-        Transform.init(
-            Vec3.init(0.0, -0.2, 10.5),
-            Quaternion.identity,
-            Vec3.init(14.0, 0.4, 9.0),
-        ),
-        south_garden_floor_material,
-    );
-    // West Arcane Sanctum & East Alchemist Chamber: dark tinted polished veined marble floors.
-    const west_floor_material = command_buffer.pushMaterial(.{
-        .base_color = .{ 0.36, 0.41, 0.50, 1.0 },
-        .roughness = 1.0,
-        .metallic = 0.0,
-        .normal_scale = 0.60,
-        .base_color_texture = assets.marble.base_color,
-        .orm_texture = assets.marble.orm,
-        .normal_texture = assets.marble.normal,
-    });
-    command_buffer.pushMesh(
-        assets.wing_floor,
-        Transform.init(
-            Vec3.init(-12.0, -0.2, 0.0),
-            Quaternion.identity,
-            Vec3.init(10.0, 0.4, 12.0),
-        ),
-        west_floor_material,
-    );
-    const east_floor_material = command_buffer.pushMaterial(.{
-        .base_color = .{ 0.36, 0.45, 0.38, 1.0 },
-        .roughness = 1.0,
-        .metallic = 0.0,
-        .normal_scale = 0.60,
-        .base_color_texture = assets.marble.base_color,
-        .orm_texture = assets.marble.orm,
-        .normal_texture = assets.marble.normal,
-    });
-    command_buffer.pushMesh(
-        assets.wing_floor,
-        Transform.init(
-            Vec3.init(12.0, -0.2, 0.0),
-            Quaternion.identity,
-            Vec3.init(10.0, 0.4, 12.0),
-        ),
-        east_floor_material,
-    );
-
-    // --- 2. Brick masonry walls/baffles paired with scratched galvanized metal wing walls ---
-    // Brick (`Bricks059`) beside galvanized metal (`Metal004`), so dielectric and metallic
-    // highlights appear in the same view.
-    const brick_wall_material = command_buffer.pushMaterial(.{
-        .base_color = .{ 0.86, 0.84, 0.82, 1.0 },
-        .roughness = 1.0,
-        .metallic = 0.0,
-        .normal_scale = 1.0,
-        .occlusion_strength = 0.85,
-        .base_color_texture = assets.bricks.base_color,
-        .orm_texture = assets.bricks.orm,
-        .normal_texture = assets.bricks.normal,
-    });
-    for (brick_dungeon_walls, 0..) |wall, index| {
-        command_buffer.pushMesh(
-            assets.brick_walls[index],
-            Transform.init(
-                Vec3.init(wall.center_x, wall.size_y * 0.5, wall.center_z),
-                Quaternion.identity,
-                Vec3.init(wall.size_x, wall.size_y, wall.size_z),
-            ),
-            brick_wall_material,
-        );
-    }
-
-    const metallic_wall_material = command_buffer.pushMaterial(.{
-        .base_color = .{ 0.86, 0.89, 0.94, 1.0 },
-        .roughness = 1.0,
-        .metallic = 1.0,
-        .normal_scale = 0.85,
-        .occlusion_strength = 0.80,
-        .base_color_texture = assets.metal.base_color,
-        .orm_texture = assets.metal.orm,
-        .normal_texture = assets.metal.normal,
-    });
-    for (metallic_accent_walls, 0..) |wall, index| {
-        command_buffer.pushMesh(
-            assets.metal_walls[index],
-            Transform.init(
-                Vec3.init(wall.center_x, wall.size_y * 0.5, wall.center_z),
-                Quaternion.identity,
-                Vec3.init(wall.size_x, wall.size_y, wall.size_z),
-            ),
-            metallic_wall_material,
-        );
-    }
-
-    // --- 3. Corner pilasters, doorway jambs, freestanding columns, pedestals & shrine dais ---
-    const pillars = [_]PillarSpec{
-        // Outer & junction corner pilasters (wider + taller than walls to avoid Z-fighting).
-        .{ .x = -17.0, .z = -6.0, .width = 0.95, .height = 2.85 },
-        .{ .x = -17.0, .z = 6.0, .width = 0.95, .height = 1.60 },
-        .{ .x = 17.0, .z = -6.0, .width = 0.95, .height = 2.85 },
-        .{ .x = 17.0, .z = 6.0, .width = 0.95, .height = 1.60 },
-        .{ .x = -7.0, .z = -6.0, .width = 0.95, .height = 2.95 },
-        .{ .x = 7.0, .z = -6.0, .width = 0.95, .height = 2.95 },
-        .{ .x = -7.0, .z = 6.0, .width = 0.95, .height = 1.85 },
-        .{ .x = 7.0, .z = 6.0, .width = 0.95, .height = 1.85 },
-        .{ .x = -7.0, .z = -15.0, .width = 0.95, .height = 2.95 },
-        .{ .x = 7.0, .z = -15.0, .width = 0.95, .height = 2.95 },
-        .{ .x = -7.0, .z = 15.0, .width = 0.95, .height = 1.60 },
-        .{ .x = 7.0, .z = 15.0, .width = 0.95, .height = 1.60 },
-        // Doorway jamb pillars (West, East, North, and South entrance).
-        .{ .x = -7.0, .z = -1.9, .width = 0.88, .height = 2.95 },
-        .{ .x = -7.0, .z = 1.9, .width = 0.88, .height = 2.95 },
-        .{ .x = 7.0, .z = -1.9, .width = 0.88, .height = 2.95 },
-        .{ .x = 7.0, .z = 1.9, .width = 0.88, .height = 2.95 },
-        .{ .x = -2.1, .z = -6.0, .width = 0.88, .height = 3.05 },
-        .{ .x = 2.1, .z = -6.0, .width = 0.88, .height = 3.05 },
-        .{ .x = -2.1, .z = 6.0, .width = 0.85, .height = 1.65 },
-        .{ .x = 2.1, .z = 6.0, .width = 0.85, .height = 1.65 },
-        // Courtyard interior columns.
-        .{ .x = -4.6, .z = -3.6, .width = 0.80, .height = 2.80 },
-        .{ .x = 4.6, .z = -3.6, .width = 0.80, .height = 2.80 },
-        .{ .x = -4.6, .z = 3.6, .width = 0.80, .height = 2.80 },
-        .{ .x = 4.6, .z = 3.6, .width = 0.80, .height = 2.80 },
-        // Wing & Shrine interior GI bounce/occlusion columns.
-        .{ .x = -10.0, .z = 3.2, .width = 0.78, .height = 2.60 },
-        .{ .x = -14.2, .z = -3.4, .width = 0.78, .height = 2.60 },
-        .{ .x = 10.2, .z = -3.0, .width = 0.78, .height = 2.60 },
-        .{ .x = 10.2, .z = 3.0, .width = 0.78, .height = 2.60 },
-        .{ .x = -3.8, .z = -10.4, .width = 0.82, .height = 2.90 },
-        .{ .x = 3.8, .z = -10.4, .width = 0.82, .height = 2.90 },
-    };
-    const pillar_material = command_buffer.pushMaterial(.{
-        .base_color = .{ 0.80, 0.78, 0.76, 1.0 },
-        .roughness = 1.0,
-        .metallic = 0.0,
-        .normal_scale = 0.95,
-        .occlusion_strength = 0.85,
-        .base_color_texture = assets.bricks.base_color,
-        .orm_texture = assets.bricks.orm,
-        .normal_texture = assets.bricks.normal,
-    });
-    // Dark scratched iron plinths under the brick columns and pedestals.
-    const plinth_material = command_buffer.pushMaterial(.{
-        .base_color = .{ 0.52, 0.54, 0.58, 1.0 },
-        .roughness = 1.0,
-        .metallic = 1.0,
-        .normal_scale = 0.85,
-        .occlusion_strength = 0.80,
-        .base_color_texture = assets.metal.base_color,
-        .orm_texture = assets.metal.orm,
-        .normal_texture = assets.metal.normal,
-    });
-    // Dark polished marble dais on the lighter Shrine marble floor.
-    const dais_material = command_buffer.pushMaterial(.{
-        .base_color = .{ 0.30, 0.28, 0.32, 1.0 },
-        .roughness = 1.0,
-        .metallic = 0.0,
-        .normal_scale = 0.60,
-        .base_color_texture = assets.marble.base_color,
-        .orm_texture = assets.marble.orm,
-        .normal_texture = assets.marble.normal,
-    });
-    for (pillars) |pillar| {
-        command_buffer.pushMesh(
-            assets.pillar_shaft,
-            Transform.init(
-                Vec3.init(pillar.x, pillar.height * 0.5, pillar.z),
-                Quaternion.identity,
-                Vec3.init(pillar.width, pillar.height, pillar.width),
-            ),
-            pillar_material,
-        );
-        command_buffer.pushMesh(
-            assets.pillar_plinth,
-            Transform.init(
-                Vec3.init(pillar.x, 0.14, pillar.z),
-                Quaternion.identity,
-                Vec3.init(pillar.width + 0.28, 0.28, pillar.width + 0.28),
-            ),
-            plinth_material,
-        );
-    }
-
-    // North Shrine dark marble dais, two bronze-tinted metal receiver columns, and GLB pedestals.
-    command_buffer.pushMesh(
-        assets.shrine_dais,
-        Transform.init(
-            Vec3.init(0.0, 0.16, -12.4),
-            Quaternion.identity,
-            Vec3.init(5.4, 0.32, 3.0),
-        ),
-        dais_material,
-    );
-    command_buffer.pushMesh(
-        assets.pillar_plinth,
-        Transform.init(Vec3.init(-2.9, 0.35, 2.4), Quaternion.identity, Vec3.init(1.2, 0.70, 1.2)),
-        plinth_material,
-    );
-    command_buffer.pushMesh(
-        assets.pillar_plinth,
-        Transform.init(
-            Vec3.init(-2.9, 0.35, -2.4),
-            Quaternion.identity,
-            Vec3.init(1.2, 0.70, 1.2),
-        ),
-        plinth_material,
-    );
-    const receiver_material = command_buffer.pushMaterial(.{
-        .base_color = .{ 0.94, 0.78, 0.58, 1.0 },
-        .roughness = 1.0,
-        .metallic = 1.0,
-        .normal_scale = 0.85,
-        .occlusion_strength = 0.80,
-        .base_color_texture = assets.metal.base_color,
-        .orm_texture = assets.metal.orm,
-        .normal_texture = assets.metal.normal,
-    });
-    command_buffer.pushMesh(
-        assets.receiver_column,
-        Transform.init(
-            Vec3.init(-1.8, 0.85, -9.2),
-            Quaternion.identity,
-            Vec3.init(0.70, 1.70, 0.70),
-        ),
-        receiver_material,
-    );
-    command_buffer.pushMesh(
-        assets.receiver_column,
-        Transform.init(
-            Vec3.init(1.8, 0.85, -9.2),
-            Quaternion.identity,
-            Vec3.init(0.70, 1.70, 0.70),
-        ),
-        receiver_material,
-    );
+    dungeon.recordDungeonArchitecture(command_buffer, assets.dungeon, true);
 
     // --- 4. Per-room colored HDR emissive beacons (ready for Phase 9C-2 Radiance Cascades) ---
     const emitters = [_]EmitterSpec{
@@ -1770,7 +1029,7 @@ fn recordDungeonScene(
         const rotation = Quaternion.rotateY(elapsed_seconds * 0.85 + emitter.phase).mul(
             Quaternion.rotateX(elapsed_seconds * 0.45),
         );
-        const mesh = if (emitter.use_pyramid) assets.pyramid else assets.cube;
+        const mesh = if (emitter.use_pyramid) assets.pyramid else assets.dungeon.cube;
         const emitter_transform = Transform.init(
             Vec3.init(emitter.x, hover_y, emitter.z),
             rotation,
@@ -1796,7 +1055,7 @@ fn recordDungeonScene(
         .metallic = 0.0,
     });
     command_buffer.pushMesh(
-        assets.cube,
+        assets.dungeon.cube,
         Transform.init(Vec3.init(0.0, 1.45, 0.0), central_rotation, Vec3.splat(1.15)),
         central_cube_material,
     );
@@ -1819,12 +1078,12 @@ fn recordDungeonScene(
         .roughness = 1.0,
         .metallic = 0.0,
         .normal_scale = 0.70,
-        .base_color_texture = assets.marble.base_color,
-        .orm_texture = assets.marble.orm,
-        .normal_texture = assets.marble.normal,
+        .base_color_texture = assets.dungeon.marble.base_color,
+        .orm_texture = assets.dungeon.marble.orm,
+        .normal_texture = assets.dungeon.marble.normal,
     });
     command_buffer.pushMesh(
-        assets.cube,
+        assets.dungeon.cube,
         Transform.init(satellite_cube_position, satellite_cube_rotation, Vec3.splat(0.68)),
         satellite_cube_material,
     );
@@ -1911,7 +1170,7 @@ fn recordDungeonScene(
             .metallic = 0.0,
             .cast_shadows = false,
         });
-        command_buffer.pushMesh(assets.cube, socket_transform, socket_emitter_material);
+        command_buffer.pushMesh(assets.dungeon.cube, socket_transform, socket_emitter_material);
     }
 
     const character_transform = Transform.init(
@@ -1919,7 +1178,11 @@ fn recordDungeonScene(
         Quaternion.rotateY(-0.75),
         Vec3.splat(0.65),
     );
-    command_buffer.pushSkinnedModel(assets.character_large, character_transform, .bind_pose);
+    command_buffer.pushSkinnedModel(
+        assets.dungeon.character_large,
+        character_transform,
+        .bind_pose,
+    );
 
     // South Fox Garden free-floating emitter: no fox body to occlude it, so any flicker in its
     // floor pool comes from GI sampling rather than shadowing.
@@ -1931,7 +1194,7 @@ fn recordDungeonScene(
         .cast_shadows = false,
     });
     command_buffer.pushMesh(
-        assets.cube,
+        assets.dungeon.cube,
         wanderingEmitterTransform(elapsed_seconds),
         wandering_emitter_material,
     );
@@ -1952,7 +1215,7 @@ fn recordDungeonScene(
                 .metallic = 0.0,
                 .cast_shadows = false,
             });
-            command_buffer.pushMesh(assets.cube, socket_transform, emitter_material);
+            command_buffer.pushMesh(assets.dungeon.cube, socket_transform, emitter_material);
         }
     }
 }
@@ -2441,7 +1704,7 @@ fn recordHudOverlay(
     render_scale: f32,
     use_punchy_look: bool,
     bloom_enabled: bool,
-    gpu_timestamps_enabled: bool,
+    gpu_passes_enabled: bool,
     exposure_ev: f32,
     animation_paused: bool,
     fox_clip_name: []const u8,
@@ -2484,19 +1747,13 @@ fn recordHudOverlay(
     const timing_line: []const u8 = if (timings.gpu_ms) |gpu_ms|
         std.fmt.bufPrint(
             &timing_buffer,
-            "CPU: {d:.2}ms | GPU[M]: {d:.2}ms | Total: {d:.2}ms",
+            "CPU: {d:.2}ms | GPU: {d:.2}ms | Total: {d:.2}ms",
             .{ timings.cpu_ms, gpu_ms, timings.cpu_ms + gpu_ms },
-        ) catch ""
-    else if (!gpu_timestamps_enabled)
-        std.fmt.bufPrint(
-            &timing_buffer,
-            "CPU: {d:.2}ms | GPU[M]: off",
-            .{timings.cpu_ms},
         ) catch ""
     else
         std.fmt.bufPrint(
             &timing_buffer,
-            "CPU: {d:.2}ms | GPU[M]: n/a | Total: {d:.2}ms",
+            "CPU: {d:.2}ms | GPU: n/a | Total: {d:.2}ms",
             .{ timings.cpu_ms, timings.cpu_ms },
         ) catch "";
 
@@ -2607,7 +1864,7 @@ fn recordHudOverlay(
                 }) catch return;
             break :blk std.fmt.bufPrint(
                 &pass_buffer,
-                "GPU Passes\n" ++
+                "GPU Passes[M]\n" ++
                     "Shadow       {d:>5.2}ms\n" ++
                     "{s} {d:>5.2}ms\n" ++
                     "Hi-Z       (batched)\n" ++
@@ -2633,7 +1890,7 @@ fn recordHudOverlay(
         }
         break :blk std.fmt.bufPrint(
             &pass_buffer,
-            "GPU Passes\n" ++
+            "GPU Passes[M]\n" ++
                 "Shadow       {d:>5.2}ms\n" ++
                 "Mesh         {d:>5.2}ms\n" ++
                 "Hi-Z         {d:>5.2}ms\n" ++
@@ -2655,7 +1912,7 @@ fn recordHudOverlay(
                 passes.sumMs(),
             },
         ) catch return;
-    } else if (!gpu_timestamps_enabled) "GPU Passes\noff [M]" else "GPU Passes\nn/a";
+    } else if (!gpu_passes_enabled) "GPU Passes[M]: off" else "GPU Passes[M]: n/a";
 
     const pass_text_scale: u16 = 2;
     const pass_scale_float: f32 = @floatFromInt(pass_text_scale);
@@ -2689,40 +1946,6 @@ fn recordHudOverlay(
     );
 }
 
-fn buildSceneLighting(light_elapsed_seconds: f32, sun_enabled: bool) Lighting3D {
-    assert(std.math.isFinite(light_elapsed_seconds));
-    assert(light_elapsed_seconds >= 0.0);
-
-    const sun_orbit_speed_radians_per_second: f32 = 0.65;
-    const base_sun_azimuth_radians: f32 = std.math.atan2(@as(f32, 0.55), @as(f32, 0.45));
-    const sun_azimuth = base_sun_azimuth_radians +
-        light_elapsed_seconds * sun_orbit_speed_radians_per_second;
-    const horizontal_radius: f32 = @sqrt(@as(f32, 0.55 * 0.55 + 0.45 * 0.45));
-    const to_light = Vec3.init(
-        @sin(sun_azimuth) * horizontal_radius,
-        0.80,
-        @cos(sun_azimuth) * horizontal_radius,
-    ).normalize();
-
-    if (!sun_enabled) {
-        return .{
-            .to_light = to_light,
-            .light_color = Vec3.zero,
-            .sky_ambient = Vec3.zero,
-            .ground_ambient = Vec3.zero,
-        };
-    }
-
-    return .{
-        .to_light = to_light,
-        // True HDR linear radiance: metallic GGX specular highlights exceed 1.0 and roll off
-        // cleanly through AgX Punchy instead of hard-clipping on the sRGB swapchain.
-        .light_color = Vec3.init(4.5, 4.3, 4.0),
-        .sky_ambient = Vec3.init(0.12, 0.17, 0.26),
-        .ground_ambient = Vec3.init(0.05, 0.04, 0.035),
-    };
-}
-
 const SceneInput = struct {
     left_alt: bool = false,
     right_alt: bool = false,
@@ -2753,7 +1976,7 @@ const SceneInput = struct {
         cycle_direction_multiplier: bool = false,
         toggle_look_preset: bool = false,
         toggle_bloom: bool = false,
-        toggle_gpu_timestamps: bool = false,
+        toggle_gpu_passes: bool = false,
         toggle_hud: bool = false,
         exposure_ev_steps: i32 = 0,
         reset_camera: bool = false,
@@ -2859,7 +2082,7 @@ const SceneInput = struct {
                             if (event == .key_pressed) action.swap_floor_texture = true;
                         },
                         .m => {
-                            if (event == .key_pressed) action.toggle_gpu_timestamps = true;
+                            if (event == .key_pressed) action.toggle_gpu_passes = true;
                         },
                         .tab => {
                             if (event == .key_pressed) action.toggle_hud = true;
@@ -2922,421 +2145,6 @@ const SceneInput = struct {
         }
         return action;
     }
-};
-
-/// ARPG-first camera controller with a `C` hotkey to detach into free orbit/pan/zoom inspection.
-const SceneCamera = struct {
-    camera: PerspectiveCamera = .{},
-    mode: Mode = .arpg,
-    target: Vec3 = Vec3.zero,
-    yaw_radians: f32 = arpg_yaw_radians,
-    pitch_radians: f32 = arpg_pitch_radians,
-    distance: f32 = arpg_default_distance,
-
-    const Mode = enum { arpg, orbit };
-
-    const arpg_yaw_radians: f32 = std.math.degreesToRadians(35.0);
-    const arpg_pitch_radians: f32 = std.math.degreesToRadians(50.0);
-    const arpg_default_distance: f32 = 18.5;
-    const arpg_distance_min: f32 = 9.0;
-    const arpg_distance_max: f32 = 32.0;
-    const arpg_fov_y_radians: f32 = std.math.degreesToRadians(38.0);
-    const arpg_clip_near: f32 = 0.5;
-    const arpg_clip_far: f32 = 85.0;
-
-    const orbit_default_yaw_radians: f32 = 0.35;
-    const orbit_default_pitch_radians: f32 = 0.45;
-    const orbit_default_distance: f32 = 14.0;
-    const orbit_distance_min: f32 = 1.5;
-    const orbit_distance_max: f32 = 50.0;
-    const orbit_fov_y_radians: f32 = std.math.degreesToRadians(55.0);
-    const orbit_clip_near: f32 = 0.2;
-    const orbit_clip_far: f32 = 120.0;
-
-    // Clamp below +/-90 deg so camera forward never becomes collinear with world up.
-    const pitch_radians_max: f32 = 1.48;
-    const target_limit: f32 = 100.0;
-    const orbit_radians_per_viewport_height: f32 = std.math.pi;
-    const zoom_factor_per_step: f32 = 0.90;
-    const ground_pan_speed_per_distance: f32 = 0.70;
-
-    fn init() SceneCamera {
-        var controller: SceneCamera = .{};
-        controller.applyModeProjection();
-        controller.syncCamera();
-        return controller;
-    }
-
-    fn modeLabel(self: *const SceneCamera) []const u8 {
-        return switch (self.mode) {
-            .arpg => "ARPG",
-            .orbit => "Orbit",
-        };
-    }
-
-    fn toggleMode(self: *SceneCamera) void {
-        switch (self.mode) {
-            .arpg => {
-                self.mode = .orbit;
-                self.applyModeProjection();
-            },
-            .orbit => {
-                self.mode = .arpg;
-                self.target.y = 0.0;
-                self.yaw_radians = arpg_yaw_radians;
-                self.pitch_radians = arpg_pitch_radians;
-                self.distance = std.math.clamp(
-                    self.distance,
-                    arpg_distance_min,
-                    arpg_distance_max,
-                );
-                self.applyModeProjection();
-            },
-        }
-        self.syncCamera();
-    }
-
-    fn reset(self: *SceneCamera) void {
-        self.target = Vec3.zero;
-        switch (self.mode) {
-            .arpg => {
-                self.yaw_radians = arpg_yaw_radians;
-                self.pitch_radians = arpg_pitch_radians;
-                self.distance = arpg_default_distance;
-            },
-            .orbit => {
-                self.yaw_radians = orbit_default_yaw_radians;
-                self.pitch_radians = orbit_default_pitch_radians;
-                self.distance = orbit_default_distance;
-            },
-        }
-        self.applyModeProjection();
-        self.syncCamera();
-    }
-
-    fn update(
-        self: *SceneCamera,
-        input: SceneInput,
-        action: SceneInput.Action,
-        viewport_height_pixels: u32,
-        delta_time_seconds: f32,
-    ) void {
-        assert(viewport_height_pixels > 0);
-        assert(std.math.isFinite(delta_time_seconds));
-        assert(delta_time_seconds >= 0.0);
-
-        const height_pixels: f32 = @floatFromInt(viewport_height_pixels);
-        const min_distance = if (self.mode == .arpg) arpg_distance_min else orbit_distance_min;
-        const max_distance = if (self.mode == .arpg) arpg_distance_max else orbit_distance_max;
-
-        if (self.mode == .orbit and (action.orbit_delta_x != 0 or action.orbit_delta_y != 0)) {
-            const radians_per_pixel = orbit_radians_per_viewport_height / height_pixels;
-            const next_yaw = self.yaw_radians -
-                @as(f32, @floatFromInt(action.orbit_delta_x)) * radians_per_pixel;
-            const next_pitch = self.pitch_radians +
-                @as(f32, @floatFromInt(action.orbit_delta_y)) * radians_per_pixel;
-            assert(std.math.isFinite(next_yaw));
-            assert(std.math.isFinite(next_pitch));
-            self.yaw_radians = @rem(next_yaw, 2.0 * std.math.pi);
-            self.pitch_radians = std.math.clamp(next_pitch, -pitch_radians_max, pitch_radians_max);
-            self.syncCamera();
-        }
-
-        if (action.scroll_steps != 0) {
-            const clamped_steps = std.math.clamp(action.scroll_steps, -64, 64);
-            const zoom_multiplier = std.math.pow(
-                f32,
-                zoom_factor_per_step,
-                @as(f32, @floatFromInt(clamped_steps)),
-            );
-            const next_distance = self.distance * zoom_multiplier;
-            assert(std.math.isFinite(next_distance));
-            self.distance = std.math.clamp(next_distance, min_distance, max_distance);
-        }
-
-        if (self.mode == .orbit and (action.pan_delta_x != 0 or action.pan_delta_y != 0)) {
-            const right = self.camera.rightAxis();
-            const camera_up = self.camera.upAxis();
-            const world_height = 2.0 * self.distance *
-                @tan(self.camera.field_of_view_y_radians * 0.5);
-            const world_per_pixel = world_height / height_pixels;
-            const delta_right = -@as(f32, @floatFromInt(action.pan_delta_x)) * world_per_pixel;
-            const delta_up = @as(f32, @floatFromInt(action.pan_delta_y)) * world_per_pixel;
-            const pan_offset = right.scale(delta_right).add(camera_up.scale(delta_up));
-            self.applyTargetOffset(pan_offset);
-        }
-
-        const forward_axis: f32 = @as(f32, if (input.move_forward) 1.0 else 0.0) -
-            @as(f32, if (input.move_backward) 1.0 else 0.0);
-        const right_axis: f32 = @as(f32, if (input.move_right) 1.0 else 0.0) -
-            @as(f32, if (input.move_left) 1.0 else 0.0);
-        if (forward_axis != 0.0 or right_axis != 0.0) {
-            const input_length = @sqrt(forward_axis * forward_axis + right_axis * right_axis);
-            assert(input_length > 0.0);
-            const step_distance =
-                self.distance * ground_pan_speed_per_distance * delta_time_seconds;
-            const ground_forward = Vec3.init(-@sin(self.yaw_radians), 0.0, -@cos(self.yaw_radians));
-            const ground_right = Vec3.init(@cos(self.yaw_radians), 0.0, -@sin(self.yaw_radians));
-            const move_offset = ground_forward.scale((forward_axis / input_length) * step_distance)
-                .add(ground_right.scale((right_axis / input_length) * step_distance));
-            self.applyTargetOffset(move_offset);
-        }
-
-        self.syncCamera();
-        assert(self.pitch_radians >= -pitch_radians_max);
-        assert(self.pitch_radians <= pitch_radians_max);
-        assert(self.distance >= min_distance);
-        assert(self.distance <= max_distance);
-    }
-
-    fn applyModeProjection(self: *SceneCamera) void {
-        switch (self.mode) {
-            .arpg => {
-                self.camera.field_of_view_y_radians = arpg_fov_y_radians;
-                self.camera.clip_near = arpg_clip_near;
-                self.camera.clip_far = arpg_clip_far;
-            },
-            .orbit => {
-                self.camera.field_of_view_y_radians = orbit_fov_y_radians;
-                self.camera.clip_near = orbit_clip_near;
-                self.camera.clip_far = orbit_clip_far;
-            },
-        }
-    }
-
-    fn applyTargetOffset(self: *SceneCamera, offset: Vec3) void {
-        const next_x = self.target.x + offset.x;
-        const next_y = if (self.mode == .arpg) 0.0 else self.target.y + offset.y;
-        const next_z = self.target.z + offset.z;
-        assert(std.math.isFinite(next_x));
-        assert(std.math.isFinite(next_y));
-        assert(std.math.isFinite(next_z));
-        self.target = .{
-            .x = std.math.clamp(next_x, -target_limit, target_limit),
-            .y = std.math.clamp(next_y, -target_limit, target_limit),
-            .z = std.math.clamp(next_z, -target_limit, target_limit),
-        };
-    }
-
-    fn syncCamera(self: *SceneCamera) void {
-        const cos_pitch = @cos(self.pitch_radians);
-        const offset = Vec3.init(
-            cos_pitch * @sin(self.yaw_radians) * self.distance,
-            @sin(self.pitch_radians) * self.distance,
-            cos_pitch * @cos(self.yaw_radians) * self.distance,
-        );
-        const eye = self.target.add(offset);
-        self.camera.position = eye;
-        self.camera.rotation = Quaternion.lookAt(eye, self.target, Vec3.unit_y);
-    }
-};
-
-fn makeQuadFace(
-    corners: [4][3]f32,
-    normal: [3]f32,
-    uv_u: f32,
-    uv_v: f32,
-) [4]Vertex3D {
-    const edge = Vec3.init(
-        corners[1][0] - corners[0][0],
-        corners[1][1] - corners[0][1],
-        corners[1][2] - corners[0][2],
-    ).normalize();
-    const tangent = [4]f32{ edge.x, edge.y, edge.z, 1.0 };
-    return .{
-        .{ .position = corners[0], .normal = normal, .uv = .{ 0.0, uv_v }, .tangent = tangent },
-        .{ .position = corners[1], .normal = normal, .uv = .{ uv_u, uv_v }, .tangent = tangent },
-        .{ .position = corners[2], .normal = normal, .uv = .{ uv_u, 0.0 }, .tangent = tangent },
-        .{ .position = corners[3], .normal = normal, .uv = .{ 0.0, 0.0 }, .tangent = tangent },
-    };
-}
-
-/// Builds a unit box centered at the origin (6 faces x 4 vertices, CCW outward winding, hard-edge
-/// face normals) with configurable UV repeat so tiled slabs share geometry code with unit cubes.
-fn makeUnitBoxVertices(
-    top_uv_u: f32,
-    top_uv_v: f32,
-    side_uv_u: f32,
-    side_uv_v: f32,
-) [24]Vertex3D {
-    assert(std.math.isFinite(top_uv_u));
-    assert(top_uv_u > 0.0);
-    assert(std.math.isFinite(top_uv_v));
-    assert(top_uv_v > 0.0);
-    assert(std.math.isFinite(side_uv_u));
-    assert(side_uv_u > 0.0);
-    assert(std.math.isFinite(side_uv_v));
-    assert(side_uv_v > 0.0);
-
-    const faces = [6][4]Vertex3D{
-        // Front (+Z)
-        makeQuadFace(
-            .{ .{ -0.5, -0.5, 0.5 }, .{ 0.5, -0.5, 0.5 }, .{ 0.5, 0.5, 0.5 }, .{ -0.5, 0.5, 0.5 } },
-            .{ 0.0, 0.0, 1.0 },
-            side_uv_u,
-            side_uv_v,
-        ),
-        // Back (-Z)
-        makeQuadFace(
-            .{
-                .{ 0.5, -0.5, -0.5 },
-                .{ -0.5, -0.5, -0.5 },
-                .{ -0.5, 0.5, -0.5 },
-                .{ 0.5, 0.5, -0.5 },
-            },
-            .{ 0.0, 0.0, -1.0 },
-            side_uv_u,
-            side_uv_v,
-        ),
-        // Right (+X)
-        makeQuadFace(
-            .{ .{ 0.5, -0.5, 0.5 }, .{ 0.5, -0.5, -0.5 }, .{ 0.5, 0.5, -0.5 }, .{ 0.5, 0.5, 0.5 } },
-            .{ 1.0, 0.0, 0.0 },
-            side_uv_u,
-            side_uv_v,
-        ),
-        // Left (-X)
-        makeQuadFace(
-            .{
-                .{ -0.5, -0.5, -0.5 },
-                .{ -0.5, -0.5, 0.5 },
-                .{ -0.5, 0.5, 0.5 },
-                .{ -0.5, 0.5, -0.5 },
-            },
-            .{ -1.0, 0.0, 0.0 },
-            side_uv_u,
-            side_uv_v,
-        ),
-        // Top (+Y)
-        makeQuadFace(
-            .{ .{ -0.5, 0.5, 0.5 }, .{ 0.5, 0.5, 0.5 }, .{ 0.5, 0.5, -0.5 }, .{ -0.5, 0.5, -0.5 } },
-            .{ 0.0, 1.0, 0.0 },
-            top_uv_u,
-            top_uv_v,
-        ),
-        // Bottom (-Y)
-        makeQuadFace(
-            .{
-                .{ -0.5, -0.5, -0.5 },
-                .{ 0.5, -0.5, -0.5 },
-                .{ 0.5, -0.5, 0.5 },
-                .{ -0.5, -0.5, 0.5 },
-            },
-            .{ 0.0, -1.0, 0.0 },
-            top_uv_u,
-            top_uv_v,
-        ),
-    };
-    var vertices: [24]Vertex3D = undefined;
-    for (faces, 0..) |face, face_index| {
-        vertices[face_index * 4 ..][0..4].* = face;
-    }
-    return vertices;
-}
-
-const unit_cube_vertices = makeUnitBoxVertices(1.0, 1.0, 1.0, 1.0);
-// 2m x 2m world tiles across each room floor slab.
-/// Builds a unit box whose six face UVs match a world-space box of `(size_x, size_y, size_z)` at
-/// `meters_per_tile` so bricks, metal panels, and marble slabs keep square texels on every face.
-fn makeWorldScaledBoxVertices(
-    size_x: f32,
-    size_y: f32,
-    size_z: f32,
-    meters_per_tile: f32,
-) [24]Vertex3D {
-    assert(std.math.isFinite(size_x));
-    assert(size_x > 0.0);
-    assert(std.math.isFinite(size_y));
-    assert(size_y > 0.0);
-    assert(std.math.isFinite(size_z));
-    assert(size_z > 0.0);
-    assert(std.math.isFinite(meters_per_tile));
-    assert(meters_per_tile > 0.0);
-
-    const uv_x = size_x / meters_per_tile;
-    const uv_y = size_y / meters_per_tile;
-    const uv_z = size_z / meters_per_tile;
-
-    const faces = [6][4]Vertex3D{
-        // Front (+Z)
-        makeQuadFace(
-            .{ .{ -0.5, -0.5, 0.5 }, .{ 0.5, -0.5, 0.5 }, .{ 0.5, 0.5, 0.5 }, .{ -0.5, 0.5, 0.5 } },
-            .{ 0.0, 0.0, 1.0 },
-            uv_x,
-            uv_y,
-        ),
-        // Back (-Z)
-        makeQuadFace(
-            .{
-                .{ 0.5, -0.5, -0.5 },
-                .{ -0.5, -0.5, -0.5 },
-                .{ -0.5, 0.5, -0.5 },
-                .{ 0.5, 0.5, -0.5 },
-            },
-            .{ 0.0, 0.0, -1.0 },
-            uv_x,
-            uv_y,
-        ),
-        // Right (+X)
-        makeQuadFace(
-            .{ .{ 0.5, -0.5, 0.5 }, .{ 0.5, -0.5, -0.5 }, .{ 0.5, 0.5, -0.5 }, .{ 0.5, 0.5, 0.5 } },
-            .{ 1.0, 0.0, 0.0 },
-            uv_z,
-            uv_y,
-        ),
-        // Left (-X)
-        makeQuadFace(
-            .{
-                .{ -0.5, -0.5, -0.5 },
-                .{ -0.5, -0.5, 0.5 },
-                .{ -0.5, 0.5, 0.5 },
-                .{ -0.5, 0.5, -0.5 },
-            },
-            .{ -1.0, 0.0, 0.0 },
-            uv_z,
-            uv_y,
-        ),
-        // Top (+Y)
-        makeQuadFace(
-            .{ .{ -0.5, 0.5, 0.5 }, .{ 0.5, 0.5, 0.5 }, .{ 0.5, 0.5, -0.5 }, .{ -0.5, 0.5, -0.5 } },
-            .{ 0.0, 1.0, 0.0 },
-            uv_x,
-            uv_z,
-        ),
-        // Bottom (-Y)
-        makeQuadFace(
-            .{
-                .{ -0.5, -0.5, -0.5 },
-                .{ 0.5, -0.5, -0.5 },
-                .{ 0.5, -0.5, 0.5 },
-                .{ -0.5, -0.5, 0.5 },
-            },
-            .{ 0.0, -1.0, 0.0 },
-            uv_x,
-            uv_z,
-        ),
-    };
-
-    var vertices: [24]Vertex3D = undefined;
-    for (faces, 0..) |face, face_index| {
-        const base = face_index * 4;
-        vertices[base..][0..4].* = face;
-    }
-    return vertices;
-}
-
-const courtyard_floor_vertices = makeUnitBoxVertices(7.0, 6.0, 7.0, 0.2);
-const wing_floor_vertices = makeWorldScaledBoxVertices(10.0, 0.4, 12.0, marble_meters_per_tile);
-const shrine_floor_vertices = makeWorldScaledBoxVertices(14.0, 0.4, 9.0, marble_meters_per_tile);
-const mud_garden_floor_vertices = makeWorldScaledBoxVertices(14.0, 0.4, 9.0, mud_meters_per_tile);
-
-const unit_cube_indices = [_]u32{
-    0, 1, 2, 0, 2, 3, // Front (+Z)
-    4, 5, 6, 4, 6, 7, // Back (-Z)
-    8, 9, 10, 8, 10, 11, // Right (+X)
-    12, 13, 14, 12, 14, 15, // Left (-X)
-    16, 17, 18, 16, 18, 19, // Top (+Y)
-    20, 21, 22, 20, 22, 23, // Bottom (-Y)
 };
 
 // Unit square pyramid (base at y = -0.5, apex at y = +0.5): 4 sloped CCW triangles plus a
@@ -3455,192 +2263,3 @@ const unit_pyramid_indices = [_]u32{
     9, 10, 11, // Left (-X slope)
     12, 13, 14, 12, 14, 15, // Base (-Y)
 };
-
-const GPUPassTimingsMs = struct {
-    shadow_ms: f64,
-    mesh_ms: f64,
-    hiz_ms: f64,
-    gi_trace_ms: f64,
-    gi_gather_ms: f64,
-    gi_upsample_ms: f64,
-    bloom_ms: f64,
-    tonemap_hud_ms: f64,
-
-    fn sumMs(self: GPUPassTimingsMs) f64 {
-        return self.shadow_ms +
-            self.mesh_ms +
-            self.hiz_ms +
-            self.gi_trace_ms +
-            self.gi_gather_ms +
-            self.gi_upsample_ms +
-            self.bloom_ms +
-            self.tonemap_hud_ms;
-    }
-};
-
-const WorkTimingSummary = struct {
-    cpu_ms: f64,
-    gpu_ms: ?f64,
-    gpu_passes_ms: ?GPUPassTimingsMs,
-};
-
-const GPUPassSumsNs = struct {
-    shadow_ns: u128 = 0,
-    mesh_ns: u128 = 0,
-    hiz_ns: u128 = 0,
-    gi_trace_ns: u128 = 0,
-    gi_gather_ns: u128 = 0,
-    gi_upsample_ns: u128 = 0,
-    bloom_ns: u128 = 0,
-    tonemap_hud_ns: u128 = 0,
-
-    fn add(self: *GPUPassSumsNs, sample: GPUPassTimings3D) void {
-        self.shadow_ns += sample.shadow_ns;
-        self.mesh_ns += sample.mesh_ns;
-        self.hiz_ns += sample.hiz_ns;
-        self.gi_trace_ns += sample.gi_trace_ns;
-        self.gi_gather_ns += sample.gi_gather_ns;
-        self.gi_upsample_ns += sample.gi_upsample_ns;
-        self.bloom_ns += sample.bloom_ns;
-        self.tonemap_hud_ns += sample.tonemap_hud_ns;
-    }
-
-    fn sub(self: *GPUPassSumsNs, sample: GPUPassTimings3D) void {
-        self.shadow_ns -= sample.shadow_ns;
-        self.mesh_ns -= sample.mesh_ns;
-        self.hiz_ns -= sample.hiz_ns;
-        self.gi_trace_ns -= sample.gi_trace_ns;
-        self.gi_gather_ns -= sample.gi_gather_ns;
-        self.gi_upsample_ns -= sample.gi_upsample_ns;
-        self.bloom_ns -= sample.bloom_ns;
-        self.tonemap_hud_ns -= sample.tonemap_hud_ns;
-    }
-
-    fn averageMs(self: GPUPassSumsNs, sample_count: u32) GPUPassTimingsMs {
-        assert(sample_count > 0);
-        const divisor: f64 = @as(f64, @floatFromInt(sample_count)) *
-            @as(f64, @floatFromInt(std.time.ns_per_ms));
-        return .{
-            .shadow_ms = @as(f64, @floatFromInt(self.shadow_ns)) / divisor,
-            .mesh_ms = @as(f64, @floatFromInt(self.mesh_ns)) / divisor,
-            .hiz_ms = @as(f64, @floatFromInt(self.hiz_ns)) / divisor,
-            .gi_trace_ms = @as(f64, @floatFromInt(self.gi_trace_ns)) / divisor,
-            .gi_gather_ms = @as(f64, @floatFromInt(self.gi_gather_ns)) / divisor,
-            .gi_upsample_ms = @as(f64, @floatFromInt(self.gi_upsample_ns)) / divisor,
-            .bloom_ms = @as(f64, @floatFromInt(self.bloom_ns)) / divisor,
-            .tonemap_hud_ms = @as(f64, @floatFromInt(self.tonemap_hud_ns)) / divisor,
-        };
-    }
-};
-
-/// Fixed-capacity rolling average over the latest 32 frames so HUD CPU/GPU work timings stay
-/// readable without single-frame flicker or runtime allocation.
-const WorkTimingHistory = struct {
-    cpu_samples_ns: [sample_count_max]u64 = @splat(0),
-    cpu_sum_ns: u128 = 0,
-    cpu_count: u32 = 0,
-    cpu_cursor: u32 = 0,
-
-    gpu_samples_ns: [sample_count_max]u64 = @splat(0),
-    gpu_sum_ns: u128 = 0,
-    gpu_count: u32 = 0,
-    gpu_cursor: u32 = 0,
-
-    gpu_pass_samples_ns: [sample_count_max]GPUPassTimings3D = @splat(.{}),
-    gpu_pass_sums_ns: GPUPassSumsNs = .{},
-    gpu_pass_count: u32 = 0,
-    gpu_pass_cursor: u32 = 0,
-
-    const sample_count_max: u32 = 32;
-
-    fn record(
-        self: *WorkTimingHistory,
-        cpu_work_ns: u64,
-        gpu_work_ns: ?u64,
-        gpu_pass_timings_3d: ?GPUPassTimings3D,
-    ) void {
-        assert(self.cpu_count <= sample_count_max);
-        assert(self.gpu_count <= sample_count_max);
-        assert(self.gpu_pass_count <= sample_count_max);
-
-        const cpu_slot: usize = @intCast(self.cpu_cursor);
-        if (self.cpu_count == sample_count_max) {
-            self.cpu_sum_ns -= self.cpu_samples_ns[cpu_slot];
-        } else {
-            self.cpu_count += 1;
-        }
-        self.cpu_samples_ns[cpu_slot] = cpu_work_ns;
-        self.cpu_sum_ns += cpu_work_ns;
-        self.cpu_cursor = (self.cpu_cursor + 1) % sample_count_max;
-
-        if (gpu_work_ns) |gpu_ns| {
-            const gpu_slot: usize = @intCast(self.gpu_cursor);
-            if (self.gpu_count == sample_count_max) {
-                self.gpu_sum_ns -= self.gpu_samples_ns[gpu_slot];
-            } else {
-                self.gpu_count += 1;
-            }
-            self.gpu_samples_ns[gpu_slot] = gpu_ns;
-            self.gpu_sum_ns += gpu_ns;
-            self.gpu_cursor = (self.gpu_cursor + 1) % sample_count_max;
-        }
-
-        if (gpu_pass_timings_3d) |pass_timings| {
-            const pass_slot: usize = @intCast(self.gpu_pass_cursor);
-            if (self.gpu_pass_count == sample_count_max) {
-                self.gpu_pass_sums_ns.sub(self.gpu_pass_samples_ns[pass_slot]);
-            } else {
-                self.gpu_pass_count += 1;
-            }
-            self.gpu_pass_samples_ns[pass_slot] = pass_timings;
-            self.gpu_pass_sums_ns.add(pass_timings);
-            self.gpu_pass_cursor = (self.gpu_pass_cursor + 1) % sample_count_max;
-        }
-    }
-
-    fn summary(self: *const WorkTimingHistory) WorkTimingSummary {
-        assert(self.cpu_count <= sample_count_max);
-        assert(self.gpu_count <= sample_count_max);
-        assert(self.gpu_pass_count <= sample_count_max);
-        const ns_per_ms: f64 = @floatFromInt(std.time.ns_per_ms);
-        const cpu_ms: f64 = if (self.cpu_count > 0)
-            @as(f64, @floatFromInt(self.cpu_sum_ns)) /
-                (@as(f64, @floatFromInt(self.cpu_count)) * ns_per_ms)
-        else
-            0.0;
-        const gpu_ms: ?f64 = if (self.gpu_count > 0)
-            @as(f64, @floatFromInt(self.gpu_sum_ns)) /
-                (@as(f64, @floatFromInt(self.gpu_count)) * ns_per_ms)
-        else
-            null;
-        const gpu_passes_ms: ?GPUPassTimingsMs = if (self.gpu_pass_count > 0)
-            self.gpu_pass_sums_ns.averageMs(self.gpu_pass_count)
-        else
-            null;
-        return .{
-            .cpu_ms = cpu_ms,
-            .gpu_ms = gpu_ms,
-            .gpu_passes_ms = gpu_passes_ms,
-        };
-    }
-};
-
-fn ticksToNs(delta_ticks: u64, frequency_hz: u64) u64 {
-    assert(frequency_hz > 0);
-    const scaled: u128 = @as(u128, delta_ticks) * std.time.ns_per_s;
-    return @intCast(@divTrunc(scaled, frequency_hz));
-}
-
-fn paceMinimizedFrame(
-    platform: *fr.Platform,
-    io: std.Io,
-    frame_start: std.Io.Timestamp,
-    duration: std.Io.Duration,
-) !bool {
-    assert(duration.nanoseconds > 0);
-    platform.paceFrame(io, frame_start, duration) catch |err| switch (err) {
-        error.Canceled => return false,
-        else => return err,
-    };
-    return true;
-}

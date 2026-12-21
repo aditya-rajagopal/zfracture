@@ -28,7 +28,7 @@ struct GPUMaterial {
     uint orm_texture_index;
     uint normal_texture_index;
     uint emissive_texture_index;
-    uint _pad0;
+    uint cast_shadows;
 };
 
 struct FrameUniforms {
@@ -646,7 +646,12 @@ FragmentOutput fragmentMain(VertexOutput input) {
         direct + indirect + emissive,
         material.base_color.a * base_color_sample.a
     );
-    output.normal_roughness = float4(normal, roughness);
+    // Screen-space point-light shadows only see depth, so a negative roughness (never produced
+    // otherwise: `roughness >= 0.04`) marks pixels that must not cast. Readers take `abs`.
+    output.normal_roughness = float4(
+        normal,
+        material.cast_shadows != 0u ? roughness : -roughness
+    );
     output.albedo_ao = float4(albedo, occlusion);
     output.metallic = metallic;
     return output;

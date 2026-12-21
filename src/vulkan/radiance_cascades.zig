@@ -18,11 +18,16 @@ const Lighting3D = Renderer.Lighting3D;
 const View3D = Renderer.View3D;
 
 const Device = @import("device.zig");
+const GPUTimestamps = @import("gpu_timestamps.zig").GPUTimestamps;
 const resources = @import("resources.zig");
 const GPUImage = resources.GPUImage;
 const HostBuffer = resources.HostBuffer;
+const bufferDescriptorWrite = resources.bufferDescriptorWrite;
+const imageDescriptorWrite = resources.imageDescriptorWrite;
 const makeColorImageBarrier = resources.makeColorImageBarrier;
 const makeImageBarrier = resources.makeImageBarrier;
+const readImageInfo = resources.readImageInfo;
+const storageImageInfo = resources.storageImageInfo;
 
 const Self = @This();
 
@@ -73,15 +78,6 @@ pub const hiz_read_stage: vk.PipelineStageFlags2 = .{
 };
 pub const hdr_read_stage: vk.PipelineStageFlags2 = .{ .compute_shader = true };
 
-/// Optional GPU timestamp queries separating cascade trace/merge + SH projection from the
-/// half-res gather inside `recordPass`. Kept to 2 interior queries so at most 4 compute
-/// timestamps sit between Mesh and GI Composite (within Metal's 4-slot counter limit).
-pub const PassTimestamps = struct {
-    query_pool: vk.QueryPool = .null,
-    after_project_query: u32 = 0,
-    after_gather_query: u32 = 0,
-};
-
 pub const PassInputs = struct {
     hdr_image: *const GPUImage,
     hiz_view: vk.ImageView,
@@ -97,7 +93,7 @@ pub const PassInputs = struct {
     debug_cascade_mask: bool = false,
     /// Replace `hdr_image` with isolated specular GI contribution for inspection.
     debug_specular_only: bool = false,
-    pass_timestamps: PassTimestamps = .{},
+    timestamps: *GPUTimestamps,
 };
 
 pub const InitError =
@@ -1729,10 +1725,6 @@ pub fn recordPass(
     if (inputs.debug_cascade_mask) assert(inputs.debug_irradiance_only);
     if (inputs.debug_specular_only) assert(!inputs.debug_irradiance_only);
     if (inputs.debug_specular_only) assert(gi.specular_enabled);
-    if (inputs.pass_timestamps.query_pool != .null) {
-        assert(inputs.pass_timestamps.after_project_query <
-            inputs.pass_timestamps.after_gather_query);
-    }
 
     const vk_device = device.vk_device;
     self.probe_grid_pan.update(view, layout.screen_extent);
@@ -1744,7 +1736,7 @@ pub fn recordPass(
     const uniform_slice = uniform_buffer.mappedSlice(GIUniforms, 1);
     uniform_slice[0] = .{
         .view_matrix = view.view_matrix,
-        .inverse_view_matrix = invertRigidViewMatrix(view.view_matrix, view.camera_position),
+        .inverse_view_matrix = view.view_matrix.inverseRigidView(view.camera_position),
         .projection_matrix = view.projection_matrix,
         .sky_ambient = inputs.lighting.sky_ambient.toArray(),
         .gi_intensity = gi.intensity,
@@ -1793,14 +1785,7 @@ pub fn recordPass(
     };
     self.recordCascades(device, command_buffer, inputs, &uniform_buffer_info, active_cascade_count);
 
-    if (inputs.pass_timestamps.query_pool != .null) {
-        vk_device.cmdWriteTimestamp2(
-            command_buffer,
-            .{ .all_commands = true },
-            inputs.pass_timestamps.query_pool,
-            inputs.pass_timestamps.after_gather_query,
-        );
-    }
+    inputs.timestamps.write(vk_device, command_buffer, .gi_gather);
 
     const half_irradiance = &self.half_resolution.irradiance;
     const half_normal = &self.half_resolution.normal;
@@ -1890,7 +1875,7 @@ pub fn recordPass(
         self.pipelines.upsample_layout,
         0,
         &.{
-            bufferDescriptorWrite(0, &uniform_buffer_info),
+            bufferDescriptorWrite(0, .uniform_buffer, &uniform_buffer_info),
             imageDescriptorWrite(1, .sampled_image, &hiz_info),
             imageDescriptorWrite(2, .sampled_image, &normal_roughness_info),
             imageDescriptorWrite(3, .sampled_image, &albedo_ao_info),
@@ -2004,7 +1989,7 @@ fn recordCascades(
         self.pipelines.downsample_layout.pipeline_layout,
         0,
         &.{
-            bufferDescriptorWrite(0, uniform_buffer_info),
+            bufferDescriptorWrite(0, .uniform_buffer, uniform_buffer_info),
             imageDescriptorWrite(1, .sampled_image, &hiz_info),
             imageDescriptorWrite(4, .sampled_image, &hdr_info),
             imageDescriptorWrite(
@@ -2141,7 +2126,7 @@ fn recordCascades(
             self.pipelines.trace_layout.pipeline_layout,
             0,
             &.{
-                bufferDescriptorWrite(0, uniform_buffer_info),
+                bufferDescriptorWrite(0, .uniform_buffer, uniform_buffer_info),
                 imageDescriptorWrite(1, .sampled_image, &hiz_info),
                 imageDescriptorWrite(4, .sampled_image, &hdr_info),
                 imageDescriptorWrite(5, .sampled_image, &parent_radiance_info),
@@ -2237,7 +2222,7 @@ fn recordCascades(
         self.pipelines.project_layout.pipeline_layout,
         0,
         &.{
-            bufferDescriptorWrite(0, uniform_buffer_info),
+            bufferDescriptorWrite(0, .uniform_buffer, uniform_buffer_info),
             imageDescriptorWrite(2, .sampled_image, &project_normal_info),
             imageDescriptorWrite(5, .sampled_image, &radiance_read_info),
             imageDescriptorWrite(12, .sampled_image, &mask_read_info),
@@ -2252,14 +2237,7 @@ fn recordCascades(
         1,
     );
 
-    if (inputs.pass_timestamps.query_pool != .null) {
-        vk_device.cmdWriteTimestamp2(
-            command_buffer,
-            .{ .all_commands = true },
-            inputs.pass_timestamps.query_pool,
-            inputs.pass_timestamps.after_project_query,
-        );
-    }
+    inputs.timestamps.write(vk_device, command_buffer, .gi_trace);
 
     // Publish the SH to the gather and prepare this frame's half-res outputs, waiting on
     // earlier frames' fragment reads of the same images.
@@ -2299,7 +2277,7 @@ fn recordCascades(
         self.pipelines.gather_layout.pipeline_layout,
         0,
         &.{
-            bufferDescriptorWrite(0, uniform_buffer_info),
+            bufferDescriptorWrite(0, .uniform_buffer, uniform_buffer_info),
             imageDescriptorWrite(1, .sampled_image, &hiz_info),
             imageDescriptorWrite(2, .sampled_image, &normal_roughness_info),
             imageDescriptorWrite(6, .storage_image, &half_irradiance_storage_info),
@@ -2446,59 +2424,6 @@ fn computeImageBarrier(
             .new_layout = stages.new_layout,
         },
     );
-}
-
-fn readImageInfo(view: vk.ImageView) vk.DescriptorImageInfo {
-    assert(view != .null);
-    return .{ .sampler = .null, .image_view = view, .image_layout = .shader_read_only_optimal };
-}
-
-fn storageImageInfo(view: vk.ImageView) vk.DescriptorImageInfo {
-    assert(view != .null);
-    return .{ .sampler = .null, .image_view = view, .image_layout = .general };
-}
-
-fn imageDescriptorWrite(
-    binding: u32,
-    descriptor_type: vk.DescriptorType,
-    image_info: *const vk.DescriptorImageInfo,
-) vk.WriteDescriptorSet {
-    return .{
-        .dst_set = .null,
-        .dst_binding = binding,
-        .dst_array_element = 0,
-        .descriptor_count = 1,
-        .descriptor_type = descriptor_type,
-        .p_image_info = @ptrCast(image_info),
-    };
-}
-
-fn bufferDescriptorWrite(
-    binding: u32,
-    buffer_info: *const vk.DescriptorBufferInfo,
-) vk.WriteDescriptorSet {
-    return .{
-        .dst_set = .null,
-        .dst_binding = binding,
-        .dst_array_element = 0,
-        .descriptor_count = 1,
-        .descriptor_type = .uniform_buffer,
-        .p_buffer_info = @ptrCast(buffer_info),
-    };
-}
-
-/// Analytical inverse of a rigid orthonormal camera `view_matrix = [R^T, -R^T * position]`:
-/// `inverse_view = [R, position]`, avoiding general 4x4 inversion.
-fn invertRigidViewMatrix(view_matrix: Mat4, camera_position: Vec3) Mat4 {
-    const columns = view_matrix.columns;
-    return .{
-        .columns = .{
-            .{ columns[0][0], columns[1][0], columns[2][0], 0.0 },
-            .{ columns[0][1], columns[1][1], columns[2][1], 0.0 },
-            .{ columns[0][2], columns[1][2], columns[2][2], 0.0 },
-            .{ camera_position.x, camera_position.y, camera_position.z, 1.0 },
-        },
-    };
 }
 
 fn testGrid(probe_spacing: GIProbeSpacing, direction_multiplier: u32) CascadeGrid {
@@ -2699,20 +2624,4 @@ test "CascadeMarchPlan preserves 1 px reference, grows long C0, and bounds upper
     const c4_fast = CascadeMarchPlan.compute(4, 512.0, 16, 0);
     try std.testing.expectEqual(Kind.half_resolution, c4_fast.pipeline);
     try std.testing.expectEqual(@as(u32, 8), c4_fast.step_count);
-}
-
-test "invertRigidViewMatrix is the exact inverse of Mat4.lookAt" {
-    const camera_position = Vec3.init(7.5, 14.2, -9.3);
-    const view = Mat4.lookAt(camera_position, Vec3.init(-1.2, 0.5, 2.4), Vec3.init(0.0, 1.0, 0.0));
-    const inverse_view = invertRigidViewMatrix(view, camera_position);
-    const product_forward = view.mul(inverse_view);
-    const product_reverse = inverse_view.mul(view);
-
-    for (0..4) |column| {
-        for (0..4) |row| {
-            const expected: f32 = if (column == row) 1.0 else 0.0;
-            try std.testing.expectApproxEqAbs(expected, product_forward.columns[column][row], 1e-5);
-            try std.testing.expectApproxEqAbs(expected, product_reverse.columns[column][row], 1e-5);
-        }
-    }
 }

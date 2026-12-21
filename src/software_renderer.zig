@@ -331,14 +331,15 @@ pub fn lastFrameStats3D(self: *const Self) Renderer.DrawStats3D {
     @compileError("lastFrameStats3D is not implemented in SoftwareRenderer");
 }
 
-pub fn gpuTimestampsEnabled(self: *const Self) bool {
+/// The CPU rasterizer has no GPU work to time.
+pub fn gpuTimingMode(self: *const Self) Renderer.GPUTimingMode {
     _ = self;
-    return false;
+    return .off;
 }
 
-pub fn setGPUTimestampsEnabled(self: *Self, enabled: bool) void {
+pub fn setGPUTimingMode(self: *Self, mode: Renderer.GPUTimingMode) void {
     _ = self;
-    _ = enabled;
+    _ = mode;
 }
 
 pub fn createTextureSRGB(

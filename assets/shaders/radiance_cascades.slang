@@ -341,7 +341,8 @@ float4 upsampleFragmentMain(UpsampleVertexOutput input) : SV_Target {
         return replace_output ? float4(0.0, 0.0, 0.0, 1.0) : float4(0.0, 0.0, 0.0, 0.0);
     }
     pixel_normal = normalize(pixel_normal);
-    float roughness = clamp(nr.w, 0.04, 1.0);
+    // The sign marks materials with `cast_shadows == false` (see `mesh.slang`).
+    float roughness = clamp(abs(nr.w), 0.04, 1.0);
     float pixel_z = hiz_texture.Load(int3(pixel_coord, 0)).x;
     bool specular_active = gi.specular_enabled != 0u;
 

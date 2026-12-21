@@ -13,6 +13,7 @@ const AABB = @import("shapes.zig").AABB;
 const Vec3 = math.Vec3;
 const Transform = math.Transform;
 const Mat4 = math.Mat4;
+const Frustum = math.Frustum;
 
 pub const CommonConfig = struct {
     /// Maximum supported value for `draw_count_max` across all renderer backends.
@@ -628,7 +629,7 @@ pub const Material = struct {
     // TODO(pom): Add `height_texture: ?TextureLinear` and `height_scale: f32 = 0.0` once we have
     // authored linear heightmaps (e.g. cobblestone/flagstone PBR sets) for tangent-space
     // Parallax Occlusion Mapping on flat ARPG floors.
-    /// When false, geometry using this material is omitted from the shadow pass.
+    /// When false, geometry using this material casts neither sun nor point-light shadows.
     cast_shadows: bool = true,
 };
 
@@ -652,6 +653,56 @@ pub const Lighting3D = struct {
     light_color: Vec3,
     sky_ambient: Vec3,
     ground_ambient: Vec3,
+};
+
+/// Analytical world-space point light evaluated in the Post-Hi-Z, Pre-RC deferred pass.
+pub const PointLight3D = struct {
+    /// World-space position in meters.
+    position: Vec3,
+    /// Linear RGB color tint; each channel must be finite and `>= 0.0`.
+    color: Vec3,
+    /// Luminous intensity multiplier; must be finite and `>= 0.0`.
+    intensity: f32,
+    /// Culling and smooth-falloff outer radius in meters; must be finite and `> 0.0`.
+    radius: f32,
+    mode: Mode = .physical,
+    /// Requests one of the screen-space shadow slots. Lights that lose their slot still render,
+    /// unshadowed, and leak through walls unless `room` stops them.
+    cast_shadows: bool = false,
+    /// Room the light belongs to: keeps it from leaking through walls while it has no shadow slot.
+    /// Ignored while it has one, so its light can spill through doorways. `null` never clips.
+    room: ?RoomBounds = null,
+    /// Overrides distance when lights compete for a budget: higher tiers always beat lower ones,
+    /// and within a tier the light closest to `Environment3D.point_light_focus` wins.
+    priority: u8 = 0,
+
+    /// Ground rectangle of a room in world-space meters, with its edges along the center lines of
+    /// the walls. Light fades out over `fade_meters` centered on each edge, so walls at least that
+    /// thick hide the fade. Across an edge shared by two rooms, copies of one light sum to exactly
+    /// one light, so a moving light can cross a doorway by being pushed once per room.
+    pub const RoomBounds = struct {
+        min_x: f32,
+        min_z: f32,
+        max_x: f32,
+        max_z: f32,
+
+        /// Matches `room_fade_meters` in `point_lights.slang`.
+        pub const fade_meters: f32 = 0.5;
+    };
+
+    pub const Mode = enum {
+        /// Diffuse light plus a specular highlight, for lights the player can see the source of.
+        physical,
+        /// Diffuse light only, and it also lights metal, which would otherwise stay black without
+        /// a highlight. For lights without a visible source, such as the player's light radius.
+        fill,
+    };
+};
+
+/// Visible point light with its precomputed squared distance to `Environment3D.point_light_focus`.
+pub const PointLightEntry = struct {
+    light: PointLight3D,
+    focus_distance_sq: f32,
 };
 
 /// Square shadow-map resolution in texels. Changing this at runtime recreates the depth target.
@@ -956,6 +1007,10 @@ pub const Environment3D = struct {
     /// pixels. Changing it recreates those targets after a GPU idle (reported through
     /// `FrameReport.render_scale_rejected` on failure).
     render_scale: f32 = 1.0,
+    /// World-space point (usually the player) that decides which point lights keep their shadow
+    /// and unshadowed budget slots: the closest win. `null` uses the camera position, which
+    /// barely tells lights apart under a distant ARPG camera.
+    point_light_focus: ?Vec3 = null,
 
     pub const render_scale_min: f32 = 0.25;
     pub const render_scale_max: f32 = 2.0;
@@ -972,25 +1027,17 @@ pub const Environment3D = struct {
         assert(std.math.isFinite(shadow.receiver_height_meters_min));
         assert(std.math.isFinite(shadow.receiver_height_meters_max));
         assert(shadow.receiver_height_meters_max > shadow.receiver_height_meters_min);
-        assert(std.math.isFinite(shadow.distance_meters_max));
-        assert(shadow.distance_meters_max > 0.0);
-        assert(std.math.isFinite(shadow.caster_depth_padding_meters));
-        assert(shadow.caster_depth_padding_meters >= 0.0);
+        assertFinitePositive(shadow.distance_meters_max);
+        assertFiniteNonNegative(shadow.caster_depth_padding_meters);
         assert(shadow.edge_fade_fraction >= 0.0);
         assert(shadow.edge_fade_fraction <= 0.5);
-        assert(std.math.isFinite(shadow.bias.normal_texels));
-        assert(shadow.bias.normal_texels >= 0.0);
-        assert(std.math.isFinite(shadow.bias.depth_constant));
-        assert(shadow.bias.depth_constant >= 0.0);
-        assert(std.math.isFinite(shadow.bias.depth_slope));
-        assert(shadow.bias.depth_slope >= 0.0);
-        assert(std.math.isFinite(gi.intensity));
-        assert(gi.intensity >= 0.0);
-        assert(std.math.isFinite(gi.max_bounce_radiance));
-        assert(gi.max_bounce_radiance > 0.0);
+        assertFiniteNonNegative(shadow.bias.normal_texels);
+        assertFiniteNonNegative(shadow.bias.depth_constant);
+        assertFiniteNonNegative(shadow.bias.depth_slope);
+        assertFiniteNonNegative(gi.intensity);
+        assertFinitePositive(gi.max_bounce_radiance);
         assert(gi.max_bounce_radiance <= GI3D.max_bounce_radiance_limit);
-        assert(std.math.isFinite(gi.occluder_thickness_meters));
-        assert(gi.occluder_thickness_meters > 0.0);
+        assertFinitePositive(gi.occluder_thickness_meters);
         assert(std.math.isFinite(gi.cascade_zero_distance_scale));
         assert(gi.cascade_zero_distance_scale >= 0.25);
         assert(gi.cascade_zero_distance_scale <= 8.0);
@@ -999,8 +1046,7 @@ pub const Environment3D = struct {
         assert(gi.direction_multiplier <= GI3D.direction_multiplier_max);
         assert(std.math.isPowerOfTwo(gi.march_step_pixels_max));
         assert(gi.march_step_pixels_max <= 16);
-        assert(std.math.isFinite(gi.emitter_depth_weight));
-        assert(gi.emitter_depth_weight >= 0.0);
+        assertFiniteNonNegative(gi.emitter_depth_weight);
         assert(post_process.exposure_ev >= PostProcess3D.exposure_ev_min);
         assert(post_process.exposure_ev <= PostProcess3D.exposure_ev_max);
         assertVec3Finite(post_process.look.slope);
@@ -1012,19 +1058,16 @@ pub const Environment3D = struct {
         assert(post_process.look.power.x > 0.0);
         assert(post_process.look.power.y > 0.0);
         assert(post_process.look.power.z > 0.0);
-        assert(std.math.isFinite(post_process.look.saturation));
-        assert(post_process.look.saturation >= 0.0);
-        assert(std.math.isFinite(post_process.bloom.intensity));
-        assert(post_process.bloom.intensity >= 0.0);
-        assert(std.math.isFinite(post_process.bloom.threshold));
-        assert(post_process.bloom.threshold >= 0.0);
+        assertFiniteNonNegative(post_process.look.saturation);
+        assertFiniteNonNegative(post_process.bloom.intensity);
+        assertFiniteNonNegative(post_process.bloom.threshold);
         assert(post_process.bloom.soft_knee_fraction >= 0.0);
         assert(post_process.bloom.soft_knee_fraction <= 1.0);
-        assert(std.math.isFinite(post_process.bloom.filter_radius));
-        assert(post_process.bloom.filter_radius >= 0.0);
+        assertFiniteNonNegative(post_process.bloom.filter_radius);
         assert(std.math.isFinite(self.render_scale));
         assert(self.render_scale >= render_scale_min);
         assert(self.render_scale <= render_scale_max);
+        if (self.point_light_focus) |focus| assertVec3Finite(focus);
     }
 };
 
@@ -1130,12 +1173,25 @@ pub const GIRejection = struct {
     reason: GIRejectionReason,
 };
 
+/// How much GPU timing the renderer measures. Changing it takes effect on the next frame.
+pub const GPUTimingMode = enum {
+    /// Measures nothing. Best for shipping: drivers (notably Metal/KosmicKrisp) do extra work for
+    /// every timestamp.
+    off,
+    /// Only `FrameReport.gpu_work_ns`, from two timestamps per command buffer.
+    total,
+    /// Also `FrameReport.gpu_pass_timings_3d`, from one more timestamp per 3D pass.
+    passes,
+};
+
 /// Per-pass hardware GPU execution breakdown for a 3D frame, in nanoseconds. Disabled passes
 /// report `0`. The sum of all fields approximates `FrameReport.gpu_work_ns`.
 pub const GPUPassTimings3D = struct {
     shadow_ns: u64 = 0,
     mesh_ns: u64 = 0,
     hiz_ns: u64 = 0,
+    /// Deferred analytical point lights (unshadowed and screen-space shadowed).
+    point_lights_ns: u64 = 0,
     /// Includes half-resolution downsample, cascade trace/merge, and Cascade 0 L2 SH projection.
     gi_trace_ns: u64 = 0,
     /// Half-resolution SH gather and dominant-light extraction.
@@ -1155,6 +1211,7 @@ pub const FrameReport = struct {
     dropped_skinned_instance_count: u32 = 0,
     dropped_material_count: u32 = 0,
     dropped_skin_pose_count: u32 = 0,
+    dropped_point_light_count: u32 = 0,
     shadow_rejected: ?ShadowRejection = null,
     gi_rejected: ?GIRejection = null,
     render_scale_rejected: ?RenderScaleRejection = null,
@@ -1162,12 +1219,13 @@ pub const FrameReport = struct {
     /// fence waits, swapchain acquire waits, and presentation/vsync waits.
     renderer_cpu_work_ns: u64 = 0,
     /// Most recently completed GPU execution time from hardware timestamp queries, or `null` when
-    /// unavailable. For 3D frames, offscreen passes run in a separate submit without waiting on
-    /// swapchain acquisition so swapchain/vblank waits are excluded; single-submit 2D frames wait
-    /// at `color_attachment_output` and can include swapchain wait time.
+    /// unavailable or `GPUTimingMode.off`. For 3D frames, offscreen passes run in a separate
+    /// submit without waiting on swapchain acquisition so swapchain/vblank waits are excluded;
+    /// single-submit 2D frames wait at `color_attachment_output` and can include swapchain wait
+    /// time.
     gpu_work_ns: ?u64 = null,
     /// Most recently completed per-pass GPU breakdown for 3D frames from hardware timestamp
-    /// queries, or `null` for 2D frames or when timestamps are unavailable.
+    /// queries, or `null` for 2D frames, when unavailable, or unless `GPUTimingMode.passes`.
     gpu_pass_timings_3d: ?GPUPassTimings3D = null,
 };
 
@@ -1178,6 +1236,10 @@ pub const DrawStats3D = struct {
     indirect_batch_count: u32 = 0,
     shadow_draw_call_count: u32 = 0,
     shadow_indirect_batch_count: u32 = 0,
+    point_light_count: u32 = 0,
+    shadowed_point_light_count: u32 = 0,
+    downgraded_point_light_count: u32 = 0,
+    dropped_point_light_count: u32 = 0,
 };
 
 pub const Scene3DConfig = struct {
@@ -1216,6 +1278,12 @@ pub const Scene3DConfig = struct {
     /// `.bind_pose`). Exceeding this limit panics in debug builds and falls back to `.bind_pose`
     /// in release builds.
     skin_pose_capacity: u32 = 256,
+    /// Maximum visible unshadowed point lights rendered per frame (at most 256). Excess lights are
+    /// ranked by `priority`, then distance to `Environment3D.point_light_focus`; the last drop.
+    unshadowed_point_light_capacity: u32 = 128,
+    /// Maximum visible screen-space-shadowed point lights rendered per frame (at most 4).
+    /// The lights closest to `Environment3D.point_light_focus` win; the rest render unshadowed.
+    shadowed_point_light_capacity: u32 = 4,
 };
 
 pub const DrawCommand3D = union(enum) {
@@ -1269,8 +1337,17 @@ pub const CommandBuffer3D = struct {
     skin_pose_count: u32 = 0,
     skin_generation: u32 = 0,
     dropped_skin_pose_count: u32 = 0,
+    unshadowed_point_lights: []PointLightEntry = &.{},
+    unshadowed_point_light_count: u32 = 0,
+    shadowed_point_lights: []PointLightEntry = &.{},
+    shadowed_point_light_count: u32 = 0,
+    downgraded_point_light_count: u32 = 0,
+    dropped_point_light_count: u32 = 0,
     clear_color: Color = .black,
     view: View3D = undefined,
+    view_frustum: Frustum = undefined,
+    /// Resolved `Environment3D.point_light_focus`; must be set before lights are pushed.
+    point_light_focus: Vec3 = undefined,
     debug_view: DebugView = .lit,
     debug_hiz_mip: u32 = 0,
     width: u16 = 0,
@@ -1337,8 +1414,14 @@ pub const CommandBuffer3D = struct {
         self.skin_generation +%= 1;
         if (self.skin_generation == 0) self.skin_generation = 1;
         self.dropped_skin_pose_count = 0;
+        self.unshadowed_point_light_count = 0;
+        self.shadowed_point_light_count = 0;
+        self.downgraded_point_light_count = 0;
+        self.dropped_point_light_count = 0;
         self.clear_color = clear_color;
         self.view = view;
+        self.view_frustum = Frustum.fromViewProjection(view.view_projection, true);
+        self.point_light_focus = view.camera_position;
         self.debug_view = .lit;
         self.debug_hiz_mip = 0;
         self.width = width;
@@ -1413,6 +1496,43 @@ pub const CommandBuffer3D = struct {
         };
         self.skin_pose_count += 1;
         return SkinHandle.pack(slot_index, self.skin_generation);
+    }
+
+    /// Submits an analytical point light for the current frame. Off-screen and black lights are
+    /// culled immediately. When a budget is full, lights compete by `(priority, distance to
+    /// point_light_focus)`: a shadowed light that loses renders unshadowed, an unshadowed one
+    /// that loses is dropped.
+    pub fn pushPointLight(self: *CommandBuffer3D, light: PointLight3D) void {
+        assert(self.width > 0);
+        assert(self.height > 0);
+        assertPointLightValid(light);
+
+        const color_max = @max(light.color.x, light.color.y, light.color.z);
+        if (light.intensity == 0.0 or color_max == 0.0) return;
+        if (!self.view_frustum.intersectsSphere(light.position, light.radius)) return;
+
+        const to_focus = light.position.sub(self.point_light_focus);
+        var unshadowed: PointLightEntry = .{
+            .light = light,
+            .focus_distance_sq = to_focus.dot(to_focus),
+        };
+
+        if (light.cast_shadows) {
+            unshadowed = insertPointLight(
+                self.shadowed_point_lights,
+                &self.shadowed_point_light_count,
+                unshadowed,
+            ) orelse return;
+            unshadowed.light.cast_shadows = false;
+            self.downgraded_point_light_count +|= 1;
+        }
+        if (insertPointLight(
+            self.unshadowed_point_lights,
+            &self.unshadowed_point_light_count,
+            unshadowed,
+        ) != null) {
+            self.dropped_point_light_count +|= 1;
+        }
     }
 
     pub fn pushMesh(
@@ -1638,7 +1758,69 @@ pub const CommandBuffer3D = struct {
         assert(self.joint_matrix_count <= self.joint_matrices.len);
         return self.joint_matrices[0..@as(usize, self.joint_matrix_count)];
     }
+
+    pub fn unshadowedPointLightSlice(self: *const CommandBuffer3D) []const PointLightEntry {
+        assert(self.unshadowed_point_light_count <= self.unshadowed_point_lights.len);
+        return self.unshadowed_point_lights[0..@as(usize, self.unshadowed_point_light_count)];
+    }
+
+    pub fn shadowedPointLightSlice(self: *const CommandBuffer3D) []const PointLightEntry {
+        assert(self.shadowed_point_light_count <= self.shadowed_point_lights.len);
+        return self.shadowed_point_lights[0..@as(usize, self.shadowed_point_light_count)];
+    }
 };
+
+fn pointLightOutranks(candidate: PointLightEntry, existing: PointLightEntry) bool {
+    if (candidate.light.priority != existing.light.priority) {
+        return candidate.light.priority > existing.light.priority;
+    }
+    return candidate.focus_distance_sq < existing.focus_distance_sq;
+}
+
+/// Adds `entry` to `pool` and returns the light that did not fit, if any: `null` while the pool
+/// has room, otherwise the lowest-ranked of `entry` and the current lights. Ties keep the light
+/// already in the pool.
+fn insertPointLight(
+    pool: []PointLightEntry,
+    count: *u32,
+    entry: PointLightEntry,
+) ?PointLightEntry {
+    assert(count.* <= pool.len);
+    if (pool.len == 0) return entry;
+    if (count.* < pool.len) {
+        pool[@as(usize, count.*)] = entry;
+        count.* += 1;
+        return null;
+    }
+
+    var weakest = &pool[0];
+    for (pool[1..]) |*candidate| {
+        if (pointLightOutranks(weakest.*, candidate.*)) weakest = candidate;
+    }
+    if (!pointLightOutranks(entry, weakest.*)) return entry;
+
+    const evicted = weakest.*;
+    weakest.* = entry;
+    return evicted;
+}
+
+fn assertPointLightValid(light: PointLight3D) void {
+    assertVec3Finite(light.position);
+    assertVec3Finite(light.color);
+    assert(light.color.x >= 0.0);
+    assert(light.color.y >= 0.0);
+    assert(light.color.z >= 0.0);
+    assertFiniteNonNegative(light.intensity);
+    assertFinitePositive(light.radius);
+    if (light.room) |room| {
+        assert(std.math.isFinite(room.min_x));
+        assert(std.math.isFinite(room.min_z));
+        assert(std.math.isFinite(room.max_x));
+        assert(std.math.isFinite(room.max_z));
+        assert(room.min_x < room.max_x);
+        assert(room.min_z < room.max_z);
+    }
+}
 
 fn resolveFrameHandleSlot(
     slot_index: u32,
@@ -1654,15 +1836,22 @@ fn resolveFrameHandleSlot(
 
 fn assertMaterialValid(material: Material) void {
     for (material.base_color) |channel| assert(std.math.isFinite(channel));
-    for (material.emissive_factor) |channel| {
-        assert(std.math.isFinite(channel));
-        assert(channel >= 0.0);
-    }
+    for (material.emissive_factor) |channel| assertFiniteNonNegative(channel);
     assert(std.math.isFinite(material.roughness));
     assert(std.math.isFinite(material.metallic));
     assert(std.math.isFinite(material.normal_scale));
     assert(material.occlusion_strength >= 0.0);
     assert(material.occlusion_strength <= 1.0);
+}
+
+fn assertFinitePositive(value: f32) void {
+    assert(std.math.isFinite(value));
+    assert(value > 0.0);
+}
+
+fn assertFiniteNonNegative(value: f32) void {
+    assert(std.math.isFinite(value));
+    assert(value >= 0.0);
 }
 
 fn assertColorFinite(color: Color) void {
@@ -1732,8 +1921,8 @@ pub fn assertBackendApi(comptime Backend: type) void {
     assertMethod(Backend, "textureSizeLinear", .const_self, &.{TextureLinear}, ?TextureSize, false);
     assertMethod(Backend, "lastFrameStats", .const_self, &.{}, DrawStats, false);
     assertMethod(Backend, "lastFrameStats3D", .const_self, &.{}, DrawStats3D, false);
-    assertMethod(Backend, "gpuTimestampsEnabled", .const_self, &.{}, bool, false);
-    assertMethod(Backend, "setGPUTimestampsEnabled", .mut_self, &.{bool}, void, false);
+    assertMethod(Backend, "gpuTimingMode", .const_self, &.{}, GPUTimingMode, false);
+    assertMethod(Backend, "setGPUTimingMode", .mut_self, &.{GPUTimingMode}, void, false);
     assertMethod(
         Backend,
         "createTexturePremultipliedSRGB",
@@ -2137,4 +2326,110 @@ test "DebugView enum cycle stays closed and valid" {
     try std.testing.expect(!DebugView.gi_specular.isHiZ());
     try std.testing.expectEqual(DebugView.gi_specular, DebugView.gi_cascade_mask.next());
     try std.testing.expectEqual(DebugView.lit, DebugView.gi_specular.next());
+}
+
+test "CommandBuffer3D.pushPointLight culls, keeps the closest lights, and downgrades losers" {
+    var draws: [4]DrawCommand3D = undefined;
+    var skinned_draws: [4]SkinnedDrawCommand3D = undefined;
+    var materials: [4]Material = undefined;
+    var joint_matrices: [16]Mat4 = undefined;
+    var skin_poses: [4]SkinPoseSpan = undefined;
+    var unshadowed_lights: [2]PointLightEntry = undefined;
+    var shadowed_lights: [2]PointLightEntry = undefined;
+    var overlay: CommandBuffer = .{
+        .commands = try std.ArrayList(Command).initCapacity(std.testing.allocator, 4),
+    };
+    defer overlay.commands.deinit(std.testing.allocator);
+
+    var buffer: CommandBuffer3D = .{
+        .draws = &draws,
+        .skinned_draws = &skinned_draws,
+        .materials = &materials,
+        .joint_matrices = &joint_matrices,
+        .skin_poses = &skin_poses,
+        .unshadowed_point_lights = &unshadowed_lights,
+        .shadowed_point_lights = &shadowed_lights,
+    };
+
+    const view_matrix = Mat4.lookAt(Vec3.init(0.0, 0.0, 10.0), Vec3.zero, Vec3.unit_y);
+    const projection_matrix = Mat4.perspectiveVulkan(std.math.pi * 0.5, 1.0, 0.5, 40.0);
+    const view: View3D = .{
+        .view_matrix = view_matrix,
+        .projection_matrix = projection_matrix,
+        .view_projection = projection_matrix.mul(view_matrix),
+        .camera_position = Vec3.init(0.0, 0.0, 10.0),
+        .projection = .perspective,
+        .clip_near = 0.5,
+        .clip_far = 40.0,
+    };
+    buffer.reset(640, 360, .black, view, &.{}, &.{}, &overlay);
+    try std.testing.expectEqual(view.camera_position, buffer.point_light_focus);
+    buffer.point_light_focus = Vec3.zero;
+
+    // Black and off-frustum lights are culled without consuming slots.
+    const torch: PointLight3D = .{
+        .position = Vec3.zero,
+        .color = Vec3.one,
+        .intensity = 10.0,
+        .radius = 2.0,
+        .cast_shadows = true,
+    };
+    var light = torch;
+    light.intensity = 0.0;
+    buffer.pushPointLight(light);
+    light = torch;
+    light.color = Vec3.zero;
+    buffer.pushPointLight(light);
+    light = torch;
+    light.position = Vec3.init(50.0, 0.0, 0.0);
+    buffer.pushPointLight(light);
+    try std.testing.expectEqual(@as(usize, 0), buffer.shadowedPointLightSlice().len);
+    try std.testing.expectEqual(@as(usize, 0), buffer.unshadowedPointLightSlice().len);
+
+    // The two shadow slots go to the closest torches whatever the brightness or push order.
+    for ([_]f32{ 3.0, 1.0, -2.0 }) |x| {
+        light = torch;
+        light.position = Vec3.init(x, 0.0, 0.0);
+        light.intensity = 10.0 * @abs(x);
+        buffer.pushPointLight(light);
+    }
+    try std.testing.expectEqual(@as(usize, 2), buffer.shadowedPointLightSlice().len);
+    for (buffer.shadowedPointLightSlice()) |entry| {
+        try std.testing.expect(entry.light.cast_shadows);
+        try std.testing.expect(entry.focus_distance_sq <= 4.0);
+    }
+    try std.testing.expectEqual(@as(usize, 1), buffer.unshadowedPointLightSlice().len);
+    const downgraded = buffer.unshadowedPointLightSlice()[0];
+    try std.testing.expectEqual(@as(f32, 3.0), downgraded.light.position.x);
+    try std.testing.expect(!downgraded.light.cast_shadows);
+    try std.testing.expectEqual(@as(u32, 1), buffer.downgraded_point_light_count);
+    try std.testing.expectEqual(@as(u32, 0), buffer.dropped_point_light_count);
+
+    // A higher priority beats distance: the far boss light evicts the torch at 2 m.
+    light = torch;
+    light.position = Vec3.init(4.0, 0.0, 0.0);
+    light.priority = 1;
+    buffer.pushPointLight(light);
+    try std.testing.expectEqual(@as(u32, 2), buffer.downgraded_point_light_count);
+    try std.testing.expectEqual(@as(usize, 2), buffer.unshadowedPointLightSlice().len);
+
+    // Both pools are now full: a closer unshadowed light drops the farthest, a farther one drops
+    // itself.
+    light = torch;
+    light.cast_shadows = false;
+    buffer.pushPointLight(light);
+    try std.testing.expectEqual(@as(u32, 1), buffer.dropped_point_light_count);
+    light.position = Vec3.init(3.5, 0.0, 0.0);
+    buffer.pushPointLight(light);
+    try std.testing.expectEqual(@as(u32, 2), buffer.dropped_point_light_count);
+    for (buffer.unshadowedPointLightSlice()) |entry| {
+        try std.testing.expect(entry.focus_distance_sq <= 4.0);
+    }
+
+    // Reset clears all point light pools and counters.
+    buffer.reset(640, 360, .black, view, &.{}, &.{}, &overlay);
+    try std.testing.expectEqual(@as(usize, 0), buffer.unshadowedPointLightSlice().len);
+    try std.testing.expectEqual(@as(usize, 0), buffer.shadowedPointLightSlice().len);
+    try std.testing.expectEqual(@as(u32, 0), buffer.downgraded_point_light_count);
+    try std.testing.expectEqual(@as(u32, 0), buffer.dropped_point_light_count);
 }

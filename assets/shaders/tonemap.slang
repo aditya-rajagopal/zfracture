@@ -112,7 +112,7 @@ float4 debugNormalRoughness(int2 pixel, float uv_x) {
         float3 normal_rgb = saturate(nr.xyz * 0.5 + 0.5);
         return float4(normal_rgb * normal_rgb, 1.0);
     }
-    float roughness = saturate(nr.w);
+    float roughness = saturate(abs(nr.w));
     float linear_shade = roughness * roughness;
     return float4(linear_shade, linear_shade, linear_shade, 1.0);
 }

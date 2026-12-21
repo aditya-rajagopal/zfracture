@@ -97,6 +97,16 @@ pub fn build(b: *std.Build) !void {
         .root_source_file = radiance_cascades_shader_file,
     });
 
+    const point_lights_shader_file = compileSlangShader(
+        b,
+        optimize,
+        b.path("assets/shaders/point_lights.slang"),
+        "point_lights.spv",
+    );
+    const point_lights_shader_module = b.createModule(.{
+        .root_source_file = point_lights_shader_file,
+    });
+
     // ================================== MODULES ==================================/
     // Bake in the build runner so edits to an example can reuse the prepared atlas.
     const atlas = comptime @import("src/bake_monogram.zig").bake(@embedFile("assets/fonts/monogram-bitmap.png"));
@@ -144,6 +154,10 @@ pub fn build(b: *std.Build) !void {
             .name = "radiance_cascades_shader",
             .module = radiance_cascades_shader_module,
         },
+        .{
+            .name = "point_lights_shader",
+            .module = point_lights_shader_module,
+        },
     };
 
     const fracture = b.addModule("fracture", .{
@@ -164,7 +178,14 @@ pub fn build(b: *std.Build) !void {
 
     // ==================================== TESTBED ==================================/
 
-    const examples = [_][]const u8{ "entrypoint", "triangle", "font", "gpu", "gpu_3d" };
+    const examples = [_][]const u8{
+        "entrypoint",
+        "triangle",
+        "font",
+        "gpu",
+        "gpu_3d",
+        "point_lights",
+    };
     for (examples) |example| {
         var buffer: [1024]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);

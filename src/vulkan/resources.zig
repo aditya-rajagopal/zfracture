@@ -515,6 +515,46 @@ pub fn makeImageBarrier(
     };
 }
 
+pub fn readImageInfo(view: vk.ImageView) vk.DescriptorImageInfo {
+    assert(view != .null);
+    return .{ .sampler = .null, .image_view = view, .image_layout = .shader_read_only_optimal };
+}
+
+pub fn storageImageInfo(view: vk.ImageView) vk.DescriptorImageInfo {
+    assert(view != .null);
+    return .{ .sampler = .null, .image_view = view, .image_layout = .general };
+}
+
+pub fn imageDescriptorWrite(
+    binding: u32,
+    descriptor_type: vk.DescriptorType,
+    image_info: *const vk.DescriptorImageInfo,
+) vk.WriteDescriptorSet {
+    return .{
+        .dst_set = .null,
+        .dst_binding = binding,
+        .dst_array_element = 0,
+        .descriptor_count = 1,
+        .descriptor_type = descriptor_type,
+        .p_image_info = @ptrCast(image_info),
+    };
+}
+
+pub fn bufferDescriptorWrite(
+    binding: u32,
+    descriptor_type: vk.DescriptorType,
+    buffer_info: *const vk.DescriptorBufferInfo,
+) vk.WriteDescriptorSet {
+    return .{
+        .dst_set = .null,
+        .dst_binding = binding,
+        .dst_array_element = 0,
+        .descriptor_count = 1,
+        .descriptor_type = descriptor_type,
+        .p_buffer_info = @ptrCast(buffer_info),
+    };
+}
+
 pub fn makeColorImageBarrier(
     image: vk.Image,
     transition: ImageBarrierTransition,

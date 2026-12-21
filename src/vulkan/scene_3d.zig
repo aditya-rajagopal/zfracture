@@ -14,6 +14,7 @@ const glb = @import("../stdx/glb.zig");
 const png = @import("../stdx/png.zig");
 
 const Device = @import("device.zig");
+const GPUTimestamps = @import("gpu_timestamps.zig").GPUTimestamps;
 const resources = @import("resources.zig");
 const HostBuffer = resources.HostBuffer;
 const DeviceBuffer = resources.DeviceBuffer;
@@ -34,6 +35,7 @@ const TextureLinear = Renderer.TextureLinear;
 const ModelHandle = Renderer.ModelHandle;
 const SkinnedModelHandle = Renderer.SkinnedModelHandle;
 const SkinPoseSpan = Renderer.SkinPoseSpan;
+const PointLightEntry = Renderer.PointLightEntry;
 const Material = Renderer.Material;
 const View3D = Renderer.View3D;
 const Lighting3D = Renderer.Lighting3D;
@@ -57,13 +59,6 @@ pub const depth_format: vk.Format = .d32_sfloat;
 pub const normal_roughness_format: vk.Format = .r16g16b16a16_sfloat;
 pub const albedo_ao_format: vk.Format = .r8g8b8a8_srgb;
 pub const metallic_format: vk.Format = .r8_unorm;
-
-/// Optional GPU timestamp query written after the shadow depth pass so callers can split shadow
-/// and MRT mesh GPU time without changing pass ownership.
-pub const PassTimestamps = struct {
-    query_pool: vk.QueryPool = .null,
-    after_shadow_query: u32 = 0,
-};
 
 const mesh_shader_bytes align(@alignOf(u32)) = @embedFile("mesh_shader").*;
 const glb_texture_dedup_max: u32 = 64;
@@ -94,7 +89,7 @@ const GPUMaterial = extern struct {
     orm_texture_index: u32,
     normal_texture_index: u32,
     emissive_texture_index: u32,
-    _pad0: u32 = 0,
+    cast_shadows: u32,
 };
 
 // 16-byte-aligned scalar-layout match for `struct FrameUniforms` in `mesh.slang` & `shadow.slang`.
@@ -816,7 +811,7 @@ comptime {
     assert(@offsetOf(GPUMaterial, "orm_texture_index") == 48);
     assert(@offsetOf(GPUMaterial, "normal_texture_index") == 52);
     assert(@offsetOf(GPUMaterial, "emissive_texture_index") == 56);
-    assert(@offsetOf(GPUMaterial, "_pad0") == 60);
+    assert(@offsetOf(GPUMaterial, "cast_shadows") == 60);
     assert(@sizeOf(vk.DrawIndexedIndirectCommand) == 20);
     assert(@sizeOf(FrameUniforms) == 240);
     assert(@offsetOf(FrameUniforms, "view_projection") == 0);
@@ -1145,6 +1140,18 @@ pub fn init(
     const skin_poses = try gpa.alloc(SkinPoseSpan, @as(usize, config.skin_pose_capacity));
     errdefer gpa.free(skin_poses);
 
+    const unshadowed_point_lights = try gpa.alloc(
+        PointLightEntry,
+        @as(usize, config.unshadowed_point_light_capacity),
+    );
+    errdefer gpa.free(unshadowed_point_lights);
+
+    const shadowed_point_lights = try gpa.alloc(
+        PointLightEntry,
+        @as(usize, config.shadowed_point_light_capacity),
+    );
+    errdefer gpa.free(shadowed_point_lights);
+
     const mesh_shadow_only_counts = try gpa.alloc(u32, @as(usize, config.mesh_capacity));
     errdefer gpa.free(mesh_shadow_only_counts);
 
@@ -1290,6 +1297,8 @@ pub fn init(
             .materials = materials,
             .joint_matrices = joint_matrices,
             .skin_poses = skin_poses,
+            .unshadowed_point_lights = unshadowed_point_lights,
+            .shadowed_point_lights = shadowed_point_lights,
         },
         .mesh_shadow_only_counts = mesh_shadow_only_counts,
         .mesh_both_counts = mesh_both_counts,
@@ -1334,6 +1343,8 @@ pub fn deinit(self: *Self, gpa: std.mem.Allocator, device: *const Device) void {
     gpa.free(self.mesh_camera_only_counts);
     gpa.free(self.mesh_both_counts);
     gpa.free(self.mesh_shadow_only_counts);
+    gpa.free(self.command_buffer.shadowed_point_lights);
+    gpa.free(self.command_buffer.unshadowed_point_lights);
     gpa.free(self.command_buffer.skin_poses);
     gpa.free(self.command_buffer.joint_matrices);
     gpa.free(self.command_buffer.materials);
@@ -2580,7 +2591,7 @@ pub fn recordMeshPass(
     gi_diffuse_enabled: bool,
     gi_specular_enabled: bool,
     commands: *const CommandBuffer3D,
-    pass_timestamps: PassTimestamps,
+    timestamps: *GPUTimestamps,
 ) DrawStats3D {
     assert(color_image != .null);
     assert(color_view != .null);
@@ -2854,13 +2865,8 @@ pub fn recordMeshPass(
     );
 
     const vk_device = device.vk_device;
-    if (pass_timestamps.query_pool != .null) {
-        vk_device.cmdWriteTimestamp2(
-            command_buffer,
-            .{ .all_commands = true },
-            pass_timestamps.query_pool,
-            pass_timestamps.after_shadow_query,
-        );
+    if (effective_shadow.enabled and shadow_map.matchesResolution(effective_shadow.resolution)) {
+        timestamps.write(vk_device, command_buffer, .shadow);
     }
 
     // Serialize the shared HDR, MRT G-Buffer, and depth targets against the prior frame's reads
@@ -4000,6 +4006,7 @@ fn packGPUMaterial(
         .orm_texture_index = orm_slot,
         .normal_texture_index = normal_slot,
         .emissive_texture_index = emissive_slot,
+        .cast_shadows = @intFromBool(material.cast_shadows),
     };
 }
 

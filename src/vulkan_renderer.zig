@@ -28,8 +28,12 @@ const makeColorImageBarrier = resources.makeColorImageBarrier;
 const Scene3D = @import("vulkan/scene_3d.zig");
 const ShadowMap = @import("vulkan/shadow_map.zig");
 const HiZPyramid = @import("vulkan/hiz.zig");
+const PointLights = @import("vulkan/point_lights.zig");
 const RadianceCascades = @import("vulkan/radiance_cascades.zig");
 const PostProcess = @import("vulkan/post_process.zig");
+const gpu_timestamps = @import("vulkan/gpu_timestamps.zig");
+const GPUTimestamps = gpu_timestamps.GPUTimestamps;
+const GPUTimings = gpu_timestamps.GPUTimings;
 
 const Self = @This();
 
@@ -51,7 +55,7 @@ completed_frame_count: u64,
 qpc_frequency: u64,
 last_gpu_work_ns: ?u64,
 last_gpu_pass_timings_3d: ?Renderer.GPUPassTimings3D,
-gpu_timestamps_enabled: bool,
+gpu_timing_mode: Renderer.GPUTimingMode,
 swapchain_needs_recreate: bool,
 last_frame_stats: Renderer.DrawStats,
 last_frame_stats_3d: Renderer.DrawStats3D,
@@ -62,9 +66,8 @@ pub const Config = struct {
     application_name: [:0]const u8 = "zfracture",
     preferred_present_mode: vk.PresentModeKHR = .fifo_khr,
     enable_validation: bool = (builtin.mode == .debug),
-    /// Disabled by default so drivers (notably Metal/KosmicKrisp) skip per-encoder timestamp
-    /// counter resolves unless profiling; toggleable at runtime via `setGPUTimestampsEnabled`.
-    enable_gpu_timestamps: bool = false,
+    /// Changeable at runtime via `setGPUTimingMode`.
+    gpu_timing_mode: Renderer.GPUTimingMode = .off,
     /// Null disables 3D pipeline, depth attachment, and mega-buffer allocations.
     scene_3d: ?Renderer.Scene3DConfig = null,
 };
@@ -120,6 +123,7 @@ comptime {
     assert(RetiredSwapchains.retire_delay_frames >= FrameSync.count_max + 2);
     assert(FrameSync.count_max == TextureTable.frames_in_flight_max);
     assert(FrameSync.count_max == Scene3D.frames_in_flight_max);
+    assert(FrameSync.count_max == PointLights.frames_in_flight_max);
     assert(FrameSync.count_max == RadianceCascades.frames_in_flight_max);
     Renderer.assertBackendApi(Self);
 }
@@ -224,6 +228,24 @@ pub fn init(self: *Self, gpa: std.mem.Allocator, config: Config) !void {
         var hiz = try HiZPyramid.init(&device, swapchain.extent);
         errdefer hiz.deinit(&device);
 
+        if (scene_config.unshadowed_point_light_capacity > PointLights.unshadowed_capacity_max or
+            scene_config.shadowed_point_light_capacity > PointLights.shadowed_capacity_max)
+        {
+            return error.InvalidScene3DConfig;
+        }
+        const total_point_light_capacity = std.math.add(
+            u32,
+            scene_config.unshadowed_point_light_capacity,
+            scene_config.shadowed_point_light_capacity,
+        ) catch return error.InvalidScene3DConfig;
+        var point_lights = try PointLights.init(
+            &device,
+            PostProcess.hdr_format,
+            swapchain.extent,
+            total_point_light_capacity,
+        );
+        errdefer point_lights.deinit(&device);
+
         var radiance_cascades = try RadianceCascades.init(
             &device,
             PostProcess.hdr_format,
@@ -240,6 +262,7 @@ pub fn init(self: *Self, gpa: std.mem.Allocator, config: Config) !void {
             .scene = scene,
             .shadow_map = shadow_map,
             .hiz = hiz,
+            .point_lights = point_lights,
             .radiance_cascades = radiance_cascades,
             .post_process = post_process,
             .render_extent = swapchain.extent,
@@ -248,6 +271,7 @@ pub fn init(self: *Self, gpa: std.mem.Allocator, config: Config) !void {
     errdefer if (pipeline_3d) |*pipeline| {
         pipeline.post_process.deinit(&device);
         pipeline.radiance_cascades.deinit(&device);
+        pipeline.point_lights.deinit(&device);
         pipeline.hiz.deinit(&device);
         pipeline.shadow_map.deinit(&device);
         pipeline.scene.deinit(gpa, &device);
@@ -281,7 +305,7 @@ pub fn init(self: *Self, gpa: std.mem.Allocator, config: Config) !void {
         .qpc_frequency = qpc_frequency,
         .last_gpu_work_ns = null,
         .last_gpu_pass_timings_3d = null,
-        .gpu_timestamps_enabled = config.enable_gpu_timestamps,
+        .gpu_timing_mode = config.gpu_timing_mode,
         .swapchain_needs_recreate = false,
         .last_frame_stats = .{},
         .last_frame_stats_3d = .{},
@@ -300,6 +324,7 @@ pub fn deinit(self: *Self, gpa: std.mem.Allocator) void {
     if (self.pipeline_3d) |*pipeline| {
         pipeline.post_process.deinit(&self.device);
         pipeline.radiance_cascades.deinit(&self.device);
+        pipeline.point_lights.deinit(&self.device);
         pipeline.hiz.deinit(&self.device);
         pipeline.shadow_map.deinit(&self.device);
         pipeline.scene.deinit(gpa, &self.device);
@@ -366,19 +391,17 @@ pub fn lastFrameStats3D(self: *const Self) Renderer.DrawStats3D {
     return self.last_frame_stats_3d;
 }
 
-/// Returns whether hardware GPU timestamp queries are currently enabled and supported.
-pub fn gpuTimestampsEnabled(self: *const Self) bool {
-    return self.gpu_timestamps_enabled and self.device.supportsGpuTimestamps();
+/// Returns the active timing mode, which is always `.off` on devices without GPU timestamps.
+pub fn gpuTimingMode(self: *const Self) Renderer.GPUTimingMode {
+    return if (self.device.supportsGpuTimestamps()) self.gpu_timing_mode else .off;
 }
 
-/// Enables or disables per-frame GPU timestamp query recording without stalling or reallocating
-/// query pools. Disabling clears cached GPU timings immediately so callers do not read stale data.
-pub fn setGPUTimestampsEnabled(self: *Self, enabled: bool) void {
-    self.gpu_timestamps_enabled = enabled;
-    if (!enabled) {
-        self.last_gpu_work_ns = null;
-        self.last_gpu_pass_timings_3d = null;
-    }
+/// Changes what the next frames measure, without stalling. Clears cached timings the new mode no
+/// longer updates so callers do not read stale data.
+pub fn setGPUTimingMode(self: *Self, mode: Renderer.GPUTimingMode) void {
+    self.gpu_timing_mode = mode;
+    if (mode != .passes) self.last_gpu_pass_timings_3d = null;
+    if (mode == .off) self.last_gpu_work_ns = null;
 }
 
 pub fn createTexturePremultipliedSRGB(
@@ -933,7 +956,7 @@ pub fn beginDrawing2D(
     clear_color: Color,
     view: Renderer.View,
 ) *Renderer.CommandBuffer {
-    const extent = self.prepareSwapchainExtent();
+    const extent = self.prepareSwapchainExtent(null);
     self.command_buffer.reset(extent.width, extent.height, clear_color, view);
     return &self.command_buffer;
 }
@@ -958,16 +981,18 @@ pub fn beginDrawing3D(
     environment: Renderer.Environment3D,
 ) *Renderer.CommandBuffer3D {
     environment.assertValid();
-    const extent = self.prepareSwapchainExtent();
+    const extent = self.prepareSwapchainExtent(environment.render_scale);
     const pipeline = self.requirePipeline3D();
     pipeline.frame_environment = environment;
-    return pipeline.scene.beginFrame(
+    const command_buffer = pipeline.scene.beginFrame(
         extent.width,
         extent.height,
         clear_color,
         view,
         &self.command_buffer,
     );
+    if (environment.point_light_focus) |focus| command_buffer.point_light_focus = focus;
+    return command_buffer;
 }
 
 pub fn endDrawing3D(
@@ -1075,7 +1100,11 @@ fn requireScene3DConst(self: *const Self) *const Scene3D {
     @panic("3D rendering requires VulkanRenderer.Config.scene_3d");
 }
 
-fn prepareSwapchainExtent(self: *Self) Platform.PixelSize {
+fn prepareSwapchainExtent(self: *Self, desired_render_scale: ?f32) Platform.PixelSize {
+    if (desired_render_scale) |scale| {
+        assert(scale >= Renderer.Environment3D.render_scale_min);
+        assert(scale <= Renderer.Environment3D.render_scale_max);
+    }
     const live_size = self.platform.drawableSize();
     if (live_size.width == 0 or live_size.height == 0) {
         self.swapchain_needs_recreate = true;
@@ -1083,7 +1112,7 @@ fn prepareSwapchainExtent(self: *Self) Platform.PixelSize {
         const size_changed = live_size.width != self.swapchain.extent.width or
             live_size.height != self.swapchain.extent.height;
         if (self.swapchain_needs_recreate or size_changed) {
-            self.recreateSwapchainForSize(live_size);
+            self.recreateSwapchainForSize(live_size, desired_render_scale);
         }
     }
 
@@ -1121,6 +1150,7 @@ fn submitFrame(self: *Self, payload: FramePayload) Renderer.FrameReport {
                 .dropped_skinned_instance_count = commands_3d.dropped_skinned_instance_count,
                 .dropped_material_count = commands_3d.dropped_material_count,
                 .dropped_skin_pose_count = commands_3d.dropped_skin_pose_count,
+                .dropped_point_light_count = commands_3d.dropped_point_light_count,
             };
         },
     };
@@ -1139,7 +1169,11 @@ fn submitFrame(self: *Self, payload: FramePayload) Renderer.FrameReport {
         return report;
     }
     if (self.swapchain_needs_recreate) {
-        self.recreateSwapchainForSize(live_size);
+        const desired_render_scale: ?f32 = if (payload == .three_d)
+            self.pipeline_3d.?.frame_environment.?.render_scale
+        else
+            null;
+        self.recreateSwapchainForSize(live_size, desired_render_scale);
         if (self.swapchain_needs_recreate) {
             self.last_frame_stats = .{};
             self.last_frame_stats_3d = .{};
@@ -1201,7 +1235,7 @@ fn submitFrame(self: *Self, payload: FramePayload) Renderer.FrameReport {
         pipeline_3d_ptr,
         payload,
         self.draw_count_max,
-        self.gpu_timestamps_enabled,
+        self.gpu_timing_mode,
     ) catch |err| {
         std.log.err("Fatal Vulkan frame submission error: {t}", .{err});
         @panic("VulkanRenderer frame submission failed");
@@ -1209,8 +1243,11 @@ fn submitFrame(self: *Self, payload: FramePayload) Renderer.FrameReport {
 
     if (frame_outcome.gpu_timings) |timings| {
         self.last_gpu_work_ns = timings.work_ns;
-        if (timings.pass_timings_3d) |pass_timings| {
-            self.last_gpu_pass_timings_3d = pass_timings;
+        // Frames submitted before leaving `.passes` still carry pass timings: ignore them.
+        if (self.gpu_timing_mode == .passes) {
+            if (timings.pass_timings_3d) |pass_timings| {
+                self.last_gpu_pass_timings_3d = pass_timings;
+            }
         }
     }
     report.presented = frame_outcome.presented;
@@ -1254,9 +1291,17 @@ fn submitFrame(self: *Self, payload: FramePayload) Renderer.FrameReport {
     return report;
 }
 
-fn recreateSwapchainForSize(self: *Self, drawable_size: Platform.PixelSize) void {
+fn recreateSwapchainForSize(
+    self: *Self,
+    drawable_size: Platform.PixelSize,
+    desired_render_scale: ?f32,
+) void {
     assert(drawable_size.width > 0);
     assert(drawable_size.height > 0);
+    if (desired_render_scale) |scale| {
+        assert(scale >= Renderer.Environment3D.render_scale_min);
+        assert(scale <= Renderer.Environment3D.render_scale_max);
+    }
 
     const recreated = recreateSwapchain(
         self.device.vk_instance,
@@ -1290,16 +1335,38 @@ fn recreateSwapchainForSize(self: *Self, drawable_size: Platform.PixelSize) void
     }
 
     if (self.pipeline_3d) |*pipeline| {
-        const render_extent = scaledRenderExtent(self.swapchain.extent, pipeline.render_scale);
+        const previous_scale = pipeline.render_scale;
+        const desired_extent_supported = if (desired_render_scale) |scale|
+            pipeline.radiance_cascades.supportsRenderExtent(
+                scaledRenderExtent(self.swapchain.extent, scale),
+            )
+        else
+            false;
+        const target = resolveSwapchainRenderTarget(
+            self.swapchain.extent,
+            previous_scale,
+            desired_render_scale,
+            desired_extent_supported,
+        );
         resizeRenderTargets(
             &self.device,
             pipeline,
             self.swapchain.surface_format.format,
-            render_extent,
+            target.extent,
         ) catch |err| {
             std.log.err("Fatal Vulkan 3D render target rebuild error: {t}", .{err});
             @panic("VulkanRenderer 3D render target rebuild failed");
         };
+        pipeline.render_scale = target.scale;
+        if (target.scale != previous_scale) {
+            std.log.info("3D render scale {d:.2}: {d}x{d} for a {d}x{d} window", .{
+                target.scale,
+                target.extent.width,
+                target.extent.height,
+                self.swapchain.extent.width,
+                self.swapchain.extent.height,
+            });
+        }
     }
     self.swapchain_needs_recreate = false;
 }
@@ -1308,6 +1375,7 @@ const Pipeline3D = struct {
     scene: Scene3D,
     shadow_map: ShadowMap,
     hiz: HiZPyramid,
+    point_lights: PointLights,
     radiance_cascades: RadianceCascades,
     post_process: PostProcess,
     /// `Environment3D.render_scale` the render targets were last sized for.
@@ -1325,6 +1393,42 @@ fn scaledRenderExtent(swapchain_extent: vk.Extent2D, render_scale: f32) vk.Exten
     return .{ .width = extent.width, .height = extent.height };
 }
 
+const ResolvedRenderTarget = struct {
+    scale: f32,
+    extent: vk.Extent2D,
+};
+
+/// Picks the 3D render scale and target extent to allocate during a swapchain recreate so a
+/// simultaneous window resize and `render_scale` change rebuilds 3D targets once (or not at all
+/// when the resulting extent matches). Oversized requests stay on `active_scale` so
+/// `ensureRenderScale` still reports `render_scale_rejected`.
+fn resolveSwapchainRenderTarget(
+    swapchain_extent: vk.Extent2D,
+    active_scale: f32,
+    desired_scale: ?f32,
+    desired_extent_supported: bool,
+) ResolvedRenderTarget {
+    assert(swapchain_extent.width > 0);
+    assert(swapchain_extent.height > 0);
+    assert(active_scale >= Renderer.Environment3D.render_scale_min);
+    assert(active_scale <= Renderer.Environment3D.render_scale_max);
+
+    if (desired_scale) |scale| {
+        assert(scale >= Renderer.Environment3D.render_scale_min);
+        assert(scale <= Renderer.Environment3D.render_scale_max);
+        if (desired_extent_supported) {
+            return .{
+                .scale = scale,
+                .extent = scaledRenderExtent(swapchain_extent, scale),
+            };
+        }
+    }
+    return .{
+        .scale = active_scale,
+        .extent = scaledRenderExtent(swapchain_extent, active_scale),
+    };
+}
+
 /// Resizes every 3D render target to `render_extent`. Each module allocates its replacements
 /// before freeing the old images, so on failure the failing module and every later one keep
 /// their old size; the caller restores the earlier ones. Requires an idle GPU.
@@ -1338,6 +1442,7 @@ fn resizeRenderTargets(
     assert(render_extent.height > 0);
     try pipeline.scene.onSwapchainRecreated(device, render_extent);
     try pipeline.hiz.onSwapchainRecreated(device, render_extent);
+    try pipeline.point_lights.onSwapchainRecreated(device, render_extent);
     try pipeline.radiance_cascades.onSwapchainRecreated(device, render_extent);
     try pipeline.post_process.onSwapchainRecreated(device, swapchain_format, render_extent);
     pipeline.render_extent = render_extent;
@@ -1569,11 +1674,6 @@ const FrameResult = enum {
     recreate_swapchain,
 };
 
-const GPUTimings = struct {
-    work_ns: u64,
-    pass_timings_3d: ?Renderer.GPUPassTimings3D = null,
-};
-
 const FrameOutcome = struct {
     result: FrameResult,
     submitted: bool = false,
@@ -1704,7 +1804,7 @@ fn renderFrame(
     pipeline_3d: ?*Pipeline3D,
     payload: FramePayload,
     draw_count_max: u32,
-    gpu_timestamps_enabled: bool,
+    gpu_timing_mode: Renderer.GPUTimingMode,
 ) !FrameOutcome {
     const vk_device = device.vk_device;
     const logical_device = device.logical_device;
@@ -1750,17 +1850,10 @@ fn renderFrame(
 
     // Harvest GPU timestamps from this slot's previous completed submission (zero extra stall).
     var retired_gpu_timings: ?GPUTimings = null;
-    if (frame.timestamps_pending_mode != .none) {
-        assert(frame.timestamp_query_pool != .null);
-        if (gpu_timestamps_enabled) {
-            retired_gpu_timings = readGpuTimings(
-                device,
-                frame.timestamp_query_pool,
-                frame.timestamps_pending_mode,
-            );
-        }
-        frame.timestamps_pending_mode = .none;
+    if (gpu_timing_mode != .off) {
+        retired_gpu_timings = frame.timestamps_submitted.read(device);
     }
+    frame.timestamps_submitted = .{};
 
     // Acquire before resetting the fence: returning early on OutOfDateKHR must leave the fence
     // signaled so the next frame does not deadlock in waitForFences.
@@ -1808,21 +1901,20 @@ fn renderFrame(
     const swapchain_image_view = swapchain.imageViewSlice()[image_index];
     const render_finished = swapchain.renderFinishedSlice()[image_index];
 
-    const active_query_pool: vk.QueryPool = if (gpu_timestamps_enabled)
-        frame.timestamp_query_pool
-    else
-        .null;
+    var timestamps: GPUTimestamps = .{
+        .query_pool = if (gpu_timing_mode == .off) .null else frame.timestamp_query_pool,
+        .passes_enabled = gpu_timing_mode == .passes,
+    };
     const prepare_trace = profile.begin(.renderer_prepare);
     var stats: Renderer.DrawStats = .{};
     var stats_3d: Renderer.DrawStats3D = .{};
     var dropped_quad_count: u32 = 0;
-    var recorded_gi_active = false;
     switch (payload) {
         .two_d => |frontend_commands| {
             const recorded = try recordQuadCommands(
                 vk_device,
                 frame.command_buffer,
-                active_query_pool,
+                &timestamps,
                 swapchain_image,
                 swapchain_image_view,
                 swapchain.extent,
@@ -1842,7 +1934,7 @@ fn renderFrame(
                 device,
                 frame.offscreen_command_buffer,
                 frame.command_buffer,
-                active_query_pool,
+                &timestamps,
                 swapchain_image,
                 swapchain_image_view,
                 swapchain.extent,
@@ -1857,7 +1949,6 @@ fn renderFrame(
             stats = recorded.stats;
             stats_3d = recorded.stats_3d;
             dropped_quad_count = recorded.dropped_quad_count;
-            recorded_gi_active = recorded.gi_active;
         },
     }
     profile.end(prepare_trace);
@@ -1898,10 +1989,6 @@ fn renderFrame(
                 &.{submit_info},
                 frame.in_flight_fence,
             );
-            frame.timestamps_pending_mode = if (active_query_pool != .null)
-                .two_d
-            else
-                .none;
         },
         .three_d => {
             // Submit 0 (shadow, MRT mesh, Hi-Z, GI, bloom) has zero swapchain dependency and
@@ -1944,14 +2031,11 @@ fn renderFrame(
                 &submit_infos,
                 frame.in_flight_fence,
             );
-            frame.timestamps_pending_mode = if (active_query_pool == .null)
-                .none
-            else if (recorded_gi_active)
-                .three_d_with_gi
-            else
-                .three_d_without_gi;
         },
     }
+
+    // Only after submitting: a frame that failed earlier must not be read back.
+    frame.timestamps_submitted = timestamps;
 
     const cpu_work_end_ticks = tracer.queryPerformanceCounter();
     const renderer_cpu_work_ns = ticksToNs(
@@ -2026,158 +2110,23 @@ fn ticksToNs(delta_ticks: u64, frequency_hz: u64) u64 {
     return @intCast(@divTrunc(scaled, frequency_hz));
 }
 
-fn readGpuTimings(
-    device: *const Device,
-    query_pool: vk.QueryPool,
-    mode: FrameSync.TimestampMode,
-) ?GPUTimings {
-    assert(query_pool != .null);
-    assert(device.supportsGpuTimestamps());
-    assert(mode != .none);
-    const query_count = mode.queryCount();
-    assert(query_count > 0);
-    assert(query_count <= FrameSync.timestamp_query_count_max);
-
-    // Stride is 2 u64s per query (`[timestamp, availability]`).
-    var results: [FrameSync.timestamp_query_count_max * 2]u64 = @splat(0);
-    const data_size_bytes: usize = @as(usize, query_count) * 2 * @sizeOf(u64);
-    const query_result = device.vk_device.getQueryPoolResults(
-        device.logical_device,
-        query_pool,
-        0,
-        query_count,
-        data_size_bytes,
-        &results,
-        2 * @sizeOf(u64),
-        .{ .@"64" = true, .with_availability = true },
-    ) catch return null;
-    if (query_result != .success) return null;
-
-    for (0..@as(usize, query_count)) |index| {
-        if (results[index * 2 + 1] == 0) return null;
-    }
-
-    const period_ns: f64 = @floatCast(device.selected_device.properties.limits.timestamp_period);
-    if (!std.math.isFinite(period_ns) or period_ns <= 0.0) return null;
-
-    const valid_bits = device.selected_device.graphics_timestamp_valid_bits;
-    assert(valid_bits > 0);
-    const clamped_bits: u32 = @min(valid_bits, 64);
-    const tick_mask: u64 = if (clamped_bits == 64)
-        std.math.maxInt(u64)
-    else
-        (@as(u64, 1) << @as(u6, @intCast(clamped_bits))) - 1;
-    const half_range: u64 = @as(u64, 1) << @as(u6, @intCast(clamped_bits - 1));
-
-    const converter: TimestampDeltaConverter = .{
-        .results = &results,
-        .tick_mask = tick_mask,
-        .half_range = half_range,
-        .period_ns = period_ns,
-    };
-
-    return switch (mode) {
-        .none => unreachable,
-        .two_d => .{
-            .work_ns = converter.deltaNs(0, 1),
-            .pass_timings_3d = null,
-        },
-        .three_d_without_gi => .{
-            .work_ns = converter.deltaNs(0, 4) +| converter.deltaNs(5, 6),
-            .pass_timings_3d = .{
-                .shadow_ns = converter.deltaNs(0, 1),
-                .mesh_ns = converter.deltaNs(1, 2),
-                .hiz_ns = converter.deltaNs(2, 3),
-                .gi_trace_ns = 0,
-                .gi_gather_ns = 0,
-                .gi_upsample_ns = 0,
-                .bloom_ns = converter.deltaNs(3, 4),
-                .tonemap_hud_ns = converter.deltaNs(5, 6),
-            },
-        },
-        .three_d_with_gi => .{
-            .work_ns = converter.deltaNs(0, 7) +| converter.deltaNs(8, 9),
-            .pass_timings_3d = .{
-                .shadow_ns = converter.deltaNs(0, 1),
-                .mesh_ns = converter.deltaNs(1, 2),
-                .hiz_ns = converter.deltaNs(2, 3),
-                .gi_trace_ns = converter.deltaNs(3, 4),
-                .gi_gather_ns = converter.deltaNs(4, 5),
-                .gi_upsample_ns = converter.deltaNs(5, 6),
-                .bloom_ns = converter.deltaNs(6, 7),
-                .tonemap_hud_ns = converter.deltaNs(8, 9),
-            },
-        },
-    };
-}
-
-const TimestampDeltaConverter = struct {
-    results: *const [FrameSync.timestamp_query_count_max * 2]u64,
-    tick_mask: u64,
-    half_range: u64,
-    period_ns: f64,
-
-    fn deltaNs(self: TimestampDeltaConverter, start_query: u32, end_query: u32) u64 {
-        assert(start_query < end_query);
-        assert(end_query < FrameSync.timestamp_query_count_max);
-
-        const start_ticks = self.results[@as(usize, start_query) * 2];
-        const end_ticks = self.results[@as(usize, end_query) * 2];
-        const delta_ticks = (end_ticks -% start_ticks) & self.tick_mask;
-        // Guard against tiny backward timestamp jitter wrapping across the counter width.
-        if (delta_ticks >= self.half_range) return 0;
-
-        const elapsed_ns_f64 = @as(f64, @floatFromInt(delta_ticks)) * self.period_ns;
-        if (!std.math.isFinite(elapsed_ns_f64) or elapsed_ns_f64 < 0.0) return 0;
-        const max_ns_f64: f64 = @floatFromInt(std.math.maxInt(u64));
-        if (elapsed_ns_f64 >= max_ns_f64) return std.math.maxInt(u64);
-        return @intFromFloat(elapsed_ns_f64);
-    }
-};
-
-fn writeTimestamp(
-    vk_device: vk.DeviceWrapper,
-    command_buffer: vk.CommandBuffer,
-    timestamp_query_pool: vk.QueryPool,
-    query_index: u32,
-) void {
-    assert(query_index < FrameSync.timestamp_query_count_max);
-    if (timestamp_query_pool != .null) {
-        vk_device.cmdWriteTimestamp2(
-            command_buffer,
-            .{ .all_commands = true },
-            timestamp_query_pool,
-            query_index,
-        );
-    }
-}
-
 fn beginTimedCommandBuffer(
     vk_device: vk.DeviceWrapper,
     command_buffer: vk.CommandBuffer,
-    timestamp_query_pool: vk.QueryPool,
-    first_query: u32,
-    query_count: u32,
+    timestamps: *GPUTimestamps,
 ) !void {
-    assert(query_count >= 2);
-    assert(first_query + query_count <= FrameSync.timestamp_query_count_max);
     try vk_device.beginCommandBuffer(command_buffer, &.{
         .flags = .{ .one_time_submit = true },
     });
-    if (timestamp_query_pool != .null) {
-        vk_device.cmdResetQueryPool(command_buffer, timestamp_query_pool, first_query, query_count);
-        writeTimestamp(vk_device, command_buffer, timestamp_query_pool, first_query);
-    }
+    timestamps.begin(vk_device, command_buffer);
 }
 
 fn endTimedCommandBuffer(
     vk_device: vk.DeviceWrapper,
     command_buffer: vk.CommandBuffer,
-    timestamp_query_pool: vk.QueryPool,
-    end_query: u32,
+    timestamps: *GPUTimestamps,
 ) !void {
-    assert(end_query < FrameSync.timestamp_query_count_max);
-    writeTimestamp(vk_device, command_buffer, timestamp_query_pool, end_query);
+    timestamps.end(vk_device, command_buffer);
     try vk_device.endCommandBuffer(command_buffer);
 }
 
@@ -2549,7 +2498,7 @@ fn recordQuadDraws(
 fn recordQuadCommands(
     vk_device: vk.DeviceWrapper,
     command_buffer: vk.CommandBuffer,
-    timestamp_query_pool: vk.QueryPool,
+    timestamps: *GPUTimestamps,
     image: vk.Image,
     image_view: vk.ImageView,
     extent: vk.Extent2D,
@@ -2573,7 +2522,7 @@ fn recordQuadCommands(
         .a = 1.0,
     });
 
-    try beginTimedCommandBuffer(vk_device, command_buffer, timestamp_query_pool, 0, 2);
+    try beginTimedCommandBuffer(vk_device, command_buffer, timestamps);
 
     // Everything before this layout change must finish `color_attachment_output`, pairing with
     // `image_available` wait in `queueSubmit2`. Everything after must wait before entering
@@ -2639,7 +2588,7 @@ fn recordQuadCommands(
         .p_image_memory_barriers = &to_present_barriers,
     });
 
-    try endTimedCommandBuffer(vk_device, command_buffer, timestamp_query_pool, 1);
+    try endTimedCommandBuffer(vk_device, command_buffer, timestamps);
     return quad_result;
 }
 
@@ -2647,14 +2596,13 @@ const RecordedScene3DStats = struct {
     stats: Renderer.DrawStats,
     stats_3d: Renderer.DrawStats3D,
     dropped_quad_count: u32 = 0,
-    gi_active: bool = false,
 };
 
 fn recordScene3DCommands(
     device: *const Device,
     offscreen_command_buffer: vk.CommandBuffer,
     present_command_buffer: vk.CommandBuffer,
-    timestamp_query_pool: vk.QueryPool,
+    timestamps: *GPUTimestamps,
     image: vk.Image,
     image_view: vk.ImageView,
     extent: vk.Extent2D,
@@ -2689,22 +2637,32 @@ fn recordScene3DCommands(
     // Mesh shading matches `.lit` in the GI debug views, so they trace the same bounce light;
     // `recordPass` itself suppresses specular output in the irradiance views.
     const specular_gi_active = gi_active and environment.gi.specular_enabled;
-    // Cap consecutive compute timestamps between graphics passes at 4 (`2..5` between Mesh and
-    // GI Composite) so Metal's 4-slot `sampleBufferAttachments` limit on KosmicKrisp never drops
-    // a query.
-    const offscreen_query_count: u32 = if (gi_active) 8 else 5;
-    const present_first_query: u32 = offscreen_query_count;
-    const present_query_count: u32 = 2;
-    assert(present_first_query + present_query_count <= FrameSync.timestamp_query_count_max);
+    const render_extent = pipeline_3d.render_extent;
+    const hiz_mip_count = pipeline_3d.hiz.chain.mip_count;
+    assert(hiz_mip_count >= 1);
+    const point_light_tile_mip = @min(PointLights.tile_hiz_mip_target, hiz_mip_count - 1);
+    const point_light_hiz_mip_max = @min(PointLights.shadow_hiz_mip_max, hiz_mip_count - 1);
+    const point_light_tile_extent =
+        pipeline_3d.hiz.chain.mip_extents[@as(usize, point_light_tile_mip)];
+    // Known before recording so a frame without visible lights skips the pass and its timestamp.
+    const prepared_point_lights = if (commands_3d.debug_view.usesGI())
+        pipeline_3d.point_lights.preparePass(&.{
+            .extent = render_extent,
+            .tile_extent = point_light_tile_extent,
+            .tile_hiz_mip = point_light_tile_mip,
+            .hiz_mip_max = point_light_hiz_mip_max,
+            .frame_index = frame_index,
+            .view = commands_3d.view,
+            .occluder_thickness_meters = environment.gi.occluder_thickness_meters,
+            .unshadowed_lights = commands_3d.unshadowedPointLightSlice(),
+            .shadowed_lights = commands_3d.shadowedPointLightSlice(),
+        })
+    else
+        PointLights.PreparedPass{};
+    const point_lights_active = prepared_point_lights.totalCount() > 0;
 
-    // --- Submit 0 (offscreen): Shadow, MRT Mesh, Hi-Z, Radiance Cascades GI, and Bloom ---
-    try beginTimedCommandBuffer(
-        vk_device,
-        offscreen_command_buffer,
-        timestamp_query_pool,
-        0,
-        offscreen_query_count,
-    );
+    // --- Submit 0 (offscreen): Shadow, MRT Mesh, Hi-Z, Point Lights, Radiance Cascades, Bloom ---
+    try beginTimedCommandBuffer(vk_device, offscreen_command_buffer, timestamps);
 
     // Always merge Radiance Cascades compute read stages so disabling GI on frame N still
     // serializes against frame N-1's compute reads of the shared G-Buffer and Hi-Z images.
@@ -2713,10 +2671,11 @@ fn recordScene3DCommands(
     );
     const gbuffer_read_stage = PostProcess.gbuffer_read_stage.merge(
         RadianceCascades.gbuffer_read_stage,
-    );
-    const hiz_read_stage = PostProcess.hiz_read_stage.merge(RadianceCascades.hiz_read_stage);
-    const render_extent = pipeline_3d.render_extent;
-    const stats_3d = pipeline_3d.scene.recordMeshPass(
+    ).merge(PointLights.gbuffer_read_stage);
+    const hiz_read_stage = PostProcess.hiz_read_stage.merge(
+        RadianceCascades.hiz_read_stage,
+    ).merge(PointLights.hiz_read_stage);
+    var stats_3d = pipeline_3d.scene.recordMeshPass(
         device,
         quad_resources.textures,
         &pipeline_3d.shadow_map,
@@ -2734,12 +2693,9 @@ fn recordScene3DCommands(
         gi_active,
         specular_gi_active,
         commands_3d,
-        .{
-            .query_pool = timestamp_query_pool,
-            .after_shadow_query = 1,
-        },
+        timestamps,
     );
-    writeTimestamp(vk_device, offscreen_command_buffer, timestamp_query_pool, 2);
+    timestamps.write(vk_device, offscreen_command_buffer, .mesh);
 
     pipeline_3d.hiz.recordBuild(
         device,
@@ -2750,7 +2706,30 @@ fn recordScene3DCommands(
         commands_3d.view.clip_far,
         hiz_read_stage,
     );
-    writeTimestamp(vk_device, offscreen_command_buffer, timestamp_query_pool, 3);
+    timestamps.write(vk_device, offscreen_command_buffer, .hiz);
+
+    if (point_lights_active) {
+        pipeline_3d.point_lights.recordPass(
+            device,
+            offscreen_command_buffer,
+            prepared_point_lights,
+            &.{
+                .hdr_image = hdr_image,
+                .hiz_view = pipeline_3d.hiz.chain.image.view,
+                .normal_roughness_view = pipeline_3d.scene.normal_roughness_image.view,
+                .albedo_ao_view = pipeline_3d.scene.albedo_ao_image.view,
+                .metallic_view = pipeline_3d.scene.metallic_image.view,
+                .extent = render_extent,
+                .tile_extent = point_light_tile_extent,
+                .frame_index = frame_index,
+            },
+        );
+        timestamps.write(vk_device, offscreen_command_buffer, .point_lights);
+    }
+    stats_3d.point_light_count = prepared_point_lights.totalCount();
+    stats_3d.shadowed_point_light_count = prepared_point_lights.shadowed_count;
+    stats_3d.downgraded_point_light_count = commands_3d.downgraded_point_light_count;
+    stats_3d.dropped_point_light_count = commands_3d.dropped_point_light_count;
 
     if (gi_active) {
         pipeline_3d.radiance_cascades.recordPass(device, offscreen_command_buffer, &.{
@@ -2766,13 +2745,9 @@ fn recordScene3DCommands(
             .debug_irradiance_only = debug_irradiance_only,
             .debug_cascade_mask = commands_3d.debug_view == .gi_cascade_mask,
             .debug_specular_only = debug_specular_only,
-            .pass_timestamps = .{
-                .query_pool = timestamp_query_pool,
-                .after_project_query = 4,
-                .after_gather_query = 5,
-            },
+            .timestamps = timestamps,
         });
-        writeTimestamp(vk_device, offscreen_command_buffer, timestamp_query_pool, 6);
+        timestamps.write(vk_device, offscreen_command_buffer, .gi_upsample);
     }
 
     const bloom_enabled = pipeline_3d.post_process.recordOffscreenBloomPass(
@@ -2783,21 +2758,11 @@ fn recordScene3DCommands(
         commands_3d.debug_view,
     );
 
-    try endTimedCommandBuffer(
-        vk_device,
-        offscreen_command_buffer,
-        timestamp_query_pool,
-        offscreen_query_count - 1,
-    );
+    if (bloom_enabled) timestamps.write(vk_device, offscreen_command_buffer, .bloom);
+    try endTimedCommandBuffer(vk_device, offscreen_command_buffer, timestamps);
 
     // --- Submit 1 (swapchain): Single merged ToneMap + 2D HUD render pass and present ---
-    try beginTimedCommandBuffer(
-        vk_device,
-        present_command_buffer,
-        timestamp_query_pool,
-        present_first_query,
-        present_query_count,
-    );
+    try beginTimedCommandBuffer(vk_device, present_command_buffer, timestamps);
 
     const swapchain_to_color = [_]vk.ImageMemoryBarrier2{makeColorImageBarrier(image, .{
         .source_stage_mask = .{ .color_attachment_output = true },
@@ -2886,17 +2851,12 @@ fn recordScene3DCommands(
         .p_image_memory_barriers = &to_present_barriers,
     });
 
-    try endTimedCommandBuffer(
-        vk_device,
-        present_command_buffer,
-        timestamp_query_pool,
-        present_first_query + 1,
-    );
+    timestamps.write(vk_device, present_command_buffer, .tonemap_hud);
+    try endTimedCommandBuffer(vk_device, present_command_buffer, timestamps);
     return .{
         .stats = overlay_result.stats,
         .stats_3d = stats_3d,
         .dropped_quad_count = overlay_result.dropped_quad_count,
-        .gi_active = gi_active,
     };
 }
 
@@ -2907,27 +2867,11 @@ const FrameSync = struct {
     image_available: vk.Semaphore,
     in_flight_fence: vk.Fence,
     timestamp_query_pool: vk.QueryPool,
-    timestamps_pending_mode: TimestampMode = .none,
+    /// Timestamps of this slot's last submission, read back once its fence signals.
+    timestamps_submitted: GPUTimestamps = .{},
     quad_buffer: HostBuffer,
 
     const count_max: u32 = 2;
-    const timestamp_query_count_max: u32 = 12;
-
-    const TimestampMode = enum {
-        none,
-        two_d,
-        three_d_without_gi,
-        three_d_with_gi,
-
-        fn queryCount(self: TimestampMode) u32 {
-            return switch (self) {
-                .none => 0,
-                .two_d => 2,
-                .three_d_without_gi => 7,
-                .three_d_with_gi => 10,
-            };
-        }
-    };
 
     const InitError =
         HostBuffer.InitError ||
@@ -2979,7 +2923,7 @@ const FrameSync = struct {
         const timestamp_query_pool: vk.QueryPool = if (device.supportsGpuTimestamps()) blk: {
             const pool = try vk_device.createQueryPool(logical_device, &.{
                 .query_type = .timestamp,
-                .query_count = timestamp_query_count_max,
+                .query_count = gpu_timestamps.mark_count_max,
                 .pipeline_statistics = .{},
             }, null);
             assert(pool != .null);
@@ -3004,7 +2948,6 @@ const FrameSync = struct {
             .image_available = image_available,
             .in_flight_fence = in_flight_fence,
             .timestamp_query_pool = timestamp_query_pool,
-            .timestamps_pending_mode = .none,
             .quad_buffer = quad_buffer,
         };
     }
@@ -3031,7 +2974,7 @@ const FrameSync = struct {
         self.image_available = .null;
         self.in_flight_fence = .null;
         self.timestamp_query_pool = .null;
-        self.timestamps_pending_mode = .none;
+        self.timestamps_submitted = .{};
 
         assert(self.command_pool == .null);
         assert(self.image_available == .null);
@@ -3078,9 +3021,35 @@ const FrameSync = struct {
     }
 };
 
+test "resolveSwapchainRenderTarget applies supported scale during swapchain recreate" {
+    const fullscreen: vk.Extent2D = .{ .width = 2560, .height = 1440 };
+    const toggled = resolveSwapchainRenderTarget(fullscreen, 1.0, 0.5, true);
+    try std.testing.expectEqual(@as(f32, 0.5), toggled.scale);
+    try std.testing.expectEqual(@as(u32, 1280), toggled.extent.width);
+    try std.testing.expectEqual(@as(u32, 720), toggled.extent.height);
+
+    const retina: vk.Extent2D = .{ .width = 2880, .height = 1864 };
+    const scaled = resolveSwapchainRenderTarget(retina, 1.0, 0.5, true);
+    try std.testing.expectEqual(@as(f32, 0.5), scaled.scale);
+    try std.testing.expectEqual(@as(u32, 1440), scaled.extent.width);
+    try std.testing.expectEqual(@as(u32, 932), scaled.extent.height);
+
+    const unsupported = resolveSwapchainRenderTarget(retina, 0.5, 2.0, false);
+    try std.testing.expectEqual(@as(f32, 0.5), unsupported.scale);
+    try std.testing.expectEqual(@as(u32, 1440), unsupported.extent.width);
+    try std.testing.expectEqual(@as(u32, 932), unsupported.extent.height);
+
+    const two_d = resolveSwapchainRenderTarget(fullscreen, 0.75, null, true);
+    try std.testing.expectEqual(@as(f32, 0.75), two_d.scale);
+    try std.testing.expectEqual(@as(u32, 1920), two_d.extent.width);
+    try std.testing.expectEqual(@as(u32, 1080), two_d.extent.height);
+}
+
 test {
     _ = resources;
     _ = ShadowMap;
     _ = Scene3D;
+    _ = PointLights;
     _ = RadianceCascades;
+    _ = gpu_timestamps;
 }

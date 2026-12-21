@@ -451,6 +451,18 @@ pub const Mat4 = extern struct {
         return result;
     }
 
+    /// Exact inverse of a rigid camera view matrix `[R^T, -R^T * position]`, which is
+    /// `[R, position]`: cheaper than `inverse` and never singular.
+    pub fn inverseRigidView(self: Mat4, camera_position: Vec3) Mat4 {
+        const columns = self.columns;
+        return .{ .columns = .{
+            .{ columns[0][0], columns[1][0], columns[2][0], 0.0 },
+            .{ columns[0][1], columns[1][1], columns[2][1], 0.0 },
+            .{ columns[0][2], columns[1][2], columns[2][2], 0.0 },
+            .{ camera_position.x, camera_position.y, camera_position.z, 1.0 },
+        } };
+    }
+
     /// Right-handed Y-up view transform looking from `eye` toward `target` (camera forward = -Z).
     pub fn lookAt(eye: Vec3, target: Vec3, world_up: Vec3) Mat4 {
         const forward = target.sub(eye).normalize();
@@ -1131,6 +1143,22 @@ test "Mat4.inverse inverts identity, rigid view, non-uniform TRS, perspective, a
     try expectMat4ApproxEq(Mat4.identity, wide_ortho.mul(wide_ortho_inverse), 1e-5);
     // `M^-1 * M` cancels `1000 m` translation terms in `f32` (1 ULP at 1000 is `2^-14 ~= 6.1e-5`).
     try expectMat4ApproxEq(Mat4.identity, wide_ortho_inverse.mul(wide_ortho), 1e-4);
+}
+
+test "Mat4.inverseRigidView is the exact inverse of Mat4.lookAt" {
+    const camera_position = Vec3.init(7.5, 14.2, -9.3);
+    const view = Mat4.lookAt(camera_position, Vec3.init(-1.2, 0.5, 2.4), Vec3.init(0.0, 1.0, 0.0));
+    const inverse_view = view.inverseRigidView(camera_position);
+    const product_forward = view.mul(inverse_view);
+    const product_reverse = inverse_view.mul(view);
+
+    for (0..4) |column| {
+        for (0..4) |row| {
+            const expected: f32 = if (column == row) 1.0 else 0.0;
+            try std.testing.expectApproxEqAbs(expected, product_forward.columns[column][row], 1e-5);
+            try std.testing.expectApproxEqAbs(expected, product_reverse.columns[column][row], 1e-5);
+        }
+    }
 }
 
 test "Mat4.inverse rejects singular, zero-scale, near-collinear, and overflowing matrices" {
