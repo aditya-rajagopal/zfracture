@@ -21,7 +21,6 @@ const Device = @import("device.zig");
 const resources = @import("resources.zig");
 const GPUImage = resources.GPUImage;
 const HostBuffer = resources.HostBuffer;
-const LinearClampSampler = resources.LinearClampSampler;
 const makeColorImageBarrier = resources.makeColorImageBarrier;
 const makeImageBarrier = resources.makeImageBarrier;
 
@@ -37,7 +36,7 @@ atlas: CascadeAtlas,
 downsampled: DownsampledScene,
 downsampled_formats: DownsampledSceneFormat,
 packed_radiance_format: PackedRadianceFormat,
-linear_clamp_sampler: LinearClampSampler,
+downsampled_sampler: vk.Sampler,
 half_resolution: HalfResolutionIrradiance,
 pipelines: RadianceCascadesPipelines,
 uniform_buffers: [frames_in_flight_max]HostBuffer,
@@ -104,7 +103,7 @@ pub const PassInputs = struct {
 pub const InitError =
     CascadeAtlas.InitError ||
     DownsampledScene.InitError ||
-    LinearClampSampler.InitError ||
+    vk.DeviceWrapper.CreateSamplerError ||
     HalfResolutionIrradiance.InitError ||
     RadianceCascadesPipelines.InitError ||
     HostBuffer.InitError;
@@ -163,6 +162,11 @@ const CascadePushConstants = extern struct {
     is_top_cascade: u32,
     probe_offset: [2]i32,
     parent_probe_offset: [2]i32,
+};
+
+// Scalar-layout match for `struct DownsampleMipPushConstants` in `radiance_cascades.slang`.
+const DownsampleMipPushConstants = extern struct {
+    target_extent: [2]u32,
 };
 
 /// `gatherMain` writes `half_irradiance`, `half_normal`, `half_specular_light`, and
@@ -237,11 +241,10 @@ const ProbeGridPan = struct {
         return result;
     }
 
-    /// Shift of the downsampled images in `[0, texel_pixels)` per axis: downsampled texel =
-    /// `(screen pixel + shift) / 2`. It decreases (modulo 2) as the scene moves right or down, so
-    /// the 2x2 blocks ride along with the scene like the probe grids.
+    /// Shift of the downsampled images in `[0, coarsest_texel_pixels)` per axis so mip 0..1
+    /// blocks ride along with the scene like the probe grids.
     fn downsampleOffsetPixels(self: *const ProbeGridPan) [2]i32 {
-        const texel_pixels = DownsampledScene.texel_pixels;
+        const texel_pixels = DownsampledScene.coarsest_texel_pixels;
         assert(std.math.isPowerOfTwo(texel_pixels));
         var result: [2]i32 = undefined;
         for (0..2) |axis| {
@@ -555,32 +558,52 @@ const CascadeAtlas = struct {
     }
 };
 
-/// Half-resolution radiance (sanitized `hdr_image`) and luminance-weighted inverse depth
-/// `(sum w/z, sum w)` in `DownsampledDepthFormat`, rebuilt every frame by one compute pass;
-/// Cascades 1+ march them with bilinear filtering. Coarser prefiltered levels were measured and
-/// rejected: they lost ~40% of the GI energy (`docs/gi_screen_plane_cascades.md` section 6).
+/// Half-resolution (mip 0, 2x2) and quarter-resolution (mip 1, 4x4) radiance (sanitized
+/// `hdr_image`) plus weighted inverse depth `(sum w/z, sum w)` in `DownsampledSceneFormat`,
+/// rebuilt every frame before cascade marching. Mip 1 reduces moving-light step aliasing on
+/// Cascades 1+ with ~1% brightness delta; coarser mips (8x8+) were rejected because dim border
+/// texels occlude bright emitter cores and lose 9-40% GI energy.
 /// Writing separate images keeps `.storage` off `hdr_image`.
 const DownsampledScene = struct {
     radiance: GPUImage = .{},
     depth: GPUImage = .{},
+    radiance_mip_views: [mip_count]vk.ImageView = @splat(.null),
+    depth_mip_views: [mip_count]vk.ImageView = @splat(.null),
 
-    /// Full-resolution pixels per texel along each axis.
+    /// Full-resolution pixels per mip-0 texel along each axis.
     const texel_pixels: u32 = 2;
+    /// Prefilter mip levels: mip 0 (2x2 half-res) and mip 1 (4x4 quarter-res).
+    const mip_count: u32 = 2;
+    const coarsest_texel_pixels: u32 = texel_pixels << (mip_count - 1);
 
-    const InitError = GPUImage.InitError;
+    const InitError = GPUImage.InitError || vk.DeviceWrapper.CreateImageViewError;
 
-    /// Half resolution plus one texel of padding: the images shift by up to one pixel to stay
-    /// pinned to the world (`ProbeGridPan.downsampleOffsetPixels`).
+    /// Half resolution padded by one coarsest mip texel and rounded up to a multiple of
+    /// `2^(mip_count - 1)` so every mip reduction divides evenly by 2 without UV drift.
     fn extentForScreen(screen_extent: vk.Extent2D) vk.Extent2D {
         assert(screen_extent.width > 0);
         assert(screen_extent.height > 0);
+        const pad_half_texels: u32 = @as(u32, 1) << (mip_count - 1);
+        const half_width = @divCeil(screen_extent.width, texel_pixels) + pad_half_texels;
+        const half_height = @divCeil(screen_extent.height, texel_pixels) + pad_half_texels;
         const result: vk.Extent2D = .{
-            .width = @divCeil(screen_extent.width, texel_pixels) + 1,
-            .height = @divCeil(screen_extent.height, texel_pixels) + 1,
+            .width = @divCeil(half_width, pad_half_texels) * pad_half_texels,
+            .height = @divCeil(half_height, pad_half_texels) * pad_half_texels,
         };
-        assert(result.width * texel_pixels >= screen_extent.width + texel_pixels);
-        assert(result.height * texel_pixels >= screen_extent.height + texel_pixels);
+        assert(result.width % pad_half_texels == 0);
+        assert(result.height % pad_half_texels == 0);
+        assert(result.width * texel_pixels >= screen_extent.width + coarsest_texel_pixels);
+        assert(result.height * texel_pixels >= screen_extent.height + coarsest_texel_pixels);
         return result;
+    }
+
+    fn mipExtent(self: *const DownsampledScene, mip_index: u32) vk.Extent2D {
+        assert(mip_index < mip_count);
+        const shift: u5 = @intCast(mip_index);
+        return .{
+            .width = self.radiance.width >> shift,
+            .height = self.radiance.height >> shift,
+        };
     }
 
     fn init(
@@ -594,16 +617,105 @@ const DownsampledScene = struct {
         assert(depth_format != .undefined);
         const extent = extentForScreen(screen_extent);
 
-        var radiance = try createStorageSampledImage(device, extent, radiance_format);
+        var radiance = try GPUImage.init(device, .{
+            .width = extent.width,
+            .height = extent.height,
+            .mip_levels = mip_count,
+            .format = radiance_format,
+            .usage = .{ .storage = true, .sampled = true },
+            .aspect_mask = .{ .color = true },
+        });
         errdefer radiance.deinit(device);
 
-        const depth = try createStorageSampledImage(device, extent, depth_format);
-        return .{ .radiance = radiance, .depth = depth };
+        var depth = try GPUImage.init(device, .{
+            .width = extent.width,
+            .height = extent.height,
+            .mip_levels = mip_count,
+            .format = depth_format,
+            .usage = .{ .storage = true, .sampled = true },
+            .aspect_mask = .{ .color = true },
+        });
+        errdefer depth.deinit(device);
+
+        const vk_device = device.vk_device;
+        const logical_device = device.logical_device;
+        var radiance_mip_views: [mip_count]vk.ImageView = @splat(.null);
+        var depth_mip_views: [mip_count]vk.ImageView = @splat(.null);
+        errdefer {
+            var view_index: u32 = mip_count;
+            while (view_index > 0) {
+                view_index -= 1;
+                const slot = @as(usize, view_index);
+                if (depth_mip_views[slot] != .null) {
+                    vk_device.destroyImageView(logical_device, depth_mip_views[slot], null);
+                }
+                if (radiance_mip_views[slot] != .null) {
+                    vk_device.destroyImageView(logical_device, radiance_mip_views[slot], null);
+                }
+            }
+        }
+        var mip_index: u32 = 0;
+        while (mip_index < mip_count) : (mip_index += 1) {
+            const slot = @as(usize, mip_index);
+            radiance_mip_views[slot] = try createMipView(
+                vk_device,
+                logical_device,
+                radiance.image,
+                radiance_format,
+                mip_index,
+            );
+            depth_mip_views[slot] = try createMipView(
+                vk_device,
+                logical_device,
+                depth.image,
+                depth_format,
+                mip_index,
+            );
+        }
+        return .{
+            .radiance = radiance,
+            .depth = depth,
+            .radiance_mip_views = radiance_mip_views,
+            .depth_mip_views = depth_mip_views,
+        };
+    }
+
+    fn createMipView(
+        vk_device: vk.DeviceWrapper,
+        logical_device: vk.Device,
+        image: vk.Image,
+        image_format: vk.Format,
+        mip_index: u32,
+    ) vk.DeviceWrapper.CreateImageViewError!vk.ImageView {
+        assert(image != .null);
+        assert(mip_index < mip_count);
+        return vk_device.createImageView(logical_device, &.{
+            .image = image,
+            .view_type = .@"2d",
+            .format = image_format,
+            .components = .{ .r = .identity, .g = .identity, .b = .identity, .a = .identity },
+            .subresource_range = .{
+                .aspect_mask = .{ .color = true },
+                .base_mip_level = mip_index,
+                .level_count = 1,
+                .base_array_layer = 0,
+                .layer_count = 1,
+            },
+        }, null);
     }
 
     fn deinit(self: *DownsampledScene, device: *const Device) void {
         assert(self.radiance.image != .null);
         assert(self.depth.image != .null);
+        const vk_device = device.vk_device;
+        const logical_device = device.logical_device;
+        var mip_index: u32 = mip_count;
+        while (mip_index > 0) {
+            mip_index -= 1;
+            const slot = @as(usize, mip_index);
+            vk_device.destroyImageView(logical_device, self.depth_mip_views[slot], null);
+            vk_device.destroyImageView(logical_device, self.radiance_mip_views[slot], null);
+        }
         self.depth.deinit(device);
         self.radiance.deinit(device);
         self.* = .{};
@@ -752,6 +864,7 @@ const DownsampledSceneFormat = struct {
     radiance_storage_binding: u32,
     depth_storage_binding: u32,
     entry_point: [*:0]const u8,
+    mip_entry_point: [*:0]const u8,
 
     fn select(device: *const Device, packed_radiance: PackedRadianceFormat) DownsampledSceneFormat {
         assert(device.surface != .null);
@@ -769,6 +882,7 @@ const DownsampledSceneFormat = struct {
                 .radiance_storage_binding = 23,
                 .depth_storage_binding = 15,
                 .entry_point = "downsampleSceneMain",
+                .mip_entry_point = "downsampleMipMain",
             };
         }
         std.log.info(
@@ -781,6 +895,7 @@ const DownsampledSceneFormat = struct {
             .radiance_storage_binding = 6,
             .depth_storage_binding = 18,
             .entry_point = "downsampleSceneWideMain",
+            .mip_entry_point = "downsampleMipWideMain",
         };
     }
 };
@@ -841,8 +956,11 @@ const ComputeLayout = struct {
 const RadianceCascadesPipelines = struct {
     downsample_layout: ComputeLayout = .{},
     downsample: vk.Pipeline = .null,
+    downsample_mip_layout: ComputeLayout = .{},
+    downsample_mip: vk.Pipeline = .null,
     trace_layout: ComputeLayout = .{},
     trace_full_resolution: vk.Pipeline = .null,
+    trace_zero_growing: vk.Pipeline = .null,
     trace_half_resolution: vk.Pipeline = .null,
     project_layout: ComputeLayout = .{},
     project: vk.Pipeline = .null,
@@ -889,6 +1007,14 @@ const RadianceCascadesPipelines = struct {
             stageBinding(downsampled_formats.depth_storage_binding, .storage_image, compute),
         }, 0);
         errdefer downsample_layout.deinit(vk_device, logical_device);
+
+        var downsample_mip_layout = try ComputeLayout.init(vk_device, logical_device, &.{
+            stageBinding(10, .sampled_image, compute),
+            stageBinding(14, .sampled_image, compute),
+            stageBinding(downsampled_formats.radiance_storage_binding, .storage_image, compute),
+            stageBinding(downsampled_formats.depth_storage_binding, .storage_image, compute),
+        }, @sizeOf(DownsampleMipPushConstants));
+        errdefer downsample_mip_layout.deinit(vk_device, logical_device);
 
         var trace_layout = try ComputeLayout.init(vk_device, logical_device, &.{
             stageBinding(0, .uniform_buffer, compute),
@@ -966,7 +1092,13 @@ const RadianceCascadesPipelines = struct {
                 downsampled_formats.entry_point,
                 downsample_layout,
             ),
+            computePipelineInfo(
+                shader_module,
+                downsampled_formats.mip_entry_point,
+                downsample_mip_layout,
+            ),
             computePipelineInfo(shader_module, "traceCascadeFullResolutionMain", trace_layout),
+            computePipelineInfo(shader_module, "traceCascadeZeroGrowingMain", trace_layout),
             computePipelineInfo(shader_module, "traceCascadeHalfResolutionMain", trace_layout),
             computePipelineInfo(shader_module, "projectProbeMain", project_layout),
             computePipelineInfo(
@@ -1137,13 +1269,16 @@ const RadianceCascadesPipelines = struct {
         return .{
             .downsample_layout = downsample_layout,
             .downsample = compute_pipelines[0],
+            .downsample_mip_layout = downsample_mip_layout,
+            .downsample_mip = compute_pipelines[1],
             .trace_layout = trace_layout,
-            .trace_full_resolution = compute_pipelines[1],
-            .trace_half_resolution = compute_pipelines[2],
+            .trace_full_resolution = compute_pipelines[2],
+            .trace_zero_growing = compute_pipelines[3],
+            .trace_half_resolution = compute_pipelines[4],
             .project_layout = project_layout,
-            .project = compute_pipelines[3],
+            .project = compute_pipelines[5],
             .gather_layout = gather_layout,
-            .gather = compute_pipelines[4],
+            .gather = compute_pipelines[6],
             .upsample_descriptor_set_layout = upsample_descriptor_set_layout,
             .upsample_layout = upsample_layout,
             .upsample_additive = graphics_pipelines[0],
@@ -1153,7 +1288,9 @@ const RadianceCascadesPipelines = struct {
 
     fn deinit(self: *RadianceCascadesPipelines, device: *const Device) void {
         assert(self.downsample != .null);
+        assert(self.downsample_mip != .null);
         assert(self.trace_full_resolution != .null);
+        assert(self.trace_zero_growing != .null);
         assert(self.trace_half_resolution != .null);
         assert(self.project != .null);
         assert(self.gather != .null);
@@ -1175,8 +1312,11 @@ const RadianceCascadesPipelines = struct {
         vk_device.destroyPipeline(logical_device, self.project, null);
         self.project_layout.deinit(vk_device, logical_device);
         vk_device.destroyPipeline(logical_device, self.trace_half_resolution, null);
+        vk_device.destroyPipeline(logical_device, self.trace_zero_growing, null);
         vk_device.destroyPipeline(logical_device, self.trace_full_resolution, null);
         self.trace_layout.deinit(vk_device, logical_device);
+        vk_device.destroyPipeline(logical_device, self.downsample_mip, null);
+        self.downsample_mip_layout.deinit(vk_device, logical_device);
         vk_device.destroyPipeline(logical_device, self.downsample, null);
         self.downsample_layout.deinit(vk_device, logical_device);
         self.* = .{};
@@ -1257,6 +1397,8 @@ comptime {
     assert(@offsetOf(CascadePushConstants, "is_top_cascade") == 44);
     assert(@offsetOf(CascadePushConstants, "probe_offset") == 48);
     assert(@offsetOf(CascadePushConstants, "parent_probe_offset") == 56);
+    assert(@sizeOf(DownsampleMipPushConstants) == 8);
+    assert(@sizeOf(DownsampleMipPushConstants) <= push_constant_size_max);
     assert(gather_storage_image_count == 4);
     assert(cascade_count_max == 8);
     assert(probe_sh_texel_count == 9);
@@ -1313,8 +1455,27 @@ pub fn init(device: *const Device, hdr_format: vk.Format, extent: vk.Extent2D) I
     );
     errdefer downsampled.deinit(device);
 
-    var linear_clamp_sampler = try LinearClampSampler.init(device);
-    errdefer linear_clamp_sampler.deinit(device);
+    // Nearest mip selection avoids 8-tap trilinear overhead: each cascade chooses mip 0 (2x2) or
+    // mip 1 (4x4) explicitly based on its step length, then filters bilinearly within that mip.
+    const downsampled_sampler = try device.vk_device.createSampler(device.logical_device, &.{
+        .mag_filter = .linear,
+        .min_filter = .linear,
+        .mipmap_mode = .nearest,
+        .address_mode_u = .clamp_to_edge,
+        .address_mode_v = .clamp_to_edge,
+        .address_mode_w = .clamp_to_edge,
+        .mip_lod_bias = 0.0,
+        .anisotropy_enable = .false,
+        .max_anisotropy = 1.0,
+        .compare_enable = .false,
+        .compare_op = .always,
+        .min_lod = 0.0,
+        .max_lod = @floatFromInt(DownsampledScene.mip_count - 1),
+        .border_color = .int_opaque_black,
+        .unnormalized_coordinates = .false,
+    }, null);
+    errdefer device.vk_device.destroySampler(device.logical_device, downsampled_sampler, null);
+    assert(downsampled_sampler != .null);
 
     var half_resolution =
         try HalfResolutionIrradiance.init(device, extent, packed_radiance_format.format);
@@ -1354,7 +1515,7 @@ pub fn init(device: *const Device, hdr_format: vk.Format, extent: vk.Extent2D) I
         .downsampled = downsampled,
         .downsampled_formats = downsampled_formats,
         .packed_radiance_format = packed_radiance_format,
-        .linear_clamp_sampler = linear_clamp_sampler,
+        .downsampled_sampler = downsampled_sampler,
         .half_resolution = half_resolution,
         .pipelines = pipelines,
         .uniform_buffers = uniform_buffers,
@@ -1367,7 +1528,7 @@ pub fn deinit(self: *Self, device: *const Device) void {
     assert(self.atlas.radiance[0].image != .null);
     assert(self.downsampled.radiance.image != .null);
     assert(self.downsampled.depth.image != .null);
-    assert(self.linear_clamp_sampler.handle != .null);
+    assert(self.downsampled_sampler != .null);
     assert(self.half_resolution.irradiance.image != .null);
     assert(self.pipelines.trace_full_resolution != .null);
 
@@ -1378,7 +1539,7 @@ pub fn deinit(self: *Self, device: *const Device) void {
     }
     self.pipelines.deinit(device);
     self.half_resolution.deinit(device);
-    self.linear_clamp_sampler.deinit(device);
+    device.vk_device.destroySampler(device.logical_device, self.downsampled_sampler, null);
     self.downsampled.deinit(device);
     self.atlas.deinit(device);
     self.* = undefined;
@@ -1552,7 +1713,7 @@ pub fn recordPass(
     const layout = self.atlas.layout;
     assert(self.downsampled.radiance.image != .null);
     assert(self.downsampled.depth.image != .null);
-    assert(self.linear_clamp_sampler.handle != .null);
+    assert(self.downsampled_sampler != .null);
     assert(self.half_resolution.irradiance.image != .null);
     assert(self.pipelines.upsample_additive != .null);
     assert(self.pipelines.upsample_replace != .null);
@@ -1645,7 +1806,6 @@ pub fn recordPass(
     const half_normal = &self.half_resolution.normal;
     const half_specular_light = &self.half_resolution.specular_light;
     const half_specular_dir = &self.half_resolution.specular_dir;
-
     const half_fragment_publish: resources.ImageBarrierTransition = .{
         .source_stage_mask = .{ .compute_shader = true },
         .source_access_mask = .{ .shader_storage_write = true },
@@ -1758,7 +1918,9 @@ fn recordCascades(
     active_cascade_count: u32,
 ) void {
     assert(self.pipelines.downsample != .null);
+    assert(self.pipelines.downsample_mip != .null);
     assert(self.pipelines.trace_full_resolution != .null);
+    assert(self.pipelines.trace_zero_growing != .null);
     assert(self.pipelines.trace_half_resolution != .null);
     assert(self.pipelines.project != .null);
     assert(self.pipelines.gather != .null);
@@ -1778,7 +1940,6 @@ fn recordCascades(
     const high_dpi_step_shift: u32 =
         if (layout.screen_extent.height > high_dpi_height_min) 1 else 0;
     assert(std.math.isPowerOfTwo(gi.march_step_pixels_max));
-    const step_shift_max = std.math.log2_int(u32, gi.march_step_pixels_max);
     const top_parity: u1 = @intCast((active_cascade_count - 1) % 2);
     const other_parity: u1 = 1 - top_parity;
 
@@ -1794,9 +1955,24 @@ fn recordCascades(
         .new_layout = .shader_read_only_optimal,
         .target_access_mask = .{ .shader_sampled_read = true },
     };
+    const all_downsampled_mips: vk.ImageSubresourceRange = .{
+        .aspect_mask = .{ .color = true },
+        .base_mip_level = 0,
+        .level_count = DownsampledScene.mip_count,
+        .base_array_layer = 0,
+        .layer_count = 1,
+    };
     const pre_trace_barriers = [_]vk.ImageMemoryBarrier2{
-        computeImageBarrier(self.downsampled.radiance.image, color_level0, discard_to_write),
-        computeImageBarrier(self.downsampled.depth.image, color_level0, discard_to_write),
+        computeImageBarrier(
+            self.downsampled.radiance.image,
+            all_downsampled_mips,
+            discard_to_write,
+        ),
+        computeImageBarrier(
+            self.downsampled.depth.image,
+            all_downsampled_mips,
+            discard_to_write,
+        ),
         computeImageBarrier(atlas.radiance[top_parity].image, color_level0, discard_to_write),
         computeImageBarrier(atlas.mask[top_parity].image, color_level0, discard_to_write),
         computeImageBarrier(atlas.radiance[other_parity].image, color_level0, discard_to_read),
@@ -1810,17 +1986,17 @@ fn recordCascades(
     const hiz_info = readImageInfo(inputs.hiz_view);
     const hdr_info = readImageInfo(inputs.hdr_image.view);
     const sampler_info: vk.DescriptorImageInfo = .{
-        .sampler = self.linear_clamp_sampler.handle,
+        .sampler = self.downsampled_sampler,
         .image_view = .null,
         .image_layout = .undefined,
     };
 
-    // --- 0. Half-resolution radiance + luminance-weighted inverse depth ---
+    // --- 0. Half-resolution radiance + inverse depth (+ quarter-resolution mip 1) ---
     const downsampled_extent = DownsampledScene.extentForScreen(layout.screen_extent);
     assert(self.downsampled.radiance.width == downsampled_extent.width);
     assert(self.downsampled.radiance.height == downsampled_extent.height);
-    const downsampled_radiance_target = storageImageInfo(self.downsampled.radiance.view);
-    const downsampled_depth_target = storageImageInfo(self.downsampled.depth.view);
+    const downsampled_radiance_target = storageImageInfo(self.downsampled.radiance_mip_views[0]);
+    const downsampled_depth_target = storageImageInfo(self.downsampled.depth_mip_views[0]);
     vk_device.cmdBindPipeline(command_buffer, .compute, self.pipelines.downsample);
     vk_device.cmdPushDescriptorSet(
         command_buffer,
@@ -1849,14 +2025,78 @@ fn recordCascades(
         @divCeil(downsampled_extent.height, workgroup_size),
         1,
     );
-    const downsampled_to_read = [_]vk.ImageMemoryBarrier2{
+    const mip0_to_read = [_]vk.ImageMemoryBarrier2{
         computeImageBarrier(self.downsampled.radiance.image, color_level0, publish_write),
         computeImageBarrier(self.downsampled.depth.image, color_level0, publish_write),
     };
     vk_device.cmdPipelineBarrier2(command_buffer, &.{
-        .image_memory_barrier_count = downsampled_to_read.len,
-        .p_image_memory_barriers = &downsampled_to_read,
+        .image_memory_barrier_count = mip0_to_read.len,
+        .p_image_memory_barriers = &mip0_to_read,
     });
+
+    vk_device.cmdBindPipeline(command_buffer, .compute, self.pipelines.downsample_mip);
+    var mip_index: u32 = 1;
+    while (mip_index < DownsampledScene.mip_count) : (mip_index += 1) {
+        const target_extent = self.downsampled.mipExtent(mip_index);
+        const source_slot = @as(usize, mip_index - 1);
+        const target_slot = @as(usize, mip_index);
+        const source_radiance = readImageInfo(self.downsampled.radiance_mip_views[source_slot]);
+        const source_depth = readImageInfo(self.downsampled.depth_mip_views[source_slot]);
+        const target_radiance = storageImageInfo(self.downsampled.radiance_mip_views[target_slot]);
+        const target_depth = storageImageInfo(self.downsampled.depth_mip_views[target_slot]);
+        vk_device.cmdPushDescriptorSet(
+            command_buffer,
+            .compute,
+            self.pipelines.downsample_mip_layout.pipeline_layout,
+            0,
+            &.{
+                imageDescriptorWrite(10, .sampled_image, &source_radiance),
+                imageDescriptorWrite(14, .sampled_image, &source_depth),
+                imageDescriptorWrite(
+                    self.downsampled_formats.radiance_storage_binding,
+                    .storage_image,
+                    &target_radiance,
+                ),
+                imageDescriptorWrite(
+                    self.downsampled_formats.depth_storage_binding,
+                    .storage_image,
+                    &target_depth,
+                ),
+            },
+        );
+        const mip_push: DownsampleMipPushConstants = .{
+            .target_extent = .{ target_extent.width, target_extent.height },
+        };
+        vk_device.cmdPushConstants(
+            command_buffer,
+            self.pipelines.downsample_mip_layout.pipeline_layout,
+            .{ .compute = true },
+            0,
+            @sizeOf(DownsampleMipPushConstants),
+            std.mem.asBytes(&mip_push),
+        );
+        vk_device.cmdDispatch(
+            command_buffer,
+            @divCeil(target_extent.width, workgroup_size),
+            @divCeil(target_extent.height, workgroup_size),
+            1,
+        );
+        const mip_range: vk.ImageSubresourceRange = .{
+            .aspect_mask = .{ .color = true },
+            .base_mip_level = mip_index,
+            .level_count = 1,
+            .base_array_layer = 0,
+            .layer_count = 1,
+        };
+        const mip_publish = [_]vk.ImageMemoryBarrier2{
+            computeImageBarrier(self.downsampled.radiance.image, mip_range, publish_write),
+            computeImageBarrier(self.downsampled.depth.image, mip_range, publish_write),
+        };
+        vk_device.cmdPipelineBarrier2(command_buffer, &.{
+            .image_memory_barrier_count = mip_publish.len,
+            .p_image_memory_barriers = &mip_publish,
+        });
+    }
 
     // --- 1. Top-down cascades: trace each interval, merge parent through parity ping-pong ---
     const downsampled_radiance_info = readImageInfo(self.downsampled.radiance.view);
@@ -1878,20 +2118,18 @@ fn recordCascades(
         const growth: f32 = @floatFromInt(@as(u32, 1) << @as(u5, @intCast(cascade_index)));
         const interval_start = interval_zero_pixels * (growth - 1.0);
         const interval_end = interval_zero_pixels * (2.0 * growth - 1.0);
-        const step_shift = @min(
-            cascade_index + if (cascade_index == 0) 0 else high_dpi_step_shift,
-            step_shift_max,
+        const march_plan = CascadeMarchPlan.compute(
+            cascade_index,
+            interval_end - interval_start,
+            gi.march_step_pixels_max,
+            high_dpi_step_shift,
         );
-        const step_pixels = @as(u32, 1) << @as(u5, @intCast(step_shift));
-        const step_count_exact: u32 = @intFromFloat(
-            @ceil((interval_end - interval_start) / @as(f32, @floatFromInt(step_pixels))),
-        );
-        const step_count = std.math.clamp(step_count_exact, 1, march_step_count_max);
 
-        const trace_pipeline = if (step_pixels == 1)
-            self.pipelines.trace_full_resolution
-        else
-            self.pipelines.trace_half_resolution;
+        const trace_pipeline = switch (march_plan.pipeline) {
+            .full_resolution => self.pipelines.trace_full_resolution,
+            .zero_growing => self.pipelines.trace_zero_growing,
+            .half_resolution => self.pipelines.trace_half_resolution,
+        };
         vk_device.cmdBindPipeline(command_buffer, .compute, trace_pipeline);
         const parent_radiance_info = readImageInfo(atlas.radiance[parent_parity].view);
         const parent_mask_info = readImageInfo(atlas.mask[parent_parity].view);
@@ -1923,10 +2161,10 @@ fn recordCascades(
             .longitude_count = layout.longitudeCount(cascade_index),
             .interval_start_pixels = interval_start,
             .interval_end_pixels = interval_end,
-            .step_count = step_count,
+            .step_count = march_plan.step_count,
             .parent_probe_count_x = parent_probe_count.width,
             .parent_probe_count_y = parent_probe_count.height,
-            .step_pixels = step_pixels,
+            .step_pixels = march_plan.step_pixels,
             .is_top_cascade = @intFromBool(is_top),
             .probe_offset = self.probe_grid_pan.offsetPixels(layout.probeSpacing(cascade_index)),
             .parent_probe_offset = if (is_top)
@@ -2082,6 +2320,85 @@ fn recordCascades(
     vk_device.cmdDispatch(command_buffer, gather_groups_x, gather_groups_y, 1);
 }
 
+const CascadeMarchPlan = struct {
+    pipeline: TracePipelineKind,
+    step_pixels: u32,
+    step_count: u32,
+
+    /// Distance in pixels up to which Cascade 0 marches full-resolution 1 px steps before
+    /// widening onto the half-resolution images (`full_res_end_pixels` in the shader).
+    const cascade_zero_full_res_end_pixels: f32 = 4.0;
+    /// Largest outer half-resolution step Cascade 0 may take, so near-field emitters inside a
+    /// long Cascade 0 interval are never stepped over.
+    const cascade_zero_growing_step_max: u32 = 8;
+
+    const TracePipelineKind = enum {
+        full_resolution,
+        zero_growing,
+        half_resolution,
+    };
+
+    fn compute(
+        cascade_index: u32,
+        interval_length_pixels: f32,
+        march_step_pixels_max: u32,
+        high_dpi_step_shift: u32,
+    ) CascadeMarchPlan {
+        assert(cascade_index < cascade_count_max);
+        assert(std.math.isFinite(interval_length_pixels));
+        assert(interval_length_pixels > 0.0);
+        assert(std.math.isPowerOfTwo(march_step_pixels_max));
+        assert(march_step_pixels_max <= 16);
+        assert(high_dpi_step_shift <= 1);
+
+        if (march_step_pixels_max == 1) {
+            const exact_steps: u32 = @intFromFloat(@ceil(interval_length_pixels));
+            return .{
+                .pipeline = .full_resolution,
+                .step_pixels = 1,
+                .step_count = std.math.clamp(exact_steps, 1, march_step_count_max),
+            };
+        }
+
+        if (cascade_index == 0) {
+            if (interval_length_pixels <= cascade_zero_full_res_end_pixels) {
+                const exact_steps: u32 = @intFromFloat(@ceil(interval_length_pixels));
+                return .{
+                    .pipeline = .full_resolution,
+                    .step_pixels = 1,
+                    .step_count = std.math.clamp(exact_steps, 1, march_step_count_max),
+                };
+            }
+            return .{
+                .pipeline = .zero_growing,
+                .step_pixels = @min(march_step_pixels_max, cascade_zero_growing_step_max),
+                .step_count = march_step_count_max,
+            };
+        }
+
+        // Upper cascades keep a bounded step budget per cascade so scaling `L0` (for fewer
+        // cascades and tighter penumbra parallax) does not multiply step counts by 4-8x.
+        const step_shift_max = std.math.log2_int(u32, march_step_pixels_max);
+        const base_step_shift = @min(cascade_index + high_dpi_step_shift, step_shift_max);
+        const base_step_pixels = @as(u32, 1) << @as(u5, @intCast(base_step_shift));
+        const exact_steps: u32 = @intFromFloat(
+            @ceil(interval_length_pixels / @as(f32, @floatFromInt(base_step_pixels))),
+        );
+        const step_budget_max: u32 = switch (march_step_pixels_max) {
+            2 => 32,
+            4 => 16,
+            8, 16 => 8,
+            else => unreachable,
+        };
+        const step_count = std.math.clamp(exact_steps, 1, step_budget_max);
+        return .{
+            .pipeline = .half_resolution,
+            .step_pixels = base_step_pixels,
+            .step_count = step_count,
+        };
+    }
+};
+
 const color_level0: vk.ImageSubresourceRange = .{
     .aspect_mask = .{ .color = true },
     .base_mip_level = 0,
@@ -2210,7 +2527,7 @@ test "CascadeLayout refuses grids whose SH image exceeds the image size limit" {
     // A 4 px grid too wide for the SH image steps down to 8 px, not straight to 16 px.
     try std.testing.expectEqual(
         testGrid(.medium_8px, 1),
-        CascadeLayout.gridForResize(too_wide_fine, testGrid(.auto, 1)),
+        CascadeLayout.gridForResize(too_wide_fine, testGrid(.fine_4px, 1)),
     );
 }
 
@@ -2329,28 +2646,59 @@ test "ProbeGridPan follows the ground under a camera pan and wraps offsets per s
     try std.testing.expect(sky_pin.z < -9.0);
 }
 
-test "DownsampledScene pads one texel so the world-pinned shift never uncovers the screen" {
+test "DownsampledScene pads one coarsest texel and aligns mip 0 for clean 4x4 reduction" {
+    // Mip 0 (2x2) is padded by 2 half-texels (one 4x4 mip-1 texel) and rounded up to an even
+    // size so mip 1 divides cleanly by 2 without UV drift.
     const tiny = DownsampledScene.extentForScreen(.{ .width = 1, .height = 1 });
-    try std.testing.expectEqual(@as(u32, 2), tiny.width);
-    try std.testing.expectEqual(@as(u32, 2), tiny.height);
+    try std.testing.expectEqual(@as(u32, 4), tiny.width);
+    try std.testing.expectEqual(@as(u32, 4), tiny.height);
 
     const odd = DownsampledScene.extentForScreen(.{ .width = 1281, .height = 719 });
-    try std.testing.expectEqual(@as(u32, 642), odd.width);
-    try std.testing.expectEqual(@as(u32, 361), odd.height);
+    try std.testing.expectEqual(@as(u32, 644), odd.width);
+    try std.testing.expectEqual(@as(u32, 362), odd.height);
 
     const hd = DownsampledScene.extentForScreen(.{ .width = 1280, .height = 720 });
-    try std.testing.expectEqual(@as(u32, 641), hd.width);
-    try std.testing.expectEqual(@as(u32, 361), hd.height);
+    try std.testing.expectEqual(@as(u32, 642), hd.width);
+    try std.testing.expectEqual(@as(u32, 362), hd.height);
 }
 
-test "ProbeGridPan downsample offset follows the scene modulo one texel" {
+test "ProbeGridPan downsample offset follows the scene modulo one coarsest texel" {
     var pan: ProbeGridPan = .{};
     try std.testing.expectEqual([2]i32{ 0, 0 }, pan.downsampleOffsetPixels());
     pan.accumulated_pixels = .{ 1.5, 4095.0 };
-    // Scene moved +1 px in x: the shift drops by one (modulo 2) so 2x2 blocks stay on the scene.
-    try std.testing.expectEqual([2]i32{ 1, 1 }, pan.downsampleOffsetPixels());
+    // Scene moved +1 px in x and +3 px (mod 4) in y: shift drops mod 4 so 4x4 blocks stay pinned.
+    try std.testing.expectEqual([2]i32{ 3, 1 }, pan.downsampleOffsetPixels());
     pan.accumulated_pixels = .{ 16.0, 33.0 };
-    try std.testing.expectEqual([2]i32{ 0, 1 }, pan.downsampleOffsetPixels());
+    try std.testing.expectEqual([2]i32{ 0, 3 }, pan.downsampleOffsetPixels());
+}
+
+test "CascadeMarchPlan preserves 1 px reference, grows long C0, and bounds upper cascades" {
+    const Kind = CascadeMarchPlan.TracePipelineKind;
+    // Reference mode (`march_step_pixels_max = 1`) marches every cascade at full resolution.
+    const ref_c0 = CascadeMarchPlan.compute(0, 32.0, 1, 0);
+    try std.testing.expectEqual(Kind.full_resolution, ref_c0.pipeline);
+    try std.testing.expectEqual(@as(u32, 32), ref_c0.step_count);
+    const ref_c3 = CascadeMarchPlan.compute(3, 256.0, 1, 0);
+    try std.testing.expectEqual(Kind.full_resolution, ref_c3.pipeline);
+    try std.testing.expectEqual(@as(u32, 256), ref_c3.step_count);
+
+    // Short C0 (`<= 4 px`) stays pure full-res; long C0 switches to growing steps.
+    const short_c0 = CascadeMarchPlan.compute(0, 4.0, 4, 0);
+    try std.testing.expectEqual(Kind.full_resolution, short_c0.pipeline);
+    const long_c0_fine = CascadeMarchPlan.compute(0, 32.0, 4, 0);
+    try std.testing.expectEqual(Kind.zero_growing, long_c0_fine.pipeline);
+    try std.testing.expectEqual(@as(u32, 4), long_c0_fine.step_pixels);
+    const long_c0_fast = CascadeMarchPlan.compute(0, 32.0, 16, 0);
+    try std.testing.expectEqual(Kind.zero_growing, long_c0_fast.pipeline);
+    try std.testing.expectEqual(@as(u32, 8), long_c0_fast.step_pixels);
+
+    // Upper cascades cap steps instead of multiplying with `L0`.
+    const c1_fine = CascadeMarchPlan.compute(1, 64.0, 4, 0);
+    try std.testing.expectEqual(Kind.half_resolution, c1_fine.pipeline);
+    try std.testing.expectEqual(@as(u32, 16), c1_fine.step_count);
+    const c4_fast = CascadeMarchPlan.compute(4, 512.0, 16, 0);
+    try std.testing.expectEqual(Kind.half_resolution, c4_fast.pipeline);
+    try std.testing.expectEqual(@as(u32, 8), c4_fast.step_count);
 }
 
 test "invertRigidViewMatrix is the exact inverse of Mat4.lookAt" {

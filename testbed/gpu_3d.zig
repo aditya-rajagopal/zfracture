@@ -99,6 +99,13 @@ const LaunchOptions = struct {
     bloom_enabled: bool = true,
     hud_visible: bool = true,
     animation_paused: bool = false,
+    fixed_dt_seconds: ?f32 = null,
+    probe_spacing: GIProbeSpacing = (GI3D{}).probe_spacing,
+    distance_scale_index: u32 = default_distance_scale_index,
+    direction_multiplier: u32 = (GI3D{}).direction_multiplier,
+    march_step_index: u32 = 0,
+    render_scale_override: ?f32 = null,
+    exposure_ev: f32 = 0.0,
     bench_frames: u32 = 0,
     bench_suite: bool = false,
 
@@ -131,6 +138,13 @@ const LaunchOptions = struct {
                 options.hud_visible = false;
             } else if (std.mem.eql(u8, argument, "--pause")) {
                 options.animation_paused = true;
+            } else if (std.mem.eql(u8, argument, "--fixed-dt")) {
+                const value = iterator.next() orelse continue;
+                if (std.fmt.parseFloat(f32, value)) |parsed| {
+                    if (std.math.isFinite(parsed) and parsed > 0.0 and parsed <= 0.1) {
+                        options.fixed_dt_seconds = parsed;
+                    }
+                } else |_| {}
             } else if (std.mem.eql(u8, argument, "--room")) {
                 const value = iterator.next() orelse continue;
                 if (std.mem.eql(u8, value, "courtyard")) {
@@ -172,6 +186,57 @@ const LaunchOptions = struct {
                 } else if (std.mem.eql(u8, value, "gi_irradiance")) {
                     options.debug_view = .gi_irradiance;
                 }
+            } else if (std.mem.eql(u8, argument, "--probe")) {
+                const value = iterator.next() orelse continue;
+                if (std.mem.eql(u8, value, "4")) {
+                    options.probe_spacing = .fine_4px;
+                } else if (std.mem.eql(u8, value, "8")) {
+                    options.probe_spacing = .medium_8px;
+                } else if (std.mem.eql(u8, value, "16")) {
+                    options.probe_spacing = .coarse_16px;
+                }
+            } else if (std.mem.eql(u8, argument, "--dist")) {
+                const value = iterator.next() orelse continue;
+                if (std.fmt.parseFloat(f32, value)) |parsed| {
+                    if (std.math.isFinite(parsed)) {
+                        for (distance_scale_steps, 0..) |step, index| {
+                            if (step == parsed) options.distance_scale_index = @intCast(index);
+                        }
+                    }
+                } else |_| {}
+            } else if (std.mem.eql(u8, argument, "--dirs")) {
+                const value = iterator.next() orelse continue;
+                if (std.fmt.parseInt(u32, value, 10)) |parsed| {
+                    if (parsed >= 1 and std.math.isPowerOfTwo(parsed) and
+                        parsed <= GI3D.direction_multiplier_max)
+                    {
+                        options.direction_multiplier = parsed;
+                    }
+                } else |_| {}
+            } else if (std.mem.eql(u8, argument, "--step")) {
+                const value = iterator.next() orelse continue;
+                if (std.fmt.parseInt(u32, value, 10)) |parsed| {
+                    for (march_step_pixels_steps, 0..) |step, index| {
+                        if (step == parsed) options.march_step_index = @intCast(index);
+                    }
+                } else |_| {}
+            } else if (std.mem.eql(u8, argument, "--scale")) {
+                const value = iterator.next() orelse continue;
+                if (std.fmt.parseFloat(f32, value)) |parsed| {
+                    if (std.math.isFinite(parsed) and
+                        parsed >= Environment3D.render_scale_min and
+                        parsed <= Environment3D.render_scale_max)
+                    {
+                        options.render_scale_override = parsed;
+                    }
+                } else |_| {}
+            } else if (std.mem.eql(u8, argument, "--ev")) {
+                const value = iterator.next() orelse continue;
+                if (std.fmt.parseFloat(f32, value)) |parsed| {
+                    if (std.math.isFinite(parsed)) {
+                        options.exposure_ev = std.math.clamp(parsed, -4.0, 4.0);
+                    }
+                } else |_| {}
             } else if (std.mem.eql(u8, argument, "--bench-frames")) {
                 const value = iterator.next() orelse continue;
                 options.bench_frames = std.fmt.parseInt(u32, value, 10) catch 0;
@@ -288,16 +353,17 @@ pub fn main(init: std.process.Init) !void {
     var shadow_quality: ShadowQuality = .high;
     var gi_enabled = launch.gi_enabled;
     var gi_specular_enabled = launch.specular_enabled;
-    var gi_probe_spacing: GIProbeSpacing = .auto;
+    var gi_probe_spacing: GIProbeSpacing = launch.probe_spacing;
     var render_scale_index: u32 = 0;
-    var march_step_index: u32 = 0;
-    var distance_scale_index: u32 = 0;
-    var direction_multiplier: u32 = 1;
+    var render_scale_override: ?f32 = launch.render_scale_override;
+    var march_step_index: u32 = launch.march_step_index;
+    var distance_scale_index: u32 = launch.distance_scale_index;
+    var direction_multiplier: u32 = launch.direction_multiplier;
     var use_punchy_look = true;
     var bloom_enabled = launch.bloom_enabled;
     var gpu_timestamps_enabled = renderer.gpuTimestampsEnabled();
     var hud_visible = launch.hud_visible;
-    var exposure_ev: f32 = 0.0;
+    var exposure_ev: f32 = launch.exposure_ev;
     var presented_frame_count: u32 = 0;
 
     const BenchCase = struct {
@@ -347,7 +413,11 @@ pub fn main(init: std.process.Init) !void {
         if (status.quit_requested) break;
 
         const now = std.Io.Clock.awake.now(io);
-        const delta_time_seconds: f32 = if (status.blocking_interaction_ended) 0.0 else blk: {
+        const delta_time_seconds: f32 = if (status.blocking_interaction_ended)
+            0.0
+        else if (launch.fixed_dt_seconds) |fixed_dt|
+            fixed_dt
+        else blk: {
             const elapsed_ns = last_frame_timestamp.durationTo(now).nanoseconds;
             assert(elapsed_ns >= 0);
             const raw_seconds: f32 = @as(f32, @floatFromInt(elapsed_ns)) /
@@ -416,6 +486,7 @@ pub fn main(init: std.process.Init) !void {
             );
         }
         if (action.cycle_render_scale) {
+            render_scale_override = null;
             render_scale_index = (render_scale_index + 1) % @as(u32, render_scale_steps.len);
             std.log.info("Render scale: {d:.2}", .{render_scale_steps[render_scale_index]});
         }
@@ -552,12 +623,14 @@ pub fn main(init: std.process.Init) !void {
             .cascade_zero_distance_scale = distance_scale_steps[distance_scale_index],
             .direction_multiplier = direction_multiplier,
         };
+        const active_render_scale =
+            render_scale_override orelse render_scale_steps[render_scale_index];
         const environment: Environment3D = .{
             .lighting = buildSceneLighting(light_elapsed_seconds, sun_enabled),
             .shadow = shadow,
             .gi = gi,
             .post_process = post_process,
-            .render_scale = render_scale_steps[render_scale_index],
+            .render_scale = active_render_scale,
         };
         const clear_color = if (sun_enabled) background_clear_srgb else fr.Color.black;
         const command_buffer = renderer.beginDrawing3D(
@@ -621,7 +694,7 @@ pub fn main(init: std.process.Init) !void {
                 march_step_pixels_steps[march_step_index],
                 distance_scale_steps[distance_scale_index],
                 direction_multiplier,
-                render_scale_steps[render_scale_index],
+                active_render_scale,
                 use_punchy_look,
                 bloom_enabled,
                 gpu_timestamps_enabled,
@@ -748,6 +821,7 @@ pub fn main(init: std.process.Init) !void {
                 "Render scale {d:.2} rejected ({t}); keeping {d:.2}",
                 .{ rejection.requested, rejection.reason, rejection.active },
             );
+            render_scale_override = null;
             for (render_scale_steps, 0..) |step, index| {
                 if (step == rejection.active) render_scale_index = @intCast(index);
             }
@@ -2340,8 +2414,15 @@ const render_scale_steps = [_]f32{ 1.0, 0.75, 0.5 };
 const march_step_pixels_steps = [_]u32{ 4, 1, 16 };
 
 /// `GI3D.cascade_zero_distance_scale` steps cycled with `O`: longer intervals stop the cascade
-/// merge from leaking light into shadows, at more GPU time and more popping of moving emitters.
+/// merge from leaking light into shadows, paired with `direction_multiplier` (`I`).
 const distance_scale_steps = [_]f32{ 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0 };
+const default_distance_scale_index: u32 = blk: {
+    const target = (GI3D{}).cascade_zero_distance_scale;
+    for (distance_scale_steps, 0..) |step, index| {
+        if (step == target) break :blk @intCast(index);
+    }
+    @compileError("GI3D default cascade_zero_distance_scale missing from distance_scale_steps");
+};
 
 fn recordHudOverlay(
     command_buffer: *CommandBuffer3D,

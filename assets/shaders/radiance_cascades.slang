@@ -1,9 +1,9 @@
 // Screen-plane radiance cascades with 128-bit latitude occlusion masks: screen-space diffuse and
 // glossy specular global illumination for a top-down ARPG camera
 //
-// 0. `downsampleSceneMain`: 2x2 averages of `hdr_image` and weighted inverse depth, marched by
-//    Cascades 1+.
-// 1. `traceCascadeMain`: one thread per (probe, longitude) marches its screen direction over the
+// 0. `downsampleSceneMain` + `downsampleMipMain`: 2x2 (mip 0) and 4x4 (mip 1) averages of
+//    `hdr_image` and weighted inverse depth, marched by Cascades 1+ and long Cascade 0 tails.
+// 1. `traceCascade*Main`: one thread per (probe, longitude) marches its screen direction over the
 //    cascade's interval into a latitude occlusion mask plus 4 band radiances, then merges the
 //    parent cascade over the bits it left free. Cascades run top-down.
 // 2. `projectProbeMain`: projects each Cascade 0 probe onto L2 spherical harmonics.
@@ -61,9 +61,14 @@ struct CascadePushConstants {
     int2 parent_probe_offset;
 };
 
+struct DownsampleMipPushConstants {
+    uint2 target_extent;
+};
+
 // Separate push-descriptor layouts prevent sampled/storage layout aliasing:
 // - `downsampleSceneMain` (compute):   {0, 1, 4, 23, 15} (`...WideMain`: {0, 1, 4, 6, 18})
-// - `traceCascadeMain` (compute):      {0, 1, 4, 5, 6, 10, 11, 12, 13, 14}
+// - `downsampleMipMain` (compute):     {10, 14, 23, 15} (`...WideMain`: {10, 14, 6, 18})
+// - `traceCascade*Main` (compute):     {0, 1, 4, 5, 6, 10, 11, 12, 13, 14}
 // - `projectProbeMain` (compute):      {0, 2, 5, 12, 16}
 // - `gatherMain` (compute):            {0, 1, 2, 6, 9, 17, 22, 23} (`...WideMain`: 24)
 // - `upsampleFragmentMain` (graphics): {0, 1, 2, 3, 7, 8, 19, 20, 21} -> `hdr_image`
@@ -99,7 +104,7 @@ Texture2D<float4> half_normal_texture;
 [[vk::image_format("rgba8_snorm")]]
 RWTexture2D<float4> half_normal_storage;
 
-// Half-resolution sanitized `hdr_image`.
+// Half-resolution sanitized `hdr_image` (mip 0: 2x2, mip 1: 4x4).
 [[vk::binding(10, 0)]]
 Texture2D<float4> downsampled_radiance_texture;
 
@@ -113,8 +118,8 @@ Texture2D<uint4> mask_read_texture;
 [[vk::image_format("rgba32ui")]]
 RWTexture2D<uint4> mask_storage;
 
-// Half-resolution `.x = sum(w / linear_z)`, `.y = sum(w)` averages; premultiplied so bilinear
-// filtering is exact, and inverse so that it is exact on planes (`weightedSceneDepth`).
+// Half-resolution `.x = sum(w / linear_z)`, `.y = sum(w)` averages (mip 0: 2x2, mip 1: 4x4);
+// premultiplied so bilinear filtering is exact, and inverse so that it is exact on planes.
 [[vk::binding(14, 0)]]
 Texture2D<float4> downsampled_depth_texture;
 
@@ -255,10 +260,12 @@ HalfResSurface resolveHalfResSurface(int2 half_pixel) {
     return fallback;
 }
 
+// Gaussian depth similarity weight: decays sharply across foreground/floor discontinuities
+// (unlike Lorentzian `1 / (1 + d^2)`, which still leaked ~4-20% across 1-1.5 m floating drops).
 float depthBilateralWeight(float reference_z, float sample_z, float min_sigma, float rel_sigma) {
     float sigma_z = max(min_sigma, rel_sigma * abs(reference_z));
     float delta = (sample_z - reference_z) / sigma_z;
-    return 1.0 / (1.0 + delta * delta);
+    return exp(-0.5 * delta * delta);
 }
 
 float3 reconstructViewPosition(float2 uv, float linear_z) {
@@ -378,24 +385,28 @@ float4 upsampleFragmentMain(UpsampleVertexOutput input) : SV_Target {
                 ((offset_x == 0) ? (1.0 - frac.x) : frac.x) *
                 ((offset_y == 0) ? (1.0 - frac.y) : frac.y);
 
+            // Stop across hard geometric creases (including ~59 deg pyramid ridges where
+            // `dot ~= 0.51`) while keeping full weight across normal-map bumps up to ~44 deg.
+            float crease_gate = smoothstep(0.55, 0.72, normal_dot);
+            float fallback_score = depth_weight * normal_dot;
+
             // Irradiance was evaluated with the half-res normal: a sharp `dot^4` keeps bumps.
             float diff_normal_weight = normal_dot * normal_dot;
             diff_normal_weight *= diff_normal_weight;
-            float diff_geom = depth_weight * diff_normal_weight;
+            float diff_geom = depth_weight * diff_normal_weight * crease_gate;
             float diff_weight = bilinear_weight * diff_geom;
             diff_weighted_sum += sample_irradiance.rgb * diff_weight;
             irrad_normal_sum += sample_normal * diff_weight;
             diff_weight_total += diff_weight;
-            if (diff_geom > best_diff_geom) {
-                best_diff_geom = diff_geom;
+            if (fallback_score > best_diff_geom) {
+                best_diff_geom = fallback_score;
                 best_diff_irrad = sample_irradiance.rgb;
                 best_irrad_normal = sample_normal;
             }
 
             // The dominant light does not depend on the normal (it is shaded with
-            // `pixel_normal` below), so only stop at wall/floor corners, not across bumps.
-            float spec_normal_weight = smoothstep(0.20, 0.70, normal_dot);
-            float spec_geom = depth_weight * spec_normal_weight;
+            // `pixel_normal` below), so only stop at geometric creases, not across bumps.
+            float spec_geom = depth_weight * crease_gate;
             float spec_weight = bilinear_weight * spec_geom;
             float3 sample_dom_light = half_specular_light_texture.Load(int3(sample_half, 0)).rgb;
             // `.xyz` = light_dir * directionality, `.w` = lobe concentration.
@@ -403,8 +414,8 @@ float4 upsampleFragmentMain(UpsampleVertexOutput input) : SV_Target {
             dom_light_weighted_sum += sample_dom_light * spec_weight;
             dom_dir_weighted_sum += sample_dom_dir * spec_weight;
             spec_weight_total += spec_weight;
-            if (spec_geom > best_spec_geom) {
-                best_spec_geom = spec_geom;
+            if (fallback_score > best_spec_geom) {
+                best_spec_geom = fallback_score;
                 best_dom_light = sample_dom_light;
                 best_dom_dir = sample_dom_dir;
             }
@@ -580,11 +591,12 @@ float computeSpecularOcclusion(float n_dot_v, float occlusion, float roughness) 
 //   band 0: [0, h - w]   band 1: [h - w, h]   band 2: [h, h + w]   band 3: [h + w, pi]
 // where `h` is the world horizon's latitude in that slice and `w = min(30deg, h/2, (pi - h)/2)`.
 // Band `b` is component `b` of a uint4.
-// Atlas layout for probe `p`, longitude `i`: row `p.y * longitude_count + i`; mask column `p.x`,
-// radiance columns `4 * p.x + b` (`.rgb` = band-average radiance over all 32 bits with only the
-// mask's bits carrying light; band 0 `.a` = the probe's origin linear depth, `sky_depth_sentinel`
-// for sky probes; band `azimuth_band` `.a` = the sub-longitude azimuth offset, see
-// `azimuthOffsetOf`).
+// Atlas layout for probe `p`, longitude `i`: row `p.y * longitude_count + i`; mask column `p.x`
+// (geometry hits only, never polluted by sky), radiance columns `4 * p.x + b` (`.rgb` = band-
+// average geometry radiance over all 32 bits with only the mask's bits carrying light; band 0
+// `.a` = probe origin linear depth, `sky_depth_sentinel` for sky probes; band 1 `.a` = sub-
+// longitude azimuth offset; bands 2 and 3 `.a` = packed per-band sky visibilities for bands
+// `(0, 1)` and `(2, 3)`).
 // ---------------------------------------------------------------------------------------------
 
 static const float pi = 3.14159265358979;
@@ -736,6 +748,37 @@ float2 longitudeDirection(uint longitude, uint longitude_count) {
 // break into squares and bumpy floors reshuffle their glints as lights move. Band 0's `.a` keeps
 // the probe depth; sky probes write the sky sentinel to every band.
 static const int azimuth_band = 1;
+static const int sky_vis_high_band = 2;
+static const int sky_vis_low_band = 3;
+
+bool hasSkyAmbient() {
+    return any(gi.sky_ambient > 0.0) || any(gi.ground_ambient > 0.0);
+}
+
+// Packs two `[0, 1]` band sky visibilities into an exact fp16 integer in `[0, 1088]` (every
+// integer <= 2048 is exact in IEEE-754 fp16) at 1/32 resolution matching the 32-bit band masks.
+float packSkyVisibilityPair(float v0, float v1) {
+    uint q0 = uint(clamp(round(saturate(v0) * 32.0), 0.0, 32.0));
+    uint q1 = uint(clamp(round(saturate(v1) * 32.0), 0.0, 32.0));
+    return float(q0 * 33u + q1);
+}
+
+float2 unpackSkyVisibilityPair(float packed) {
+    uint code = uint(clamp(round(packed), 0.0, 1088.0));
+    uint q0 = code / 33u;
+    uint q1 = code - q0 * 33u;
+    return float2(float(q0), float(q1)) * (1.0 / 32.0);
+}
+
+float4 skyVisibilityFromMask(uint4 occluded) {
+    uint4 free_bits = ~occluded;
+    return float4(
+        float(countbits(free_bits.x)),
+        float(countbits(free_bits.y)),
+        float(countbits(free_bits.z)),
+        float(countbits(free_bits.w))
+    ) * (1.0 / 32.0);
+}
 
 float azimuthOffsetOf(float azimuth_sum, float azimuth_weight) {
     return (azimuth_weight > 1e-8) ? clamp(azimuth_sum / azimuth_weight, -0.5, 0.5) : 0.0;
@@ -759,12 +802,12 @@ int2 resolveProbePixel(int2 probe, uint spacing, int2 probe_offset, out float pr
 
 // Merges the parent cascade into one child (probe, longitude) entry. Parents are the 2x2 nearest
 // parent probes x parent longitudes `2i, 2i+1`, with bilinear x depth weights normalized over
-// valid parents. A parent's radiance lives on its mask's bits, so the fraction of those bits the
-// child leaves free is how much of it reaches the child. The merged mask ORs every parent mask
-// so it still covers all bits that carry radiance at the next merge
-// (`docs/gi_screen_plane_cascades.md` section 7).
+// valid parents. Masks store geometry hits only (never sky), so a child's 128-bit mask gates
+// parent emitter/bounce radiance at full sub-band precision even when `sky_ambient > 0`. Sky
+// visibility is merged smoothly in parallel via `band_sky_vis` (packed into bands 2 and 3 `.a`),
+// conditioned on `~parent_mask` so overlapping occluders do not double-darken sky AO.
 //
-// Every parent contribution also adds its luminance-weighted azimuth to `azimuth_sum` /
+// Every parent geometry contribution also adds its luminance-weighted azimuth to `azimuth_sum` /
 // `azimuth_weight`, in units of this cascade's longitude width relative to the bin centre:
 // parent longitude `2i + s` is centred at `(s - 0.5) / 2`, and its own stored offset is half as
 // wide here (see `azimuthOffsetOf`).
@@ -772,13 +815,14 @@ uint4 mergeParentCascade(
     int2 probe,
     uint longitude,
     float probe_z,
-    SliceFrame frame,
     uint4 child_mask,
     inout float3 band_radiance[4],
+    out float4 band_sky_vis,
     inout float azimuth_sum,
     inout float azimuth_weight,
     CascadePushConstants push
 ) {
+    band_sky_vis = float4(0.0, 0.0, 0.0, 0.0);
     uint4 child_free = ~child_mask;
     if (all(child_free == 0u)) {
         return child_mask;
@@ -812,95 +856,97 @@ uint4 mergeParentCascade(
         float bilinear_weight =
             ((offset_x == 0) ? (1.0 - frac.x) : frac.x) *
             ((offset_y == 0) ? (1.0 - frac.y) : frac.y);
-        float depth_weight = depthBilateralWeight(probe_z, parent_z, 0.25, 0.04);
+        // Scale depth tolerance with cascade probe spacing: fine cascades (4-8 px) sit on nearly
+        // constant depth over a flat floor so a tight sigma stops floating objects from merging
+        // floor parents below them, while coarse cascades (32+ px) keep wide floor-slope headroom.
+        float spacing_scale = clamp(float(push.probe_spacing) * (1.0 / 32.0), 0.25, 1.0);
+        float depth_weight = depthBilateralWeight(
+            probe_z,
+            parent_z,
+            0.25 * spacing_scale,
+            0.04 * spacing_scale
+        );
         parent_weights[slot] = max(bilinear_weight * depth_weight, 1e-6);
         weight_total += parent_weights[slot];
     }
+    bool sky_active = hasSkyAmbient();
     if (weight_total <= 0.0) {
-        // Every parent sits on sky, so nothing carries the far field: the sky the top cascade
-        // would have supplied is injected here instead. Without it, a neighbour with valid parents
-        // ORs in a full mask and the gather never fills this probe's sky share.
-        return injectSkyRadiance(child_mask, frame, band_radiance);
+        // Every parent sits on sky, so nothing carries the far field: every unoccluded child bit
+        // sees the sky directly without polluting `child_mask`.
+        if (sky_active) {
+            band_sky_vis = skyVisibilityFromMask(child_mask);
+        }
+        return child_mask;
     }
 
     uint4 merged_mask = child_mask;
-    [unroll]
     for (int slot = 0; slot < 4; ++slot) {
         float weight = parent_weights[slot] / weight_total;
         if (weight <= 0.0) {
             continue;
         }
-        [unroll]
+        float half_weight = 0.5 * weight;
+        int parent_x4 = parents[slot].x * 4;
+        int base_row = parents[slot].y * int(parent_longitude_count) + int(longitude * 2u);
         for (int sub_longitude = 0; sub_longitude < 2; ++sub_longitude) {
-            int row = parents[slot].y * int(parent_longitude_count) +
-                int(longitude * 2u) + sub_longitude;
+            int row = base_row + sub_longitude;
             uint4 parent_mask = mask_read_texture.Load(int3(parents[slot].x, row, 0));
             merged_mask |= parent_mask;
-            float4 azimuth_texel = source_cascade_texture.Load(
-                int3(parents[slot].x * 4 + azimuth_band, row, 0)
-            );
-            float child_azimuth = (float(sub_longitude) - 0.5) * 0.5 + 0.5 * azimuth_texel.a;
-            float contribution_luminance = 0.0;
-            [unroll]
-            for (int band = 0; band < 4; ++band) {
-                uint free_band = child_free[band];
-                if (free_band == 0u) {
-                    continue;
+
+            if (any((parent_mask & child_free) != 0u)) {
+                float4 azimuth_texel =
+                    source_cascade_texture.Load(int3(parent_x4 + azimuth_band, row, 0));
+                float child_azimuth = (float(sub_longitude) - 0.5) * 0.5 + 0.5 * azimuth_texel.a;
+                float contribution_luminance = 0.0;
+                [unroll]
+                for (int band = 0; band < 4; ++band) {
+                    uint free_band = child_free[band];
+                    if (free_band == 0u) {
+                        continue;
+                    }
+                    uint support = parent_mask[band];
+                    uint visible_bits = countbits(support & free_band);
+                    if (visible_bits == 0u) {
+                        continue;
+                    }
+                    float visibility = float(visible_bits) / float(countbits(support));
+                    float3 parent_radiance = (band == azimuth_band)
+                        ? azimuth_texel.rgb
+                        : source_cascade_texture.Load(int3(parent_x4 + band, row, 0)).rgb;
+                    float3 contribution = (half_weight * visibility) * parent_radiance;
+                    band_radiance[band] += contribution;
+                    contribution_luminance += dot(contribution, luminance_weights);
                 }
-                uint support = parent_mask[band];
-                uint support_count = countbits(support);
-                uint visible_bits = (support_count > 0u)
-                    ? countbits(support & free_band)
-                    : countbits(free_band);
-                if (visible_bits == 0u) {
-                    continue;
-                }
-                float visibility = (support_count > 0u)
-                    ? (float(visible_bits) / float(support_count))
-                    : (float(visible_bits) / 32.0);
-                float3 parent_radiance = (band == azimuth_band)
-                    ? azimuth_texel.rgb
-                    : source_cascade_texture.Load(int3(parents[slot].x * 4 + band, row, 0)).rgb;
-                float3 contribution = (0.5 * weight * visibility) * parent_radiance;
-                band_radiance[band] += contribution;
-                contribution_luminance += dot(contribution, luminance_weights);
+                azimuth_sum += contribution_luminance * child_azimuth;
+                azimuth_weight += contribution_luminance;
             }
-            azimuth_sum += contribution_luminance * child_azimuth;
-            azimuth_weight += contribution_luminance;
+
+            if (sky_active) {
+                float2 sky_high = unpackSkyVisibilityPair(
+                    source_cascade_texture.Load(int3(parent_x4 + sky_vis_high_band, row, 0)).a
+                );
+                float2 sky_low = unpackSkyVisibilityPair(
+                    source_cascade_texture.Load(int3(parent_x4 + sky_vis_low_band, row, 0)).a
+                );
+                float4 parent_sky = float4(sky_high.x, sky_high.y, sky_low.x, sky_low.y);
+                [unroll]
+                for (int band = 0; band < 4; ++band) {
+                    uint free_band = child_free[band];
+                    float sky_band = parent_sky[band];
+                    if (free_band == 0u || sky_band <= 0.0) {
+                        continue;
+                    }
+                    uint parent_free = ~parent_mask[band];
+                    uint parent_free_count = countbits(parent_free);
+                    float sky_pass = (parent_free_count > 0u)
+                        ? (float(countbits(parent_free & free_band)) / float(parent_free_count))
+                        : (float(countbits(free_band)) * (1.0 / 32.0));
+                    band_sky_vis[band] += (half_weight * sky_pass) * sky_band;
+                }
+            }
         }
     }
     return merged_mask;
-}
-
-// Adds sky radiance for every bit the top cascade left unoccluded and marks those bits as
-// carrying radiance. Injecting the sky here, as ordinary radiance, lets merges blend it
-// bilinearly like any other light; leaving it to the gather's free bits made sky occlusion jump
-// between coarse probe tiles, because ORed masks change in discrete steps.
-uint4 injectSkyRadiance(uint4 occluded, SliceFrame frame, inout float3 band_radiance[4]) {
-    if (all(gi.sky_ambient <= 0.0) && all(gi.ground_ambient <= 0.0)) {
-        return occluded;
-    }
-    uint4 free_bits = ~occluded;
-    [unroll]
-    for (int band = 0; band < 4; ++band) {
-        float band_start = frame.edges[band];
-        float band_size = frame.edges[band + 1] - band_start;
-        [unroll]
-        for (int sub = 0; sub < 4; ++sub) {
-            uint sub_free = free_bits[band] & (0xFFu << uint(8 * sub));
-            if (sub_free == 0u) {
-                continue;
-            }
-            float latitude = band_start + band_size * ((float(sub) + 0.5) * 0.25);
-            float3 direction_view =
-                cos(latitude) * frame.view_axis + sin(latitude) * frame.tangent;
-            float3 direction_world =
-                mul(gi.inverse_view_matrix, float4(direction_view, 0.0)).xyz;
-            band_radiance[band] +=
-                skyRadiance(direction_world) * (float(countbits(sub_free)) / 32.0);
-        }
-    }
-    return uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
 }
 
 // Cascades marched pixel by pixel in the full-resolution Hi-Z and HDR images
@@ -911,7 +957,7 @@ void traceCascadeFullResolutionMain(
     uint3 thread_id : SV_DispatchThreadID,
     uniform CascadePushConstants push
 ) {
-    traceCascade(thread_id, push, true);
+    traceCascadeUniform(thread_id, push, true);
 }
 
 // Cascades marched with bilinear taps of the half-resolution images (`step_pixels > 1`). A
@@ -923,14 +969,18 @@ void traceCascadeHalfResolutionMain(
     uint3 thread_id : SV_DispatchThreadID,
     uniform CascadePushConstants push
 ) {
-    traceCascade(thread_id, push, false);
+    traceCascadeUniform(thread_id, push, false);
 }
 
-// One thread per (probe, longitude). Marches the screen ray over this cascade's interval at
-// step midpoints, treating every depth sample as a slab `occluder_thickness` deep behind its
-// front face. Newly occluded bits take the sample's radiance; earlier samples win. Then merges
-// the parent cascade over the bits this interval left free.
-void traceCascade(uint3 thread_id, CascadePushConstants push, bool full_resolution) {
+// Cascade 0 with a long interval (`interval_end_pixels > 4`, `march_step_pixels_max > 1`):
+// marches full-resolution 1 px steps over `[1, 4]` where depth discretization error is largest,
+// then switches to distance-growing half-resolution bilinear steps over `[4, interval_end]`.
+[shader("compute")]
+[numthreads(4, 16, 1)]
+void traceCascadeZeroGrowingMain(
+    uint3 thread_id : SV_DispatchThreadID,
+    uniform CascadePushConstants push
+) {
     uint probe_x = thread_id.x;
     uint row = thread_id.y;
     uint probe_y = row / push.longitude_count;
@@ -946,13 +996,297 @@ void traceCascade(uint3 thread_id, CascadePushConstants push, bool full_resoluti
     int2 probe_pixel =
         resolveProbePixel(probe, push.probe_spacing, push.probe_offset, probe_z);
     if (isSkyProbeDepth(probe_z)) {
-        // Merges and the gather skip sky probes; write zeros so the atlas never holds stale data.
+        writeSkyProbeAtlas(radiance_texel, mask_texel);
+        return;
+    }
+
+    float2 screen_size = float2(gi.screen_extent);
+    float2 probe_uv = (float2(probe_pixel) + 0.5) / screen_size;
+    float3 probe_view = reconstructViewPosition(probe_uv, probe_z);
+    float3 view_axis = viewAxisAt(probe_view);
+    float2 screen_direction = longitudeDirection(longitude, push.longitude_count);
+    SliceFrame frame = makeSliceFrame(probe_view, probe_uv, probe_z, view_axis, screen_direction);
+
+    float2 origin = float2(probe_pixel) + 0.5;
+    uint4 occluded = uint4(0u, 0u, 0u, 0u);
+    float3 band_radiance[4] = {
+        float3(0.0, 0.0, 0.0),
+        float3(0.0, 0.0, 0.0),
+        float3(0.0, 0.0, 0.0),
+        float3(0.0, 0.0, 0.0),
+    };
+
+    bool march_active = true;
+    static const float full_res_end_pixels = 4.0;
+    float near_end = min(push.interval_end_pixels, full_res_end_pixels);
+    [unroll]
+    for (uint step = 0u; step < 3u; ++step) {
+        float distance = 1.5 + float(step);
+        if (distance >= near_end) {
+            break;
+        }
+        float2 sample_position = origin + screen_direction * distance;
+        if (any(sample_position < 0.0) || any(sample_position >= screen_size)) {
+            march_active = false;
+            break;
+        }
+        if (accumulateFullResSample(
+            sample_position,
+            screen_size,
+            probe_view,
+            view_axis,
+            frame,
+            occluded,
+            band_radiance
+        )) {
+            march_active = false;
+            break;
+        }
+    }
+
+    if (march_active) {
+        float max_step = max(float(push.step_pixels), 2.0);
+        float cursor = full_res_end_pixels;
+        for (
+            uint step = 0u;
+            step < march_step_count_max && cursor < push.interval_end_pixels;
+            ++step
+        ) {
+            float step_size = clamp(cursor * 0.5, 2.0, max_step);
+            float next_cursor = min(cursor + step_size, push.interval_end_pixels);
+            float distance = 0.5 * (cursor + next_cursor);
+            float2 sample_position = origin + screen_direction * distance;
+            if (any(sample_position < 0.0) || any(sample_position >= screen_size)) {
+                break;
+            }
+            if (accumulateHalfResSample(
+                sample_position,
+                screen_size,
+                0.0,
+                probe_view,
+                frame,
+                occluded,
+                band_radiance
+            )) {
+                break;
+            }
+            cursor = next_cursor;
+        }
+    }
+
+    finishCascadeTrace(
+        probe,
+        longitude,
+        probe_z,
+        radiance_texel,
+        mask_texel,
+        occluded,
+        band_radiance,
+        push
+    );
+}
+
+void writeSkyProbeAtlas(int2 radiance_texel, int2 mask_texel) {
+    // Merges and the gather skip sky probes; write zeros so the atlas never holds stale data.
+    [unroll]
+    for (int band = 0; band < 4; ++band) {
+        target_storage[radiance_texel + int2(band, 0)] =
+            float4(0.0, 0.0, 0.0, sky_depth_sentinel);
+    }
+    mask_storage[mask_texel] = uint4(0u, 0u, 0u, 0u);
+}
+
+bool accumulateLatitudeRange(
+    float front_latitude,
+    float back_latitude,
+    float3 sample_radiance,
+    SliceFrame frame,
+    inout uint4 occluded,
+    inout float3 band_radiance[4]
+) {
+    float bit_start = latitudeToBit(min(front_latitude, back_latitude), frame);
+    float bit_end = latitudeToBit(max(front_latitude, back_latitude), frame);
+    uint4 range = latitudeRangeMask(bit_start, bit_end);
+    uint4 newly_occluded = range & ~occluded;
+    if (any(newly_occluded != 0u)) {
         [unroll]
         for (int band = 0; band < 4; ++band) {
-            target_storage[radiance_texel + int2(band, 0)] =
-                float4(0.0, 0.0, 0.0, sky_depth_sentinel);
+            float fraction = float(countbits(newly_occluded[band])) * (1.0 / 32.0);
+            band_radiance[band] += sample_radiance * fraction;
         }
-        mask_storage[mask_texel] = uint4(0u, 0u, 0u, 0u);
+        occluded |= range;
+        if (all(occluded == 0xFFFFFFFFu)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool accumulateFullResSample(
+    float2 sample_position,
+    float2 screen_size,
+    float3 probe_view,
+    float3 view_axis,
+    SliceFrame frame,
+    inout uint4 occluded,
+    inout float3 band_radiance[4]
+) {
+    // Full resolution: point-sample the pixel the ray crosses. Issue depth and radiance
+    // loads together so memory latencies overlap.
+    int2 sample_pixel = int2(sample_position);
+    float2 sample_depth_range = hiz_texture.Load(int3(sample_pixel, 0));
+    if (isSkyDepth(sample_depth_range)) {
+        return false;
+    }
+    float2 sample_uv = (float2(sample_pixel) + 0.5) / screen_size;
+    float3 sample_view = reconstructViewPosition(sample_uv, sample_depth_range.x);
+    float3 sample_radiance =
+        sanitizeBounceRadiance(hdr_read_texture.Load(int3(sample_pixel, 0)).rgb);
+
+    float3 front_offset = sample_view - probe_view;
+    float3 back_offset = front_offset - gi.occluder_thickness * viewAxisAt(sample_view);
+    // Pixel-centered samples can lie slightly off the marched ray, so measure elevation
+    // in the sample's own slice and place it at the same elevation in `frame`.
+    float3 sample_tangent = front_offset - dot(front_offset, view_axis) * view_axis;
+    float sample_tangent_length = length(sample_tangent);
+    if (sample_tangent_length < 1e-7) {
+        return false;
+    }
+    sample_tangent /= sample_tangent_length;
+    float sample_horizon =
+        sliceHorizonLatitude(view_axis, sample_tangent, frame.world_up_view);
+    float front_latitude = sliceLatitude(front_offset, sample_tangent, sample_horizon, frame);
+    float back_latitude = sliceLatitude(back_offset, sample_tangent, sample_horizon, frame);
+    return accumulateLatitudeRange(
+        front_latitude,
+        back_latitude,
+        sample_radiance,
+        frame,
+        occluded,
+        band_radiance
+    );
+}
+
+bool accumulateHalfResSample(
+    float2 sample_position,
+    float2 screen_size,
+    float sample_lod,
+    float3 probe_view,
+    SliceFrame frame,
+    inout uint4 occluded,
+    inout float3 band_radiance[4]
+) {
+    // Half-resolution (or prefiltered mip): issue depth and radiance taps together so latencies
+    // overlap across the SIMD group.
+    float2 sample_uv = sample_position / screen_size;
+    float2 downsampled_uv = downsampledUV(sample_position);
+    float2 weighted_depth = downsampled_depth_texture.SampleLevel(
+        linear_clamp_sampler,
+        downsampled_uv,
+        sample_lod
+    ).xy;
+    if (weighted_depth.y < 1e-3) {
+        return false;
+    }
+    float3 sample_view = reconstructViewPosition(sample_uv, weighted_depth.y / weighted_depth.x);
+    float3 sample_radiance = downsampled_radiance_texture.SampleLevel(
+        linear_clamp_sampler,
+        downsampled_uv,
+        sample_lod
+    ).rgb;
+
+    float3 front_offset = sample_view - probe_view;
+    float3 back_offset = front_offset - gi.occluder_thickness * viewAxisAt(sample_view);
+    // Continuous half-res samples sit directly on `screen_direction`, so they already lie
+    // in `frame` (`sample_tangent == frame.tangent`, `sample_horizon == frame.edges[2]`).
+    float front_axis = dot(front_offset, frame.view_axis);
+    float front_tan = max(dot(front_offset, frame.tangent), 0.0);
+    float back_axis = dot(back_offset, frame.view_axis);
+    float back_tan = max(dot(back_offset, frame.tangent), 0.0);
+    float front_latitude = (front_axis == 0.0 && front_tan == 0.0)
+        ? 0.5 * pi
+        : atan2(front_tan, front_axis);
+    float back_latitude = (back_axis == 0.0 && back_tan == 0.0)
+        ? 0.5 * pi
+        : atan2(back_tan, back_axis);
+    return accumulateLatitudeRange(
+        front_latitude,
+        back_latitude,
+        sample_radiance,
+        frame,
+        occluded,
+        band_radiance
+    );
+}
+
+void finishCascadeTrace(
+    int2 probe,
+    uint longitude,
+    float probe_z,
+    int2 radiance_texel,
+    int2 mask_texel,
+    uint4 occluded,
+    inout float3 band_radiance[4],
+    CascadePushConstants push
+) {
+    // The ray flies along the longitude centre, so its own hits weigh in at offset 0.
+    float azimuth_sum = 0.0;
+    float azimuth_weight = dot(
+        band_radiance[0] + band_radiance[1] + band_radiance[2] + band_radiance[3],
+        luminance_weights
+    );
+    float4 band_sky_vis = float4(0.0, 0.0, 0.0, 0.0);
+    uint4 mask;
+    if (push.is_top_cascade != 0u) {
+        if (hasSkyAmbient()) {
+            band_sky_vis = skyVisibilityFromMask(occluded);
+        }
+        mask = occluded;
+    } else {
+        mask = mergeParentCascade(
+            probe,
+            longitude,
+            probe_z,
+            occluded,
+            band_radiance,
+            band_sky_vis,
+            azimuth_sum,
+            azimuth_weight,
+            push
+        );
+    }
+    float azimuth_offset = azimuthOffsetOf(azimuth_sum, azimuth_weight);
+    float sky_high_packed = packSkyVisibilityPair(band_sky_vis.x, band_sky_vis.y);
+    float sky_low_packed = packSkyVisibilityPair(band_sky_vis.z, band_sky_vis.w);
+
+    target_storage[radiance_texel + int2(0, 0)] = float4(band_radiance[0], probe_z);
+    target_storage[radiance_texel + int2(1, 0)] = float4(band_radiance[1], azimuth_offset);
+    target_storage[radiance_texel + int2(2, 0)] = float4(band_radiance[2], sky_high_packed);
+    target_storage[radiance_texel + int2(3, 0)] = float4(band_radiance[3], sky_low_packed);
+    mask_storage[mask_texel] = mask;
+}
+
+// One thread per (probe, longitude). Marches the screen ray over this cascade's interval at
+// uniform step midpoints, treating every depth sample as a slab `occluder_thickness` deep behind
+// its front face. Newly occluded bits take the sample's radiance; earlier samples win. Then merges
+// the parent cascade over the bits this interval left free.
+void traceCascadeUniform(uint3 thread_id, CascadePushConstants push, bool full_resolution) {
+    uint probe_x = thread_id.x;
+    uint row = thread_id.y;
+    uint probe_y = row / push.longitude_count;
+    uint longitude = row - probe_y * push.longitude_count;
+    if (probe_x >= push.probe_count_x || probe_y >= push.probe_count_y) {
+        return;
+    }
+
+    int2 probe = int2(int(probe_x), int(probe_y));
+    int2 radiance_texel = int2(int(probe_x * 4u), int(row));
+    int2 mask_texel = int2(int(probe_x), int(row));
+    float probe_z = sky_depth_sentinel;
+    int2 probe_pixel =
+        resolveProbePixel(probe, push.probe_spacing, push.probe_offset, probe_z);
+    if (isSkyProbeDepth(probe_z)) {
+        writeSkyProbeAtlas(radiance_texel, mask_texel);
         return;
     }
 
@@ -975,6 +1309,10 @@ void traceCascade(uint3 thread_id, CascadePushConstants push, bool full_resoluti
     uint step_count = min(push.step_count, march_step_count_max);
     float step_length = (push.interval_end_pixels - push.interval_start_pixels) /
         float(max(step_count, 1u));
+    // Mip 0 (2x2) for fine steps (`< 3 px`), mip 1 (4x4) for coarse steps (`>= 3 px`). Coarser
+    // mips (8x8+) were rejected because dim border texels occlude bright emitter cores and lose
+    // ~9-40% GI energy.
+    float sample_lod = (step_length >= 3.0) ? 1.0 : 0.0;
     for (uint step = 0u; step < step_count; ++step) {
         float distance = push.interval_start_pixels + (float(step) + 0.5) * step_length;
         // Cascade 0's first sample would land on the probe's own pixel.
@@ -985,118 +1323,40 @@ void traceCascade(uint3 thread_id, CascadePushConstants push, bool full_resoluti
         if (any(sample_position < 0.0) || any(sample_position >= screen_size)) {
             break;
         }
-
-        float3 sample_view;
-        float3 sample_radiance;
-        if (full_resolution) {
-            // Full resolution: point-sample the pixel the ray crosses. Issue depth and radiance
-            // loads together so memory latencies overlap.
-            int2 sample_pixel = int2(sample_position);
-            float2 sample_depth_range = hiz_texture.Load(int3(sample_pixel, 0));
-            if (isSkyDepth(sample_depth_range)) {
-                continue;
-            }
-            float2 sample_uv = (float2(sample_pixel) + 0.5) / screen_size;
-            sample_view = reconstructViewPosition(sample_uv, sample_depth_range.x);
-            sample_radiance =
-                sanitizeBounceRadiance(hdr_read_texture.Load(int3(sample_pixel, 0)).rgb);
-        } else {
-            // Half resolution: issue depth and radiance bilinear taps together so latencies
-            // overlap across the SIMD group.
-            float2 sample_uv = sample_position / screen_size;
-            float2 downsampled_uv = downsampledUV(sample_position);
-            float2 weighted_depth = downsampled_depth_texture.SampleLevel(
-                linear_clamp_sampler,
-                downsampled_uv,
-                0.0
-            ).xy;
-            if (weighted_depth.y < 1e-3) {
-                continue;
-            }
-            sample_view = reconstructViewPosition(sample_uv, weighted_depth.y / weighted_depth.x);
-            sample_radiance = downsampled_radiance_texture.SampleLevel(
-                linear_clamp_sampler,
-                downsampled_uv,
-                0.0
-            ).rgb;
-        }
-
-        float3 front_offset = sample_view - probe_view;
-        float3 back_offset = front_offset - gi.occluder_thickness * viewAxisAt(sample_view);
-        float front_latitude;
-        float back_latitude;
-        if (full_resolution) {
-            // Pixel-centered samples can lie slightly off the marched ray, so measure elevation
-            // in the sample's own slice and place it at the same elevation in `frame`.
-            float3 sample_tangent = front_offset - dot(front_offset, view_axis) * view_axis;
-            float sample_tangent_length = length(sample_tangent);
-            if (sample_tangent_length < 1e-7) {
-                continue;
-            }
-            sample_tangent /= sample_tangent_length;
-            float sample_horizon =
-                sliceHorizonLatitude(view_axis, sample_tangent, frame.world_up_view);
-            front_latitude = sliceLatitude(front_offset, sample_tangent, sample_horizon, frame);
-            back_latitude = sliceLatitude(back_offset, sample_tangent, sample_horizon, frame);
-        } else {
-            // Continuous half-res samples sit directly on `screen_direction`, so they already lie
-            // in `frame` (`sample_tangent == frame.tangent`, `sample_horizon == frame.edges[2]`).
-            float front_axis = dot(front_offset, frame.view_axis);
-            float front_tan = max(dot(front_offset, frame.tangent), 0.0);
-            float back_axis = dot(back_offset, frame.view_axis);
-            float back_tan = max(dot(back_offset, frame.tangent), 0.0);
-            front_latitude = (front_axis == 0.0 && front_tan == 0.0)
-                ? 0.5 * pi
-                : atan2(front_tan, front_axis);
-            back_latitude = (back_axis == 0.0 && back_tan == 0.0)
-                ? 0.5 * pi
-                : atan2(back_tan, back_axis);
-        }
-        float bit_start = latitudeToBit(min(front_latitude, back_latitude), frame);
-        float bit_end = latitudeToBit(max(front_latitude, back_latitude), frame);
-
-        uint4 range = latitudeRangeMask(bit_start, bit_end);
-        uint4 newly_occluded = range & ~occluded;
-        if (any(newly_occluded != 0u)) {
-            [unroll]
-            for (int band = 0; band < 4; ++band) {
-                float fraction = float(countbits(newly_occluded[band])) / 32.0;
-                band_radiance[band] += sample_radiance * fraction;
-            }
-            occluded |= range;
-            if (all(occluded == 0xFFFFFFFFu)) {
-                break;
-            }
+        bool fully_occluded = full_resolution
+            ? accumulateFullResSample(
+                sample_position,
+                screen_size,
+                probe_view,
+                view_axis,
+                frame,
+                occluded,
+                band_radiance
+            )
+            : accumulateHalfResSample(
+                sample_position,
+                screen_size,
+                sample_lod,
+                probe_view,
+                frame,
+                occluded,
+                band_radiance
+            );
+        if (fully_occluded) {
+            break;
         }
     }
 
-    // The ray flies along the longitude centre, so its own hits weigh in at offset 0.
-    float azimuth_sum = 0.0;
-    float azimuth_weight = dot(
-        band_radiance[0] + band_radiance[1] + band_radiance[2] + band_radiance[3],
-        luminance_weights
+    finishCascadeTrace(
+        probe,
+        longitude,
+        probe_z,
+        radiance_texel,
+        mask_texel,
+        occluded,
+        band_radiance,
+        push
     );
-    uint4 mask = (push.is_top_cascade != 0u)
-        ? injectSkyRadiance(occluded, frame, band_radiance)
-        : mergeParentCascade(
-            probe,
-            longitude,
-            probe_z,
-            frame,
-            occluded,
-            band_radiance,
-            azimuth_sum,
-            azimuth_weight,
-            push
-        );
-    float azimuth_offset = azimuthOffsetOf(azimuth_sum, azimuth_weight);
-
-    [unroll]
-    for (int band = 0; band < 4; ++band) {
-        float alpha = (band == azimuth_band) ? azimuth_offset : probe_z;
-        target_storage[radiance_texel + int2(band, 0)] = float4(band_radiance[band], alpha);
-    }
-    mask_storage[mask_texel] = mask;
 }
 
 // Closest depth the downsampled depth stores, in meters: keeps `1 / depth` finite in fp16.
@@ -1155,6 +1415,62 @@ void downsampleSceneMain(uint3 thread_id : SV_DispatchThreadID) {
     }
     target_rgb_storage[texel] = downsampleRadianceTexel(texel);
     downsampled_depth_storage[texel] = downsampleDepthTexel(texel);
+}
+
+// Reduces mip `m-1` of `downsampled_radiance` and `downsampled_depth` by 2x2 into mip `m`.
+// Plain box averaging preserves planar inverse depth without letting bright border texels pull
+// adjacent floor samples up to occlude the emitter's core.
+void downsampleMipCore(
+    uint2 texel,
+    out float3 out_radiance,
+    out float2 out_depth
+) {
+    int2 base = int2(texel) * 2;
+    float3 r00 = downsampled_radiance_texture.Load(int3(base + int2(0, 0), 0)).rgb;
+    float3 r10 = downsampled_radiance_texture.Load(int3(base + int2(1, 0), 0)).rgb;
+    float3 r01 = downsampled_radiance_texture.Load(int3(base + int2(0, 1), 0)).rgb;
+    float3 r11 = downsampled_radiance_texture.Load(int3(base + int2(1, 1), 0)).rgb;
+    out_radiance = 0.25 * (r00 + r10 + r01 + r11);
+
+    float2 d00 = downsampled_depth_texture.Load(int3(base + int2(0, 0), 0)).xy;
+    float2 d10 = downsampled_depth_texture.Load(int3(base + int2(1, 0), 0)).xy;
+    float2 d01 = downsampled_depth_texture.Load(int3(base + int2(0, 1), 0)).xy;
+    float2 d11 = downsampled_depth_texture.Load(int3(base + int2(1, 1), 0)).xy;
+    out_depth = 0.25 * (d00 + d10 + d01 + d11);
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void downsampleMipMain(
+    uint3 thread_id : SV_DispatchThreadID,
+    uniform DownsampleMipPushConstants push
+) {
+    uint2 texel = thread_id.xy;
+    if (texel.x >= push.target_extent.x || texel.y >= push.target_extent.y) {
+        return;
+    }
+    float3 out_radiance;
+    float2 out_depth;
+    downsampleMipCore(texel, out_radiance, out_depth);
+    target_rgb_storage[texel] = out_radiance;
+    downsampled_depth_storage[texel] = out_depth;
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void downsampleMipWideMain(
+    uint3 thread_id : SV_DispatchThreadID,
+    uniform DownsampleMipPushConstants push
+) {
+    uint2 texel = thread_id.xy;
+    if (texel.x >= push.target_extent.x || texel.y >= push.target_extent.y) {
+        return;
+    }
+    float3 out_radiance;
+    float2 out_depth;
+    downsampleMipCore(texel, out_radiance, out_depth);
+    target_storage[texel] = float4(out_radiance, 1.0);
+    downsampled_depth_storage_wide[texel] = float4(out_depth, 0.0, 0.0);
 }
 
 // `downsampleSceneMain` fallback for devices without `r11g11b10f` or `rg16f` storage images.
@@ -1222,10 +1538,26 @@ void projectProbeMain(uint3 thread_id : SV_DispatchThreadID) {
     float occluded_above = 0.0;
     float occluded_below = 0.0;
 
+    bool sky_active = hasSkyAmbient();
     for (uint longitude = 0u; longitude < longitude_count; ++longitude) {
         int row = first_row + int(longitude);
-        // The mask bits and band edges were recorded in the centre slice; the light is placed at
-        // the same elevation above the horizon in the slice of its actual azimuth.
+        float4 band0_texel = source_cascade_texture.Load(int3(int(probe.x) * 4 + 0, row, 0));
+        float4 band1_texel = source_cascade_texture.Load(int3(int(probe.x) * 4 + 1, row, 0));
+        float4 band2_texel = source_cascade_texture.Load(int3(int(probe.x) * 4 + 2, row, 0));
+        float4 band3_texel = source_cascade_texture.Load(int3(int(probe.x) * 4 + 3, row, 0));
+        float3 band_radiances[4] = {
+            band0_texel.rgb,
+            band1_texel.rgb,
+            band2_texel.rgb,
+            band3_texel.rgb,
+        };
+        float2 sky_high = unpackSkyVisibilityPair(band2_texel.a);
+        float2 sky_low = unpackSkyVisibilityPair(band3_texel.a);
+        float band_sky_vis[4] = { sky_high.x, sky_high.y, sky_low.x, sky_low.y };
+
+        // The mask bits and band edges were recorded in the centre slice; geometry light is placed
+        // at the same elevation above the horizon in the slice of its actual azimuth, while smooth
+        // sky stays centered in the slice.
         SliceFrame frame = makeSliceFrame(
             probe_view,
             probe_uv,
@@ -1233,8 +1565,7 @@ void projectProbeMain(uint3 thread_id : SV_DispatchThreadID) {
             view_axis,
             longitudeDirection(longitude, longitude_count)
         );
-        float azimuth_offset =
-            source_cascade_texture.Load(int3(int(probe.x) * 4 + azimuth_band, row, 0)).a;
+        float azimuth_offset = band1_texel.a;
         SliceFrame light_frame = makeSliceFrame(
             probe_view,
             probe_uv,
@@ -1249,37 +1580,62 @@ void projectProbeMain(uint3 thread_id : SV_DispatchThreadID) {
 
         [unroll]
         for (int band = 0; band < 4; ++band) {
-            float3 band_radiance =
-                source_cascade_texture.Load(int3(int(probe.x) * 4 + band, row, 0)).rgb;
-            float band_hit = float(countbits(mask[band])) / 32.0;
+            float3 band_radiance = band_radiances[band];
+            float band_hit = float(countbits(mask[band])) * (1.0 / 32.0);
+            float band_free = 1.0 - band_hit;
+            float sky_vis = sky_active ? band_sky_vis[band] : 0.0;
+            float free_sky_share = min(sky_vis, band_free);
+            float uniform_sky_share = max(sky_vis - band_free, 0.0);
             float band_start = frame.edges[band];
             float band_size = frame.edges[band + 1] - band_start;
             [unroll]
             for (int sub = 0; sub < 4; ++sub) {
-                float sub_hit = float(countbits(mask[band] & (0xFFu << uint(8 * sub)))) / 8.0;
+                float sub_hit = float(countbits(mask[band] & (0xFFu << uint(8 * sub)))) *
+                    (1.0 / 8.0);
+                float sub_free = 1.0 - sub_hit;
                 float latitude_low = band_start + band_size * (float(sub) * 0.25);
                 float latitude_high = latitude_low + band_size * 0.25;
-                float latitude_mid = clamp(
-                    0.5 * (latitude_low + latitude_high) + horizon_shift,
-                    0.0,
-                    pi
-                );
-                float3 direction_view =
-                    cos(latitude_mid) * light_frame.view_axis +
-                    sin(latitude_mid) * light_frame.tangent;
-                float3 direction_world =
-                    mul(gi.inverse_view_matrix, float4(direction_view, 0.0)).xyz;
-                float3 incoming = (1.0 - sub_hit) * skyRadiance(direction_world);
-                if (band_hit > 0.0) {
-                    incoming += band_radiance * (sub_hit / band_hit);
-                }
                 float solid_angle =
                     longitude_width * (cos(latitude_low) - cos(latitude_high));
-                float basis[9];
-                evaluateShBasis(direction_world, basis);
-                [unroll]
-                for (int index = 0; index < 9; ++index) {
-                    coefficients[index] += incoming * (basis[index] * solid_angle);
+
+                if (band_hit > 0.0 && sub_hit > 0.0) {
+                    float latitude_mid = clamp(
+                        0.5 * (latitude_low + latitude_high) + horizon_shift,
+                        0.0,
+                        pi
+                    );
+                    float3 direction_view =
+                        cos(latitude_mid) * light_frame.view_axis +
+                        sin(latitude_mid) * light_frame.tangent;
+                    float3 direction_world =
+                        mul(gi.inverse_view_matrix, float4(direction_view, 0.0)).xyz;
+                    float3 geo_incoming = band_radiance * (sub_hit / band_hit);
+                    float basis[9];
+                    evaluateShBasis(direction_world, basis);
+                    [unroll]
+                    for (int index = 0; index < 9; ++index) {
+                        coefficients[index] += geo_incoming * (basis[index] * solid_angle);
+                    }
+                }
+                if (sky_vis > 0.0) {
+                    float sub_sky = uniform_sky_share +
+                        ((band_free > 0.0) ? (free_sky_share * (sub_free / band_free)) : 0.0);
+                    if (sub_sky > 0.0) {
+                        float sky_latitude = 0.5 * (latitude_low + latitude_high);
+                        float3 sky_view =
+                            cos(sky_latitude) * frame.view_axis +
+                            sin(sky_latitude) * frame.tangent;
+                        float3 sky_world =
+                            mul(gi.inverse_view_matrix, float4(sky_view, 0.0)).xyz;
+                        float3 sky_incoming = sub_sky * skyRadiance(sky_world);
+                        float sky_basis[9];
+                        evaluateShBasis(sky_world, sky_basis);
+                        [unroll]
+                        for (int index = 0; index < 9; ++index) {
+                            coefficients[index] +=
+                                sky_incoming * (sky_basis[index] * solid_angle);
+                        }
+                    }
                 }
             }
         }

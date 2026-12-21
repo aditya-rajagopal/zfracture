@@ -845,11 +845,10 @@ pub const PostProcess3D = struct {
 /// Cascade 0 probe spacing for screen-plane radiance cascades GI. Changing the resolved pixel
 /// spacing at runtime lazily recreates the cascade atlas.
 pub const GIProbeSpacing = enum {
-    /// `4 px` at every resolution. The ray-march cost scales with pixel count, not spacing
-    /// (cascade `N` has `~WH / (s * 2^N)` rays of `~s` steps each), so finer probes cost little
-    /// (~0.3 ms over 8 px at 1280x720) and shrink the probe-sized blobs a moving emitter makes
-    /// pop. `16 px` only coarsens the probe grid. High-DPI screens take longer steps instead
-    /// (see `GI3D.march_step_pixels_max`).
+    /// `8 px` at every resolution. Compared to `4 px`, it quarters the probe count so each cascade
+    /// can carry 2x directions and a 2x longer Cascade 0 interval (`L0 = 16 px`, 7 cascades at
+    /// 720p/1080p) at the exact same ray count and angular ray gap (`12.6 px`), improving pillar
+    /// shadows without increasing moving-emitter noise.
     auto,
     fine_4px,
     medium_8px,
@@ -866,7 +865,7 @@ pub const GIProbeSpacing = enum {
 
     pub fn resolvePixels(self: GIProbeSpacing) u32 {
         return switch (self) {
-            .auto => 4,
+            .auto => 8,
             .fine_4px => 4,
             .medium_8px => 8,
             .coarse_16px => 16,
@@ -899,31 +898,24 @@ pub const GI3D = struct {
     /// when marking occluded latitudes (visibility-bitmask thickness).
     occluder_thickness_meters: f32 = 0.75,
     /// Cascade 0 interval length as a multiple of the probe spacing, in `[0.25, 8]`; every
-    /// cascade's interval scales with it. A quality trade-off. Larger values meet the radiance
-    /// cascades penumbra criterion better: each cascade's probes sit closer together relative to
-    /// where its rays start, so the merge stops leaking light around occluders into their shadows.
-    /// But the screen-space gap between neighbouring rays, `4 * pi * scale` pixels, grows with it,
-    /// so small moving emitters pop more. Measured at 1280x720: 1 casts almost no shadow behind a
-    /// pillar beside an emitter; 2 a partial one (+0.7 ms); 4 nearly the single-ray reference's
-    /// (+1.7 ms, ~17% more popping).
-    cascade_zero_distance_scale: f32 = 1.0,
+    /// cascade's interval scales with it. Larger values satisfy the radiance cascades penumbra
+    /// criterion so obstacles cast cleaner shadows across fewer cascades, while keeping
+    /// `scale <= direction_multiplier` preserves a tight angular ray gap (`4 * pi * scale /
+    /// direction_multiplier`, `12.6 px` at default `2.0 / 2x`) so moving lights stay smooth.
+    cascade_zero_distance_scale: f32 = 2.0,
     /// Multiplies every cascade's ray directions (longitudes), a power of two in
-    /// `[1, direction_multiplier_max]`. A quality setting for stronger GPUs: GI trace cost and
-    /// cascade atlas memory grow about in proportion. Raise it together with
-    /// `cascade_zero_distance_scale` to keep the gap between rays, and so the popping of small
-    /// moving emitters, from growing: at 1280x720, scale 2 with 2x directions cast a partial
-    /// pillar shadow with less popping than 1 / 1x, for +2.6 ms; 4 / 4x a clear one for +10.7 ms.
-    /// Atlases are a little over `render height * multiplier` tall, so tall renders cap it (with
-    /// 4 px probes 4x fits up to 3584 px, 8x up to 1536 px); a request that does not fit is
-    /// refused with `GIRejectionReason.exceeds_size_limit`.
-    direction_multiplier: u32 = 1,
-    /// Longest ray-march step in pixels, a power of two in `[1, 16]`. Cascade `N` steps
-    /// `min(2^(N + d), march_step_pixels_max)` pixels, where `d` is 1 for `N >= 1` above 1600p
-    /// (high DPI) and 0 otherwise. 1 px steps sample full-resolution depth and radiance; longer
-    /// steps sample the half-resolution downsampled images. Shorter steps undersample less: against
-    /// a full-resolution reference, 4 px halves the GI error of 16 px and cuts the frame-to-frame
-    /// popping of small moving emitters by ~30%, for ~12% more GPU frame time at 1280x720; 1 px
-    /// everywhere is that reference (~1.8x the frame time).
+    /// `[1, direction_multiplier_max]`. Raise alongside `cascade_zero_distance_scale` to keep the
+    /// angular ray gap tight and small moving emitters smooth. Defaults to `2` with `8 px` probes
+    /// (`16` Cascade 0 longitudes, matching the ray count of `4 px` at `1x`). Atlases are a little
+    /// over `render height * multiplier` tall; requests exceeding device limits are refused with
+    /// `GIRejectionReason.exceeds_size_limit`.
+    direction_multiplier: u32 = 2,
+    /// Ray-march quality control, a power of two in `[1, 16]`. `1` marches full-resolution depth
+    /// and radiance pixel by pixel across every cascade (reference mode). Larger values use
+    /// distance-growing steps in Cascade 0 (1 px full-res over `[1, 4]`, then half-res capped at
+    /// `min(value, 8)` px) and set the per-cascade step budget on upper cascades (`32` steps at
+    /// `2`, `16` at `4`, `8` at `8`/`16`), stretching upper steps past `march_step_pixels_max`
+    /// when intervals are wide (e.g. `8..64 px` at `4`).
     march_step_pixels_max: u32 = 4,
     /// How strongly bright pixels pull the half-resolution depth towards their own depth
     /// (`weight = 1 + emitter_depth_weight * luminance`). Off by default: in the fox garden it
@@ -1994,8 +1986,8 @@ test "measureText fits whole cells and counts spaces and explicit empty lines" {
     }
 }
 
-test "GIProbeSpacing.resolvePixels keeps auto at 4 px and honors explicit overrides" {
-    try std.testing.expectEqual(@as(u32, 4), GIProbeSpacing.auto.resolvePixels());
+test "GIProbeSpacing.resolvePixels keeps auto at 8 px and honors explicit overrides" {
+    try std.testing.expectEqual(@as(u32, 8), GIProbeSpacing.auto.resolvePixels());
     try std.testing.expectEqual(@as(u32, 4), GIProbeSpacing.fine_4px.resolvePixels());
     try std.testing.expectEqual(@as(u32, 8), GIProbeSpacing.medium_8px.resolvePixels());
     try std.testing.expectEqual(@as(u32, 16), GIProbeSpacing.coarse_16px.resolvePixels());
