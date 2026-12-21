@@ -133,6 +133,13 @@ const MeshRange = struct {
     bounds: LocalBounds = .{},
 };
 
+/// Buffer space a static mesh slot owns, which can exceed its live `MeshRange` after
+/// `replaceMesh` shrinks it; kept apart from `MeshRange` so per-draw culling stays compact.
+const MeshReservation = struct {
+    vertex_count: u32,
+    index_count: u32,
+};
+
 const SkinnedMeshRange = struct {
     first_index: u32,
     index_count: u32,
@@ -850,6 +857,8 @@ skinned_index_buffer: DeviceBuffer,
 frame_buffers: [frames_in_flight_max]FrameBuffers,
 
 meshes: []MeshRange,
+/// Parallel to `meshes`; valid for the first `mesh_count` slots.
+mesh_reservations: []MeshReservation,
 mesh_count: u32,
 vertex_capacity: u32,
 vertex_count: u32,
@@ -1079,6 +1088,9 @@ pub fn init(
     const meshes = try gpa.alloc(MeshRange, @as(usize, config.mesh_capacity));
     errdefer gpa.free(meshes);
 
+    const mesh_reservations = try gpa.alloc(MeshReservation, @as(usize, config.mesh_capacity));
+    errdefer gpa.free(mesh_reservations);
+
     const skinned_meshes = try gpa.alloc(
         SkinnedMeshRange,
         @as(usize, config.skinned_mesh_capacity),
@@ -1244,6 +1256,7 @@ pub fn init(
         .skinned_index_buffer = skinned_index_buffer,
         .frame_buffers = frame_buffers,
         .meshes = meshes,
+        .mesh_reservations = mesh_reservations,
         .mesh_count = 0,
         .vertex_capacity = config.vertex_capacity,
         .vertex_count = 0,
@@ -1333,6 +1346,7 @@ pub fn deinit(self: *Self, gpa: std.mem.Allocator, device: *const Device) void {
     gpa.free(self.model_primitive_counts);
     gpa.free(self.models);
     gpa.free(self.skinned_meshes);
+    gpa.free(self.mesh_reservations);
     gpa.free(self.meshes);
 
     var frame_index: u32 = frames_in_flight_max;
@@ -1433,18 +1447,138 @@ pub fn createMesh(
     assert(self.index_count <= self.index_capacity);
 
     if (self.mesh_count >= self.meshes.len) return error.MeshTableFull;
-    if (vertices.len > self.vertex_capacity - self.vertex_count) {
-        return error.VertexBufferCapacityExceeded;
-    }
-    if (indices.len > self.index_capacity - self.index_count) {
-        return error.IndexBufferCapacityExceeded;
-    }
+    try self.checkMeshAppendCapacity(vertices.len, indices.len);
+    try validateMeshIndices(vertices.len, indices);
 
     const vertex_count: u32 = @intCast(vertices.len);
     const index_count: u32 = @intCast(indices.len);
+    try self.uploadMeshRange(device, transfer, vertices, indices, .{
+        .vertex_offset = self.vertex_count,
+        .first_index = self.index_count,
+    });
+
+    const mesh_index = self.mesh_count;
+    self.meshes[@as(usize, mesh_index)] = .{
+        .first_index = self.index_count,
+        .index_count = index_count,
+        .vertex_offset = @intCast(self.vertex_count),
+        .bounds = computeMeshLocalBounds(vertices),
+    };
+    self.mesh_reservations[@as(usize, mesh_index)] = .{
+        .vertex_count = vertex_count,
+        .index_count = index_count,
+    };
+    self.vertex_count += vertex_count;
+    self.index_count += index_count;
+    self.mesh_count += 1;
+
+    return @fromBackingInt(mesh_index);
+}
+
+/// Replaces the geometry behind `handle` and keeps the handle valid for everything holding it.
+/// Built for debug hot reload of level geometry, so it trades speed for simplicity: it waits for
+/// the device to go idle so no in-flight frame reads a range being overwritten. Geometry that
+/// fits the slot's reservation is written in place; larger geometry is appended and the old range
+/// is abandoned, because the mega-buffers never compact. On error the slot keeps its previous
+/// range, though an in-place upload that failed after submission may have left it partly written.
+pub fn replaceMesh(
+    self: *Self,
+    device: *const Device,
+    transfer: *TransferContext,
+    handle: MeshHandle,
+    vertices: []const Vertex3D,
+    indices: []const u32,
+) !void {
+    assert(vertices.len > 0);
+    assert(indices.len > 0);
+    assert(indices.len % 3 == 0);
+
+    const mesh_index: u32 = @backingInt(handle);
+    if (mesh_index >= self.mesh_count) return error.InvalidMeshHandle;
+    try validateMeshIndices(vertices.len, indices);
+
+    const slot = @as(usize, mesh_index);
+    const range = self.meshes[slot];
+    const reservation = self.mesh_reservations[slot];
+    assert(range.index_count <= reservation.index_count);
+    assert(range.vertex_offset >= 0);
+
+    const fits_in_place = vertices.len <= reservation.vertex_count and
+        indices.len <= reservation.index_count;
+    if (!fits_in_place) try self.checkMeshAppendCapacity(vertices.len, indices.len);
+
+    try device.vk_device.deviceWaitIdle(device.logical_device);
+
+    const vertex_count: u32 = @intCast(vertices.len);
+    const index_count: u32 = @intCast(indices.len);
+    if (fits_in_place) {
+        try self.uploadMeshRange(device, transfer, vertices, indices, .{
+            .vertex_offset = @intCast(range.vertex_offset),
+            .first_index = range.first_index,
+        });
+        self.meshes[slot] = .{
+            .first_index = range.first_index,
+            .index_count = index_count,
+            .vertex_offset = range.vertex_offset,
+            .bounds = computeMeshLocalBounds(vertices),
+        };
+    } else {
+        try self.uploadMeshRange(device, transfer, vertices, indices, .{
+            .vertex_offset = self.vertex_count,
+            .first_index = self.index_count,
+        });
+        self.meshes[slot] = .{
+            .first_index = self.index_count,
+            .index_count = index_count,
+            .vertex_offset = @intCast(self.vertex_count),
+            .bounds = computeMeshLocalBounds(vertices),
+        };
+        self.mesh_reservations[slot] = .{
+            .vertex_count = vertex_count,
+            .index_count = index_count,
+        };
+        self.vertex_count += vertex_count;
+        self.index_count += index_count;
+    }
+    assert(self.meshes[slot].index_count <= self.mesh_reservations[slot].index_count);
+}
+
+fn checkMeshAppendCapacity(self: *const Self, vertex_count: usize, index_count: usize) !void {
+    assert(self.vertex_count <= self.vertex_capacity);
+    assert(self.index_count <= self.index_capacity);
+    if (vertex_count > self.vertex_capacity - self.vertex_count) {
+        return error.VertexBufferCapacityExceeded;
+    }
+    if (index_count > self.index_capacity - self.index_count) {
+        return error.IndexBufferCapacityExceeded;
+    }
+}
+
+fn validateMeshIndices(vertex_count: usize, indices: []const u32) !void {
+    assert(vertex_count > 0);
+    assert(vertex_count <= std.math.maxInt(u32));
     for (indices) |index| {
         if (index >= vertex_count) return error.MeshIndexOutOfBounds;
     }
+}
+
+const MeshUploadTarget = struct {
+    vertex_offset: u32,
+    first_index: u32,
+};
+
+/// Copies `vertices` and `indices` into the static mega-buffers at `target` through one staged
+/// transfer and waits for it; the caller owns the mesh table and reservation bookkeeping.
+fn uploadMeshRange(
+    self: *Self,
+    device: *const Device,
+    transfer: *TransferContext,
+    vertices: []const Vertex3D,
+    indices: []const u32,
+    target: MeshUploadTarget,
+) !void {
+    assert(target.vertex_offset + vertices.len <= self.vertex_capacity);
+    assert(target.first_index + indices.len <= self.index_capacity);
 
     const vertex_bytes = std.mem.sliceAsBytes(vertices);
     const index_bytes = std.mem.sliceAsBytes(indices);
@@ -1466,9 +1600,9 @@ pub fn createMesh(
     @memcpy(staging.mappedBytes(staging_index_offset, index_size_bytes), index_bytes);
 
     const target_vertex_offset_bytes: vk.DeviceSize =
-        @as(vk.DeviceSize, self.vertex_count) * @sizeOf(Vertex3D);
+        @as(vk.DeviceSize, target.vertex_offset) * @sizeOf(Vertex3D);
     const target_index_offset_bytes: vk.DeviceSize =
-        @as(vk.DeviceSize, self.index_count) * @sizeOf(u32);
+        @as(vk.DeviceSize, target.first_index) * @sizeOf(u32);
 
     const command_buffer = try transfer.begin(device);
     errdefer transfer.cancel();
@@ -1516,19 +1650,6 @@ pub fn createMesh(
     });
 
     try transfer.submitAndWait(device);
-
-    const mesh_index = self.mesh_count;
-    self.meshes[@as(usize, mesh_index)] = .{
-        .first_index = self.index_count,
-        .index_count = index_count,
-        .vertex_offset = @intCast(self.vertex_count),
-        .bounds = computeMeshLocalBounds(vertices),
-    };
-    self.vertex_count += vertex_count;
-    self.index_count += index_count;
-    self.mesh_count += 1;
-
-    return @fromBackingInt(mesh_index);
 }
 
 /// Uploads skinned mesh geometry incrementally into the preallocated `DEVICE_LOCAL` skinned

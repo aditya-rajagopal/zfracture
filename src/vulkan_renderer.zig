@@ -56,8 +56,6 @@ swapchain_needs_recreate: bool,
 last_frame_stats: Renderer.DrawStats,
 last_frame_stats_3d: Renderer.DrawStats3D,
 
-pub const supports_3d: bool = true;
-
 pub const Config = struct {
     common: Renderer.CommonConfig = .{},
     platform: *Platform,
@@ -510,6 +508,18 @@ pub fn createMesh(
 ) !Renderer.MeshHandle {
     const scene = self.requireScene3D();
     return scene.createMesh(&self.device, &self.transfer, vertices, indices);
+}
+
+/// Debug hot-reload path: swaps the geometry behind `mesh` and keeps the handle valid.
+/// Stalls until the GPU is idle; never call it per frame.
+pub fn replaceMesh(
+    self: *Self,
+    mesh: Renderer.MeshHandle,
+    vertices: []const Renderer.Vertex3D,
+    indices: []const u32,
+) !void {
+    const scene = self.requireScene3D();
+    return scene.replaceMesh(&self.device, &self.transfer, mesh, vertices, indices);
 }
 
 pub fn createSkinnedMesh(

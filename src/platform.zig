@@ -158,9 +158,16 @@ pub fn setCursorHidden(self: *Platform, hidden: bool) void {
     self.native.setCursorHidden(hidden);
 }
 
+/// The toggle can be refused by the OS (e.g. no screen during a display change); read the
+/// resulting state back with `isFullscreen` instead of assuming it flipped.
 pub fn toggleFullscreen(self: *Platform) void {
     self.assertWindow();
     self.native.toggleFullscreen();
+}
+
+pub fn isFullscreen(self: *const Platform) bool {
+    self.assertWindow();
+    return self.native.isFullscreen();
 }
 
 fn assertWindow(self: *const Platform) void {

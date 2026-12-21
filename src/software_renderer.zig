@@ -149,8 +149,6 @@ const PreparedCommandBuffer = struct {
     }
 };
 
-pub const supports_3d: bool = false;
-
 pub const Config = struct {
     common: Renderer.CommonConfig = .{},
     /// A windowed renderer borrows the live platform and sizes its buffer to the drawable.

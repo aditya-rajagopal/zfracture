@@ -268,6 +268,10 @@ pub const State = struct {
         self.bitmap_context = null;
     }
 
+    pub fn isFullscreen(self: *const Self) bool {
+        return self.fullscreen;
+    }
+
     pub fn toggleFullscreen(self: *Self) void {
         if (!self.fullscreen) {
             const screen = self.window.msgSend(Object, "screen", .{});

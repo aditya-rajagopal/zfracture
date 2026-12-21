@@ -297,6 +297,14 @@ pub const State = struct {
         _ = win32.ShowWindow(self.window, @bitCast(show_window_command_flags));
     }
 
+    /// Fullscreen is the borderless style `toggleFullscreen` applies, so the window style is the
+    /// single source of truth.
+    pub fn isFullscreen(self: *const Self) bool {
+        const window_style = win32.GetWindowLongA(self.window, win32.GWL_STYLE);
+        const WS_OVERLAPPEDWINDOW = @as(i32, @bitCast(win32.WS_OVERLAPPEDWINDOW));
+        return (window_style & WS_OVERLAPPEDWINDOW) == 0;
+    }
+
     pub fn toggleFullscreen(self: *Self) void {
         const window_style = win32.GetWindowLongA(self.window, win32.GWL_STYLE);
         const WS_OVERLAPPEDWINDOW = @as(i32, @bitCast(win32.WS_OVERLAPPEDWINDOW));
