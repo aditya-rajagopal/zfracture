@@ -2612,7 +2612,7 @@ pub fn recordMeshPass(
     }
 
     const light_frustum: ShadowMap.LightFrustum = if (effective_shadow.enabled)
-        ShadowMap.computeLightFrustum(lighting.to_light, effective_shadow)
+        ShadowMap.computeLightFrustum(view, lighting.to_light, effective_shadow)
     else
         .{ .view_projection = Mat4.identity, .texel_world_size = 0.0 };
     const shadow_resolution_float: f32 = if (effective_shadow.enabled)
@@ -2686,7 +2686,7 @@ pub fn recordMeshPass(
     const camera_frustum = Frustum.fromViewProjection(view.view_projection, true);
     const shadow_frustum: ?Frustum = if (effective_shadow.enabled)
         // Skip the light near plane when depth clamping is active so tall casters closer to the
-        // sun than `half_depth_meters` keep casting shadows into the box.
+        // sun than `caster_depth_padding_meters` keep casting shadows into the box.
         Frustum.fromViewProjection(
             light_frustum.view_projection,
             !device.selected_device.supports_depth_clamp,

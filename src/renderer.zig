@@ -727,19 +727,32 @@ pub const ShadowBias = struct {
     pub const default: ShadowBias = .{};
 };
 
-/// Directional orthographic shadow map settings. `center` is snapped to shadow texels in light
-/// space to avoid edge swimming when moving.
+/// Directional orthographic shadow map settings. The light frustum fits tightly around the active
+/// camera frustum clipped to `[receiver_height_meters_min, receiver_height_meters_max]` and
+/// `distance_meters_max`, aligned to the screen's horizontal axis and snapped to integer
+/// light-space texels so panning does not cause shadow-edge swimming.
 pub const Shadow3D = struct {
     enabled: bool = true,
     resolution: ShadowResolution = .medium_2048,
     filter: ShadowFilter = .tent_5x5,
-    center: Vec3 = Vec3.zero,
-    /// Half-width and half-height of the orthographic shadow box in meters.
-    half_extent_meters: f32 = 12.0,
-    /// Half-depth along the light axis (`clip_near = -half_depth`, `clip_far = +half_depth`).
-    half_depth_meters: f32 = 30.0,
-    /// Outer fraction `[0.0, 0.5]` of the shadow box over which shadows fade to lit.
-    edge_fade_fraction: f32 = 0.10,
+    /// Lowest world-space Y height of visible shadow receivers, in meters. Hard receiver bound:
+    /// visible surfaces below this height can project outside the fitted box and drop abruptly to
+    /// unshadowed (especially with `edge_fade_fraction == 0.0`), so set per room/zone to cover the
+    /// deepest visible floor or pit.
+    receiver_height_meters_min: f32 = -1.0,
+    /// Highest world-space Y height of visible shadow receivers, in meters. Hard receiver bound:
+    /// visible surfaces above this height (raised floors, tall walls, flying actors) can project
+    /// outside the fitted box and lose shadows abruptly, so size per room/zone accordingly.
+    receiver_height_meters_max: f32 = 4.0,
+    /// Maximum camera view-space depth included in the fitted shadow box, in meters. Caps
+    /// low-pitch or horizontal views from stretching the shadow frustum out to `clip_far`.
+    distance_meters_max: f32 = 55.0,
+    /// Extra light-space depth extended toward the sun past the visible slab so off-screen
+    /// casters between the sun and the screen still cast shadows without hardware depth clamping.
+    caster_depth_padding_meters: f32 = 25.0,
+    /// Outer fraction `[0.0, 0.5]` of the shadow box over which shadows fade to lit. Defaults to
+    /// `0.0` because the fitted box already extends past the visible screen edges.
+    edge_fade_fraction: f32 = 0.0,
     bias: ShadowBias = .default,
 
     pub fn fromQuality(quality: ShadowQuality) Shadow3D {
@@ -956,11 +969,13 @@ pub const Environment3D = struct {
         assertVec3Finite(lighting.light_color);
         assertVec3Finite(lighting.sky_ambient);
         assertVec3Finite(lighting.ground_ambient);
-        assertVec3Finite(shadow.center);
-        assert(std.math.isFinite(shadow.half_extent_meters));
-        assert(shadow.half_extent_meters > 0.0);
-        assert(std.math.isFinite(shadow.half_depth_meters));
-        assert(shadow.half_depth_meters > 0.0);
+        assert(std.math.isFinite(shadow.receiver_height_meters_min));
+        assert(std.math.isFinite(shadow.receiver_height_meters_max));
+        assert(shadow.receiver_height_meters_max > shadow.receiver_height_meters_min);
+        assert(std.math.isFinite(shadow.distance_meters_max));
+        assert(shadow.distance_meters_max > 0.0);
+        assert(std.math.isFinite(shadow.caster_depth_padding_meters));
+        assert(shadow.caster_depth_padding_meters >= 0.0);
         assert(shadow.edge_fade_fraction >= 0.0);
         assert(shadow.edge_fade_fraction <= 0.5);
         assert(std.math.isFinite(shadow.bias.normal_texels));

@@ -3080,6 +3080,7 @@ const FrameSync = struct {
 
 test {
     _ = resources;
+    _ = ShadowMap;
     _ = Scene3D;
     _ = RadianceCascades;
 }

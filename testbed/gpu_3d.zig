@@ -611,9 +611,8 @@ pub fn main(init: std.process.Init) !void {
             },
         };
         var shadow = Shadow3D.fromQuality(shadow_quality);
-        shadow.center = Vec3.init(scene_camera.target.x, 0.0, scene_camera.target.z);
-        shadow.half_extent_meters = 18.0;
-        shadow.half_depth_meters = 35.0;
+        shadow.receiver_height_meters_min = -0.25;
+        shadow.receiver_height_meters_max = 3.5;
 
         const gi: GI3D = .{
             .enabled = gi_enabled,

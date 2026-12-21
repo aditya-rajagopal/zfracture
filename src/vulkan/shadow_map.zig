@@ -8,11 +8,14 @@ const Vertex3D = Renderer.Vertex3D;
 const SkinnedVertex3D = Renderer.SkinnedVertex3D;
 const ShadowResolution = Renderer.ShadowResolution;
 const Shadow3D = Renderer.Shadow3D;
+const View3D = Renderer.View3D;
 const math = @import("../math.zig");
 const Vec3 = math.Vec3;
 const Quaternion = math.Quaternion;
 const Mat4 = math.Mat4;
-const OrthographicCamera = @import("../camera.zig").OrthographicCamera;
+const camera = @import("../camera.zig");
+const OrthographicCamera = camera.OrthographicCamera;
+const PerspectiveCamera = camera.PerspectiveCamera;
 
 const Device = @import("device.zig");
 const resources = @import("resources.zig");
@@ -461,42 +464,374 @@ pub fn ensureResolution(
     self.depth_image.logSummary("3D directional shadow map");
 }
 
-/// Builds an orthographic light view-projection matrix with `shadow.center` snapped to integer
-/// shadow texels so moving the focus point does not cause edge swimming.
-pub fn computeLightFrustum(to_light: Vec3, shadow: Shadow3D) LightFrustum {
-    const unit_to_light = to_light.normalize();
-    const sun_up = if (@abs(unit_to_light.y) > 0.99) Vec3.unit_z else Vec3.unit_y;
-    const light_rotation = Quaternion.lookAt(Vec3.zero, unit_to_light.negate(), sun_up);
-    const right = light_rotation.rotateVector(Vec3.unit_x);
-    const up = light_rotation.rotateVector(Vec3.unit_y);
-    const back = light_rotation.rotateVector(Vec3.unit_z);
+const LightBasis = struct {
+    right: Vec3,
+    up: Vec3,
+    back: Vec3,
+    rotation: Quaternion,
+};
 
-    const resolution_float: f32 = @floatFromInt(shadow.resolution.pixels());
-    assert(resolution_float > 0.0);
-    const texel_world_size = (2.0 * shadow.half_extent_meters) / resolution_float;
-    assert(std.math.isFinite(texel_world_size));
-    assert(texel_world_size > 0.0);
+const LightBoundsF64 = struct {
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+    min_z: f64,
+    max_z: f64,
+};
 
-    const snapped_x = @floor(shadow.center.dot(right) / texel_world_size) * texel_world_size;
-    const snapped_y = @floor(shadow.center.dot(up) / texel_world_size) * texel_world_size;
-    const snapped_center = right.scale(snapped_x)
-        .add(up.scale(snapped_y))
-        .add(back.scale(shadow.center.dot(back)));
+// Keep at least 4 texels past every visible receiver edge so even the widest 7x7 tent filter
+// (+/-3.5 texels) never touches the shadow border inside the viewport.
+const shadow_border_texels: u32 = 4;
+const shadow_extent_meters_min: f64 = 1.0;
+// Quantize fitted XY spans to powers of 2^(1/8) (~9% steps) so smooth zoom, gentle elevation
+// changes, or sub-pixel camera jitter keep a stable snap grid instead of swimming every frame.
+const shadow_span_steps_per_octave: f64 = 8.0;
+const receiver_depth_margin_meters: f64 = 2.0;
+const parallel_axis_length_sq_min: f32 = 1e-4;
+const clip_w_epsilon_f64: f64 = 1e-12;
+const slab_edge_dy_epsilon_f64: f64 = 1e-12;
+const frustum_corner_count: usize = 8;
+const frustum_edge_count: usize = 12;
+const clipped_point_capacity: usize = frustum_corner_count + frustum_edge_count * 2;
 
+/// Builds a tight orthographic light view-projection matrix around the visible portion of `view`
+/// clipped to `[shadow.receiver_height_meters_min, shadow.receiver_height_meters_max]` and
+/// `shadow.distance_meters_max`.
+///
+/// The light X axis aligns with the screen's horizontal axis to avoid diagonal corner waste,
+/// camera-relative unprojection avoids far-from-origin cancellation drift, geometric span steps
+/// keep the grid steady across small zoom or elevation changes, and the light-space origin snaps
+/// to integer texels to eliminate edge swimming while panning.
+pub fn computeLightFrustum(view: View3D, to_light: Vec3, shadow: Shadow3D) LightFrustum {
+    assert(std.math.isFinite(view.clip_near));
+    assert(std.math.isFinite(view.clip_far));
+    assert(view.clip_far > view.clip_near);
+    assert(std.math.isFinite(view.camera_position.x));
+    assert(std.math.isFinite(view.camera_position.y));
+    assert(std.math.isFinite(view.camera_position.z));
+    assert(std.math.isFinite(shadow.receiver_height_meters_min));
+    assert(std.math.isFinite(shadow.receiver_height_meters_max));
+    assert(shadow.receiver_height_meters_max > shadow.receiver_height_meters_min);
+    assert(std.math.isFinite(shadow.distance_meters_max));
+    assert(shadow.distance_meters_max > 0.0);
+    assert(std.math.isFinite(shadow.caster_depth_padding_meters));
+    assert(shadow.caster_depth_padding_meters >= 0.0);
+
+    const basis = buildLightBasis(view.view_matrix, to_light.normalize());
+    const frustum_corners = computeCameraRelativeFrustumCorners(view, shadow.distance_meters_max);
+
+    const camera_y: f64 = @floatCast(view.camera_position.y);
+    const slab_min_y = @as(f64, shadow.receiver_height_meters_min) - camera_y;
+    const slab_max_y = @as(f64, shadow.receiver_height_meters_max) - camera_y;
+    var clipped_points: [clipped_point_capacity][3]f64 = undefined;
+    const clipped_count = clipFrustumToHeightSlab(
+        &frustum_corners,
+        slab_min_y,
+        slab_max_y,
+        &clipped_points,
+    );
+    const active_points: []const [3]f64 = if (clipped_count > 0)
+        clipped_points[0..@as(usize, clipped_count)]
+    else
+        &frustum_corners;
+    const relative_bounds = projectPointsToLightBounds(active_points, basis);
+
+    const raw_width_x = relative_bounds.max_x - relative_bounds.min_x;
+    const raw_height_y = relative_bounds.max_y - relative_bounds.min_y;
+    const span_x = quantizeSpanGeometric(@max(raw_width_x, shadow_extent_meters_min));
+    const span_y = quantizeSpanGeometric(@max(raw_height_y, shadow_extent_meters_min));
+    const pad_min_x = (span_x - raw_width_x) * 0.5;
+    const pad_min_y = (span_y - raw_height_y) * 0.5;
+
+    const resolution_pixels = shadow.resolution.pixels();
+    assert(resolution_pixels > shadow_border_texels * 2 + 1);
+    assert(resolution_pixels % 2 == 0);
+    const resolution_f64: f64 = @floatFromInt(resolution_pixels);
+    // Reserve `shadow_border_texels` on each side plus 1 texel of floor-snap slack so snapping the
+    // light-space origin downward by up to 1 texel never clips the opposite edge of the screen.
+    const usable_texels = resolution_pixels - (shadow_border_texels * 2 + 1);
+    const usable_texels_f64: f64 = @floatFromInt(usable_texels);
+    const texel_size_x = span_x / usable_texels_f64;
+    const texel_size_y = span_y / usable_texels_f64;
+    assert(std.math.isFinite(texel_size_x));
+    assert(std.math.isFinite(texel_size_y));
+    assert(texel_size_x > 0.0);
+    assert(texel_size_y > 0.0);
+
+    const camera_position_f64 = [3]f64{
+        @floatCast(view.camera_position.x),
+        @floatCast(view.camera_position.y),
+        @floatCast(view.camera_position.z),
+    };
+    const camera_light_x = dotPointAxisF64(camera_position_f64, basis.right);
+    const camera_light_y = dotPointAxisF64(camera_position_f64, basis.up);
+    const camera_light_z = dotPointAxisF64(camera_position_f64, basis.back);
+
+    const border_f64: f64 = @floatFromInt(shadow_border_texels);
+    const world_min_x = camera_light_x + (relative_bounds.min_x - pad_min_x);
+    const world_min_y = camera_light_y + (relative_bounds.min_y - pad_min_y);
+    const snapped_min_x = @floor((world_min_x - border_f64 * texel_size_x) / texel_size_x) *
+        texel_size_x;
+    const snapped_min_y = @floor((world_min_y - border_f64 * texel_size_y) / texel_size_y) *
+        texel_size_y;
+
+    const half_width_x = 0.5 * resolution_f64 * texel_size_x;
+    const half_height_y = 0.5 * resolution_f64 * texel_size_y;
+    const snapped_center_x = snapped_min_x + half_width_x;
+    const snapped_center_y = snapped_min_y + half_height_y;
+
+    const world_min_z = camera_light_z + relative_bounds.min_z - receiver_depth_margin_meters;
+    const world_max_z = camera_light_z + relative_bounds.max_z +
+        @as(f64, shadow.caster_depth_padding_meters);
+    const center_z = 0.5 * (world_min_z + world_max_z);
+    const half_depth = 0.5 * (world_max_z - world_min_z);
+    assert(std.math.isFinite(half_depth));
+    assert(half_depth > 0.0);
+
+    const snapped_center = Vec3.init(
+        @floatCast(
+            @as(f64, basis.right.x) * snapped_center_x +
+                @as(f64, basis.up.x) * snapped_center_y +
+                @as(f64, basis.back.x) * center_z,
+        ),
+        @floatCast(
+            @as(f64, basis.right.y) * snapped_center_x +
+                @as(f64, basis.up.y) * snapped_center_y +
+                @as(f64, basis.back.y) * center_z,
+        ),
+        @floatCast(
+            @as(f64, basis.right.z) * snapped_center_x +
+                @as(f64, basis.up.z) * snapped_center_y +
+                @as(f64, basis.back.z) * center_z,
+        ),
+    );
+    const half_width_f32: f32 = @floatCast(half_width_x);
+    const half_height_f32: f32 = @floatCast(half_height_y);
+    const half_depth_f32: f32 = @floatCast(half_depth);
     const light_camera: OrthographicCamera = .{
         .position = snapped_center,
-        .rotation = light_rotation,
-        .left = -shadow.half_extent_meters,
-        .right = shadow.half_extent_meters,
-        .bottom = -shadow.half_extent_meters,
-        .top = shadow.half_extent_meters,
-        .clip_near = -shadow.half_depth_meters,
-        .clip_far = shadow.half_depth_meters,
+        .rotation = basis.rotation,
+        .left = -half_width_f32,
+        .right = half_width_f32,
+        .bottom = -half_height_f32,
+        .top = half_height_f32,
+        .clip_near = -half_depth_f32,
+        .clip_far = half_depth_f32,
     };
+    const texel_world_size: f32 = @floatCast(@max(texel_size_x, texel_size_y));
+    assert(std.math.isFinite(texel_world_size));
+    assert(texel_world_size > 0.0);
     return .{
         .view_projection = light_camera.viewProjectionMatrix(),
         .texel_world_size = texel_world_size,
     };
+}
+
+/// Aligns the light's X axis with the camera's screen-right axis projected perpendicular to
+/// `unit_to_light`, falling back to world up when the sun sits nearly along screen-right.
+fn buildLightBasis(view_matrix: Mat4, unit_to_light: Vec3) LightBasis {
+    assert(@abs(unit_to_light.lengthSquared() - 1.0) < 1e-3);
+    const light_forward = unit_to_light.negate();
+    const camera_right = Vec3.init(
+        view_matrix.columns[0][0],
+        view_matrix.columns[1][0],
+        view_matrix.columns[2][0],
+    );
+    const projected_right = camera_right.sub(
+        unit_to_light.scale(camera_right.dot(unit_to_light)),
+    );
+    const right: Vec3 = if (projected_right.lengthSquared() > parallel_axis_length_sq_min)
+        projected_right.normalize()
+    else blk: {
+        const fallback_up = if (@abs(unit_to_light.y) > 0.99) Vec3.unit_z else Vec3.unit_y;
+        break :blk light_forward.cross(fallback_up).normalize();
+    };
+    const up = right.cross(light_forward).normalize();
+    const rotation = Quaternion.fromOrthonormalBasis(right, up, unit_to_light);
+    return .{
+        .right = right,
+        .up = up,
+        .back = unit_to_light,
+        .rotation = rotation,
+    };
+}
+
+/// Unprojects the 8 corners of `view` truncated to `distance_meters_max` in camera-relative
+/// world space to avoid far-from-origin cancellation drift during horizontal panning.
+fn computeCameraRelativeFrustumCorners(
+    view: View3D,
+    distance_meters_max: f32,
+) [frustum_corner_count][3]f64 {
+    assert(view.clip_far > view.clip_near);
+    assert(distance_meters_max > 0.0);
+
+    var rotation_only_view = view.view_matrix;
+    rotation_only_view.columns[3] = .{ 0.0, 0.0, 0.0, 1.0 };
+    const inverse_columns = view.projection_matrix.mul(rotation_only_view).inverseColumnsF64().?;
+
+    const far_distance_min = @min(view.clip_far, view.clip_near + 0.5);
+    const effective_far = std.math.clamp(distance_meters_max, far_distance_min, view.clip_far);
+    const depth_span: f64 = @as(f64, view.clip_far) - @as(f64, view.clip_near);
+    const far_fraction: f64 = (@as(f64, effective_far) - @as(f64, view.clip_near)) / depth_span;
+    assert(far_fraction > 0.0);
+    assert(far_fraction <= 1.0);
+
+    const ndc_corners = [4][2]f64{
+        .{ -1.0, -1.0 },
+        .{ 1.0, -1.0 },
+        .{ 1.0, 1.0 },
+        .{ -1.0, 1.0 },
+    };
+    var corners: [frustum_corner_count][3]f64 = undefined;
+    for (ndc_corners, 0..) |ndc, index| {
+        const near_point = unprojectClipPointF64(inverse_columns, ndc[0], ndc[1], 0.0);
+        const far_point = unprojectClipPointF64(inverse_columns, ndc[0], ndc[1], 1.0);
+        corners[index] = near_point;
+        corners[index + 4] = .{
+            near_point[0] + (far_point[0] - near_point[0]) * far_fraction,
+            near_point[1] + (far_point[1] - near_point[1]) * far_fraction,
+            near_point[2] + (far_point[2] - near_point[2]) * far_fraction,
+        };
+    }
+    return corners;
+}
+
+fn unprojectClipPointF64(
+    inverse_columns: [4][4]f64,
+    ndc_x: f64,
+    ndc_y: f64,
+    ndc_z: f64,
+) [3]f64 {
+    assert(ndc_x >= -1.0);
+    assert(ndc_x <= 1.0);
+    assert(ndc_y >= -1.0);
+    assert(ndc_y <= 1.0);
+    assert(ndc_z >= 0.0);
+    assert(ndc_z <= 1.0);
+
+    const clip_x =
+        inverse_columns[0][0] * ndc_x +
+        inverse_columns[1][0] * ndc_y +
+        inverse_columns[2][0] * ndc_z +
+        inverse_columns[3][0];
+    const clip_y =
+        inverse_columns[0][1] * ndc_x +
+        inverse_columns[1][1] * ndc_y +
+        inverse_columns[2][1] * ndc_z +
+        inverse_columns[3][1];
+    const clip_z =
+        inverse_columns[0][2] * ndc_x +
+        inverse_columns[1][2] * ndc_y +
+        inverse_columns[2][2] * ndc_z +
+        inverse_columns[3][2];
+    const clip_w =
+        inverse_columns[0][3] * ndc_x +
+        inverse_columns[1][3] * ndc_y +
+        inverse_columns[2][3] * ndc_z +
+        inverse_columns[3][3];
+    assert(std.math.isFinite(clip_w));
+    assert(clip_w > clip_w_epsilon_f64);
+
+    const inverse_w = 1.0 / clip_w;
+    return .{
+        clip_x * inverse_w,
+        clip_y * inverse_w,
+        clip_z * inverse_w,
+    };
+}
+
+/// Computes the exact vertex set of `frustum ∩ {slab_min_y <= y <= slab_max_y}`. Because the two
+/// clipping planes are parallel, every vertex of the intersection is either an original frustum
+/// corner inside the slab or an intersection of one of the 12 frustum edges with either plane.
+fn clipFrustumToHeightSlab(
+    corners: *const [frustum_corner_count][3]f64,
+    slab_min_y: f64,
+    slab_max_y: f64,
+    output: *[clipped_point_capacity][3]f64,
+) u32 {
+    assert(slab_max_y > slab_min_y);
+
+    var count: u32 = 0;
+    for (corners) |corner| {
+        if (corner[1] >= slab_min_y and corner[1] <= slab_max_y) {
+            output[@as(usize, count)] = corner;
+            count += 1;
+        }
+    }
+
+    const frustum_edges = [frustum_edge_count][2]u32{
+        .{ 0, 1 }, .{ 1, 2 }, .{ 2, 3 }, .{ 3, 0 }, // Near quad.
+        .{ 4, 5 }, .{ 5, 6 }, .{ 6, 7 }, .{ 7, 4 }, // Far quad.
+        .{ 0, 4 }, .{ 1, 5 }, .{ 2, 6 }, .{ 3, 7 }, // Side rails.
+    };
+    const slab_planes = [2]f64{ slab_min_y, slab_max_y };
+    for (frustum_edges) |edge| {
+        const start = corners[@as(usize, edge[0])];
+        const end = corners[@as(usize, edge[1])];
+        const delta_y = end[1] - start[1];
+        if (@abs(delta_y) <= slab_edge_dy_epsilon_f64) continue;
+
+        for (slab_planes) |plane_y| {
+            const t = (plane_y - start[1]) / delta_y;
+            if (t >= 0.0 and t <= 1.0) {
+                output[@as(usize, count)] = .{
+                    start[0] + (end[0] - start[0]) * t,
+                    plane_y,
+                    start[2] + (end[2] - start[2]) * t,
+                };
+                count += 1;
+            }
+        }
+    }
+
+    assert(count <= clipped_point_capacity);
+    return count;
+}
+
+fn projectPointsToLightBounds(points: []const [3]f64, basis: LightBasis) LightBoundsF64 {
+    assert(points.len > 0);
+
+    const first = points[0];
+    var bounds: LightBoundsF64 = .{
+        .min_x = dotPointAxisF64(first, basis.right),
+        .max_x = dotPointAxisF64(first, basis.right),
+        .min_y = dotPointAxisF64(first, basis.up),
+        .max_y = dotPointAxisF64(first, basis.up),
+        .min_z = dotPointAxisF64(first, basis.back),
+        .max_z = dotPointAxisF64(first, basis.back),
+    };
+    for (points[1..]) |point| {
+        const light_x = dotPointAxisF64(point, basis.right);
+        const light_y = dotPointAxisF64(point, basis.up);
+        const light_z = dotPointAxisF64(point, basis.back);
+        bounds.min_x = @min(bounds.min_x, light_x);
+        bounds.max_x = @max(bounds.max_x, light_x);
+        bounds.min_y = @min(bounds.min_y, light_y);
+        bounds.max_y = @max(bounds.max_y, light_y);
+        bounds.min_z = @min(bounds.min_z, light_z);
+        bounds.max_z = @max(bounds.max_z, light_z);
+    }
+    assert(bounds.max_x >= bounds.min_x);
+    assert(bounds.max_y >= bounds.min_y);
+    assert(bounds.max_z >= bounds.min_z);
+    return bounds;
+}
+
+fn dotPointAxisF64(point: [3]f64, axis: Vec3) f64 {
+    return point[0] * @as(f64, axis.x) +
+        point[1] * @as(f64, axis.y) +
+        point[2] * @as(f64, axis.z);
+}
+
+fn quantizeSpanGeometric(span_meters: f64) f64 {
+    assert(std.math.isFinite(span_meters));
+    assert(span_meters >= shadow_extent_meters_min);
+    const octave_step = @ceil(@log2(span_meters) * shadow_span_steps_per_octave);
+    const quantized = std.math.exp2(octave_step / shadow_span_steps_per_octave);
+    assert(std.math.isFinite(quantized));
+    assert(quantized >= span_meters * (1.0 - 1e-12));
+    return @max(quantized, span_meters);
 }
 
 pub fn activeResolution(self: *const Self) ?ShadowResolution {
@@ -803,4 +1138,186 @@ fn createShadowImage(device: *const Device, resolution: u32) GPUImage.InitError!
         .usage = .{ .depth_stencil_attachment = true, .sampled = true },
         .aspect_mask = .{ .depth = true },
     });
+}
+
+fn testArpgView(target: Vec3, distance: f32) View3D {
+    const yaw_radians = std.math.degreesToRadians(35.0);
+    const pitch_radians = std.math.degreesToRadians(50.0);
+    const cos_pitch = @cos(pitch_radians);
+    const eye = target.add(Vec3.init(
+        cos_pitch * @sin(yaw_radians) * distance,
+        @sin(pitch_radians) * distance,
+        cos_pitch * @cos(yaw_radians) * distance,
+    ));
+    const cam = PerspectiveCamera.lookAt(eye, target, Vec3.unit_y, .{
+        .field_of_view_y_radians = std.math.degreesToRadians(38.0),
+        .clip_near = 0.5,
+        .clip_far = 85.0,
+    });
+    return cam.view3D(16.0 / 9.0);
+}
+
+fn projectShadowUVDepth(view_projection: Mat4, world_point: Vec3) [3]f32 {
+    const clip = view_projection.mulVec4(.{ world_point.x, world_point.y, world_point.z, 1.0 });
+    return .{
+        clip[0] / clip[3] * 0.5 + 0.5,
+        clip[1] / clip[3] * 0.5 + 0.5,
+        clip[2] / clip[3],
+    };
+}
+
+test "computeLightFrustum tightly covers ARPG visible slab with border clearance" {
+    const view = testArpgView(Vec3.zero, 18.5);
+    const to_light = Vec3.init(0.55, 0.80, 0.45).normalize();
+    var shadow = Shadow3D.fromQuality(.high);
+    shadow.receiver_height_meters_min = -0.6;
+    shadow.receiver_height_meters_max = 4.0;
+
+    const frustum = computeLightFrustum(view, to_light, shadow);
+    // Old fixed 36m square had 1.76 cm/texel; fitted 18.5m ARPG box stays finer even after
+    // geometric span quantization.
+    try std.testing.expect(frustum.texel_world_size < 0.0175);
+    try std.testing.expect(frustum.texel_world_size > 0.013);
+
+    const corners = computeCameraRelativeFrustumCorners(view, shadow.distance_meters_max);
+    var clipped: [clipped_point_capacity][3]f64 = undefined;
+    const clipped_count = clipFrustumToHeightSlab(
+        &corners,
+        @as(f64, shadow.receiver_height_meters_min) - @as(f64, view.camera_position.y),
+        @as(f64, shadow.receiver_height_meters_max) - @as(f64, view.camera_position.y),
+        &clipped,
+    );
+    try std.testing.expectEqual(@as(u32, 8), clipped_count);
+
+    const border_uv = @as(f32, @floatFromInt(shadow_border_texels)) /
+        @as(f32, @floatFromInt(shadow.resolution.pixels()));
+    for (clipped[0..@as(usize, clipped_count)]) |relative_point| {
+        const world_point = Vec3.init(
+            view.camera_position.x + @as(f32, @floatCast(relative_point[0])),
+            view.camera_position.y + @as(f32, @floatCast(relative_point[1])),
+            view.camera_position.z + @as(f32, @floatCast(relative_point[2])),
+        );
+        const uv_depth = projectShadowUVDepth(frustum.view_projection, world_point);
+        try std.testing.expect(uv_depth[0] >= border_uv - 1e-4);
+        try std.testing.expect(uv_depth[0] <= 1.0 - border_uv + 1e-4);
+        try std.testing.expect(uv_depth[1] >= border_uv - 1e-4);
+        try std.testing.expect(uv_depth[1] <= 1.0 - border_uv + 1e-4);
+        try std.testing.expect(uv_depth[2] > 0.05);
+        try std.testing.expect(uv_depth[2] < 0.99);
+    }
+
+    // Zooming in tightens texel size proportionally; zooming out expands to keep screen covered.
+    const zoomed_in = computeLightFrustum(testArpgView(Vec3.zero, 9.0), to_light, shadow);
+    const zoomed_out = computeLightFrustum(testArpgView(Vec3.zero, 32.0), to_light, shadow);
+    try std.testing.expect(zoomed_in.texel_world_size < frustum.texel_world_size * 0.6);
+    try std.testing.expect(zoomed_out.texel_world_size > frustum.texel_world_size * 1.4);
+}
+
+test "computeLightFrustum snaps horizontally panned ARPG camera to exact integer texels" {
+    const to_light = Vec3.init(0.55, 0.80, 0.45).normalize();
+    const shadow = Shadow3D.fromQuality(.high);
+    const resolution: f32 = @floatFromInt(shadow.resolution.pixels());
+
+    const base_frustum = computeLightFrustum(testArpgView(Vec3.zero, 18.5), to_light, shadow);
+    const sample_point = Vec3.init(1.25, 0.75, -2.10);
+    const base_uv = projectShadowUVDepth(base_frustum.view_projection, sample_point);
+    const base_texel_x = base_uv[0] * resolution;
+    const base_texel_y = base_uv[1] * resolution;
+
+    const offsets = [_]Vec3{
+        Vec3.init(0.03, 0.0, 0.02),
+        Vec3.init(0.37, 0.0, -0.41),
+        Vec3.init(-2.15, 0.0, 1.83),
+        Vec3.init(4.90, 0.0, 3.12),
+    };
+    for (offsets) |offset| {
+        const panned = computeLightFrustum(testArpgView(offset, 18.5), to_light, shadow);
+        try std.testing.expectApproxEqRel(
+            base_frustum.texel_world_size,
+            panned.texel_world_size,
+            1e-5,
+        );
+
+        const uv = projectShadowUVDepth(panned.view_projection, sample_point);
+        const delta_texel_x = uv[0] * resolution - base_texel_x;
+        const delta_texel_y = uv[1] * resolution - base_texel_y;
+        try std.testing.expectApproxEqAbs(@round(delta_texel_x), delta_texel_x, 1e-3);
+        try std.testing.expectApproxEqAbs(@round(delta_texel_y), delta_texel_y, 1e-3);
+    }
+}
+
+test "computeLightFrustum holds snap grid across small zoom and height changes within a step" {
+    const to_light = Vec3.init(0.55, 0.80, 0.45).normalize();
+    const shadow = Shadow3D.fromQuality(.high);
+    const resolution: f32 = @floatFromInt(shadow.resolution.pixels());
+
+    const base_frustum = computeLightFrustum(testArpgView(Vec3.zero, 18.5), to_light, shadow);
+    const sample_point = Vec3.init(0.8, 0.5, -1.4);
+    const base_uv = projectShadowUVDepth(base_frustum.view_projection, sample_point);
+    const base_texel_x = base_uv[0] * resolution;
+    const base_texel_y = base_uv[1] * resolution;
+
+    // Small 0.5% zoom and 1-3 cm target elevation steps stay inside the same 2^(k/8) span bucket,
+    // so the texel grid must not rescale or swim.
+    const views = [_]View3D{
+        testArpgView(Vec3.zero, 18.5 * 1.005),
+        testArpgView(Vec3.zero, 18.5 * 0.995),
+        testArpgView(Vec3.init(0.0, 0.01, 0.0), 18.5),
+        testArpgView(Vec3.init(0.0, 0.03, 0.0), 18.5),
+    };
+    for (views) |perturbed_view| {
+        const next_frustum = computeLightFrustum(perturbed_view, to_light, shadow);
+        try std.testing.expectApproxEqRel(
+            base_frustum.texel_world_size,
+            next_frustum.texel_world_size,
+            1e-5,
+        );
+
+        const uv = projectShadowUVDepth(next_frustum.view_projection, sample_point);
+        const delta_texel_x = uv[0] * resolution - base_texel_x;
+        const delta_texel_y = uv[1] * resolution - base_texel_y;
+        try std.testing.expectApproxEqAbs(@round(delta_texel_x), delta_texel_x, 1e-3);
+        try std.testing.expectApproxEqAbs(@round(delta_texel_y), delta_texel_y, 1e-3);
+    }
+}
+
+test "computeLightFrustum handles low-pitch orbit, sky-facing miss, and degenerate sun axes" {
+    const shadow = Shadow3D.fromQuality(.high);
+
+    // Low-pitch orbit view near the horizon must stay bounded by `distance_meters_max`.
+    const low_orbit = PerspectiveCamera.lookAt(
+        Vec3.init(0.0, 2.0, 12.0),
+        Vec3.init(0.0, 1.8, 0.0),
+        Vec3.unit_y,
+        .{
+            .field_of_view_y_radians = std.math.degreesToRadians(55.0),
+            .clip_near = 0.2,
+            .clip_far = 140.0,
+        },
+    ).view3D(16.0 / 9.0);
+    const orbit_frustum = computeLightFrustum(low_orbit, Vec3.init(0.55, 0.80, 0.45), shadow);
+    try std.testing.expect(std.math.isFinite(orbit_frustum.texel_world_size));
+    try std.testing.expect(orbit_frustum.texel_world_size < 0.05);
+
+    // Camera pointed straight up above `receiver_height_meters_max` falls back without NaN.
+    const sky_view = PerspectiveCamera.lookAt(
+        Vec3.init(0.0, 10.0, 0.0),
+        Vec3.init(0.0, 20.0, 1.0),
+        Vec3.unit_y,
+        .{ .clip_near = 0.5, .clip_far = 50.0 },
+    ).view3D(16.0 / 9.0);
+    const sky_frustum = computeLightFrustum(sky_view, Vec3.unit_y, shadow);
+    try std.testing.expect(std.math.isFinite(sky_frustum.texel_world_size));
+    try std.testing.expect(sky_frustum.texel_world_size > 0.0);
+
+    // Sun aligned with the camera's horizontal right axis falls back cleanly to world-up basis.
+    const arpg_view = testArpgView(Vec3.zero, 18.5);
+    const cam_right = Vec3.init(
+        arpg_view.view_matrix.columns[0][0],
+        arpg_view.view_matrix.columns[1][0],
+        arpg_view.view_matrix.columns[2][0],
+    );
+    const collinear_frustum = computeLightFrustum(arpg_view, cam_right, shadow);
+    try std.testing.expect(std.math.isFinite(collinear_frustum.texel_world_size));
+    try std.testing.expect(collinear_frustum.texel_world_size > 0.0);
 }
