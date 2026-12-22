@@ -1111,8 +1111,8 @@ fn recordPointLightScene(
 
     dungeon.recordDungeonArchitecture(command_buffer, assets, false);
 
-    // The hero has a small always-on camera-side fill light, so vertical torso and leg faces remain
-    // readable even when no overhead or nearby room light hits them directly.
+    // Where the hero's own light is off, a small fill light on the camera's side keeps their torso
+    // and legs readable. Next to that light it would only wash out their shadow.
     const character_transform = Transform.init(
         character_position,
         Quaternion.rotateY(character_yaw_radians),
@@ -1128,16 +1128,19 @@ fn recordPointLightScene(
     pushCharacterFill(command_buffer, character_position, .{
         .position = character_fill_position,
         .color = Vec3.init(1.0, 0.94, 0.86),
-        .intensity = 0.55,
+        .intensity = 0.55 * (1.0 - character_light_fade),
         .radius = 2.3,
         .mode = .fill,
         .priority = 205,
     });
 
-    // The hero wears a glowing mask: it lights what they face, and their body shades the rest.
-    const mask_position = character_position
-        .add(character_transform.rotation.rotateVector(Vec3.unit_z).scale(0.50))
-        .add(Vec3.unit_y.scale(1.9));
+    // High up, between the hero and the camera and a little to its right. All shadows then fall
+    // the same short way to the upper left of the screen.
+    const to_screen_right = Vec3.init(to_camera_ground.z, 0.0, -to_camera_ground.x);
+    const light_origin = character_position
+        .add(to_camera_ground.scale(1.5))
+        .add(to_screen_right.scale(0.8))
+        .add(Vec3.unit_y.scale(4.0));
 
     // Below the 2.6 m walls and 2.85 m pillars, so everything behind them stays dark. Covers about
     // three quarters of the screen's width.
@@ -1146,7 +1149,10 @@ fn recordPointLightScene(
         .color = Vec3.init(1.0, 0.92, 0.80),
         .intensity = 1.5 * character_light_fade,
         .radius = 11.0,
-        .character_shadows = .{ .origin = mask_position },
+        .character_shadows = .{
+            .origin = light_origin,
+            .ground_center = character_position,
+        },
     });
 
     recordCampfire(

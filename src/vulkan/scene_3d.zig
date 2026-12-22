@@ -2642,9 +2642,12 @@ pub fn skinnedModelJointCount(self: *const Self, model: SkinnedModelHandle) u32 
     return self.skinned_models[@as(usize, model_index)].joint_count;
 }
 
+/// The top-down map for flames, and the player light's map.
+pub const character_target_count_max: u32 = 2;
+
 /// Uploads per-frame uniforms & batched instances into `frame_index`'s host buffers, runs the
-/// directional depth-only shadow pass via `shadow_map`, draws the characters into
-/// `character_map_target` if there is one, and records the 3D MRT HDR Dynamic Rendering pass
+/// directional depth-only shadow pass via `shadow_map`, draws the characters into each of
+/// `character_targets`, and records the 3D MRT HDR Dynamic Rendering pass
 /// (`load_op = .clear`, `store_op = .store` on HDR color, G-Buffer targets, and depth). Leaves
 /// `color_image` in `.color_attachment_optimal`, `depth_image` in
 /// `.depth_stencil_attachment_optimal`, and transitions `normal_roughness_image`,
@@ -2655,7 +2658,7 @@ pub fn recordMeshPass(
     device: *const Device,
     textures: *const TextureTable,
     shadow_map: *const ShadowMap,
-    character_map_target: ?ShadowMap.DepthTarget,
+    character_targets: []const ShadowMap.DepthTarget,
     command_buffer: vk.CommandBuffer,
     color_image: vk.Image,
     color_view: vk.ImageView,
@@ -2680,6 +2683,7 @@ pub fn recordMeshPass(
     assert(extent.width > 0);
     assert(extent.height > 0);
     assert(frame_index < frames_in_flight_max);
+    assert(character_targets.len <= character_target_count_max);
     assert(self.depth_image.width == extent.width);
     assert(self.depth_image.height == extent.height);
     assert(self.normal_roughness_image.width == extent.width);
@@ -2778,15 +2782,15 @@ pub fn recordMeshPass(
     // the sun than `caster_depth_padding_meters` keep casting shadows into the box.
     const has_shadow_near_plane = !device.selected_device.supports_depth_clamp;
     // The sun's view comes first, because static meshes take part in no other.
-    var shadow_frustum_buffer: [2]Frustum = undefined;
+    var shadow_frustum_buffer: [1 + character_target_count_max]Frustum = undefined;
     var shadow_frustums: std.ArrayList(Frustum) = .initBuffer(&shadow_frustum_buffer);
     if (effective_shadow.enabled) shadow_frustums.appendAssumeCapacity(
         .fromViewProjection(light_frustum.view_projection, has_shadow_near_plane),
     );
     const static_shadow_frustums = shadow_frustums.items;
-    // Both passes draw every character that either one sees. That costs a few vertices, and saves
-    // a second list of draws.
-    if (character_map_target) |target| shadow_frustums.appendAssumeCapacity(
+    // Every pass draws all characters that any of them sees. That costs a few vertices, and saves
+    // more lists of draws.
+    for (character_targets) |target| shadow_frustums.appendAssumeCapacity(
         .fromViewProjection(target.view_projection, has_shadow_near_plane),
     );
     const batch_result = buildIndirectBatches(
@@ -2949,7 +2953,7 @@ pub fn recordMeshPass(
         effective_shadow,
         light_frustum.view_projection,
     );
-    if (character_map_target) |target| {
+    for (character_targets) |target| {
         var character_inputs = depth_pass_inputs;
         character_inputs.static_batch.commands = &.{};
         shadow_draw_call_count +=
@@ -2957,7 +2961,7 @@ pub fn recordMeshPass(
     }
 
     const vk_device = device.vk_device;
-    if (effective_shadow.enabled or character_map_target != null) {
+    if (effective_shadow.enabled or character_targets.len > 0) {
         timestamps.write(vk_device, command_buffer, .shadow);
     }
 
@@ -3319,9 +3323,8 @@ pub fn recordMeshPass(
         total_shadow_batches +=
             batch_result.shadow_command_count + skinned_batch_result.shadow_command_count;
     }
-    if (character_map_target != null) {
-        total_shadow_batches += skinned_batch_result.shadow_command_count;
-    }
+    total_shadow_batches +=
+        skinned_batch_result.shadow_command_count * @as(u32, @intCast(character_targets.len));
     return .{
         .instance_count = batch_result.camera_instance_count,
         .skinned_instance_count = skinned_batch_result.camera_instance_count,

@@ -28,6 +28,7 @@ const makeColorImageBarrier = resources.makeColorImageBarrier;
 const Scene3D = @import("vulkan/scene_3d.zig");
 const ShadowMap = @import("vulkan/shadow_map.zig");
 const CharacterMap = @import("vulkan/character_map.zig");
+const PlayerShadowMap = @import("vulkan/player_shadow_map.zig");
 const HiZPyramid = @import("vulkan/hiz.zig");
 const PointLights = @import("vulkan/point_lights.zig");
 const HeightMap = @import("height_map.zig");
@@ -2634,8 +2635,8 @@ fn findNearbyCharacters(
         if (light.character_shadows) |shadows| {
             has_nearby_characters.character_light = scene.skinnedDrawsReachSphere(
                 commands.skinnedDrawSlice(),
-                shadows.origin,
-                light.radius,
+                shadows.ground_center,
+                shadows.range_meters,
             );
         }
     }
@@ -2718,11 +2719,16 @@ fn recordScene3DCommands(
     const hiz_read_stage = PostProcess.hiz_read_stage.merge(
         RadianceCascades.hiz_read_stage,
     ).merge(PointLights.hiz_read_stage);
+    var character_target_buffer: [Scene3D.character_target_count_max]ShadowMap.DepthTarget =
+        undefined;
     var stats_3d = pipeline_3d.scene.recordMeshPass(
         device,
         quad_resources.textures,
         &pipeline_3d.shadow_map,
-        pipeline_3d.point_lights.characterMapTarget(prepared_point_lights),
+        pipeline_3d.point_lights.characterTargets(
+            prepared_point_lights,
+            &character_target_buffer,
+        ),
         offscreen_command_buffer,
         hdr_image.image,
         hdr_image.view,
@@ -3095,6 +3101,7 @@ test {
     _ = resources;
     _ = ShadowMap;
     _ = CharacterMap;
+    _ = PlayerShadowMap;
     _ = Scene3D;
     _ = PointLights;
     _ = RadianceCascades;

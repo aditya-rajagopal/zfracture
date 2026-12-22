@@ -728,7 +728,8 @@ pub const PointLight3D = struct {
 /// `character_shadows` is set. It has a shadow slot of its own, so it never competes with the
 /// lights from `pushPointLight`.
 pub const CharacterLight3D = struct {
-    /// World-space position in meters. A light below the top of the walls casts longer shadows.
+    /// World-space position in meters, over the player. The light fades with the distance from
+    /// here, and scenery in between blocks it. Below the top of the walls it stays in the room.
     position: Vec3,
     /// Linear RGB color tint; each channel must be finite and `>= 0.0`.
     color: Vec3,
@@ -746,15 +747,20 @@ pub const CharacterLight3D = struct {
     character_shadows: ?CharacterShadows = null,
 
     pub const CharacterShadows = struct {
-        /// Where the glow visibly comes from, such as a mask: shadows point away from it. Hold it
-        /// clear of the player's body, because whoever stands over it casts no shadow. It may
-        /// reach into a wall, unlike `position`, which would put the whole light out.
+        /// Where the light seems to come from: it shades surfaces and casts shadows from here.
+        /// Above every head, shadows stay short, and on the camera's side of the player, the sides
+        /// that the camera sees are lit. It may reach into a wall, unlike `position`, which would
+        /// put the whole light out.
         origin: Vec3,
-        /// Distance in meters behind a character at which their shadow has faded out. A light at
-        /// head height would otherwise cast shadows without end.
-        length_meters: f32 = 3.0,
+        /// The ground under the player, at least `height_meters_min` below `origin`.
+        ground_center: Vec3,
+        /// Distance in meters from `ground_center` at which shadows have faded out. Characters
+        /// beyond it cost nothing.
+        range_meters: f32 = 7.0,
         /// Shadows blur over this width, as for `PointLight3D.source_radius_meters`.
         source_radius_meters: f32 = 0.2,
+
+        pub const height_meters_min: f32 = 1.0;
     };
 };
 
@@ -1252,7 +1258,8 @@ pub const GPUTimingMode = enum {
 /// Per-pass hardware GPU execution breakdown for a 3D frame, in nanoseconds. Disabled passes
 /// report `0`. The sum of all fields approximates `FrameReport.gpu_work_ns`.
 pub const GPUPassTimings3D = struct {
-    /// The sun's shadow map and the top-down map of characters near flames.
+    /// The sun's shadow map, the top-down map of characters near flames, and the map of those
+    /// around the player.
     shadow_ns: u64 = 0,
     mesh_ns: u64 = 0,
     hiz_ns: u64 = 0,
@@ -1963,7 +1970,10 @@ fn assertCharacterLightValid(light: CharacterLight3D) void {
     assertFiniteNonNegative(light.highlight_radius_meters);
     if (light.character_shadows) |shadows| {
         assertVec3Finite(shadows.origin);
-        assertFinitePositive(shadows.length_meters);
+        assertVec3Finite(shadows.ground_center);
+        assert(shadows.origin.y - shadows.ground_center.y >=
+            CharacterLight3D.CharacterShadows.height_meters_min);
+        assertFinitePositive(shadows.range_meters);
         assertFiniteNonNegative(shadows.source_radius_meters);
     }
 }

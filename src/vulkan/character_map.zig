@@ -1,13 +1,13 @@
 //! Characters seen from straight above, drawn again every frame: how high they reach over every
-//! spot around the flames that somebody stands close to, and around the player if their light casts
-//! character shadows. Those lights send their shadow rays through it, next to the baked `HeightMap`
-//! of the scenery.
+//! spot around the flames that somebody stands close to. Those lights send their shadow rays
+//! through it, next to the baked `HeightMap` of the scenery.
 //!
 //! The depth image comes from the vertex-only shadow pipeline. A compute pass then stores the
 //! tallest point of every 8x8 block, so rays skip empty ground a block at a time.
 //!
 //! Like any height map, it treats everything below a character's highest point as solid: arms held
-//! out cast a curtain, and the gap between a fox's legs is closed.
+//! out cast a curtain, and the gap between a fox's legs is closed. That is fine for a flame; the
+//! light the player carries has a `PlayerShadowMap` instead.
 
 const std = @import("std");
 const assert = std.debug.assert;

@@ -6,13 +6,14 @@
 //    bitmask of intersecting unshadowed (<= 256) and shadowed (<= 4 + character light) lights.
 // 2. `reduceCharacterMapMain` (compute, one thread per 8x8 block): finds the tallest point of every
 //    block of the characters' top-down map.
-// 3. `traceShadowsMain` (compute, half-res, one mask channel per shadowed light): sends one ray
+// 3. `traceShadowsMain` (compute, half-res, 8 mask bits per shadowed light): sends one ray
 //    per light to a point on its glowing surface. Scenery and characters block it in two top-down
-//    height maps, one baked and one drawn this frame.
+//    height maps, one baked and one drawn this frame. The character light looks characters up in
+//    a shadow map of its own instead, which keeps their real outline.
 // 4. `softenShadowsHorizontalMain` + `softenShadowsVerticalMain` (compute, half-res): blur the 4x4
 //    pattern of rays into penumbras.
 // 5. `shadeVertexMain` + `shadeFragmentMain` (one fullscreen triangle, additive RGB blend):
-//    evaluates all lights, with a depth-and-normal bilateral upsample of the shadow masks, keeping
+//    evaluates all lights, with a depth-and-normal bilateral upsample of the shadow mask, keeping
 //    the hot shading pass pure ALU.
 
 // Bit of the character light in `PointLightTileMask.shadowed`, after the four shadowed lights.
@@ -21,7 +22,8 @@ static const uint shadow_slot_count = 5u;
 
 struct ShadowSettings {
     float source_radius;
-    // How far from the light characters still cast shadows. 0 if they never do.
+    // How far from the light characters still cast shadows. 0 if they never do, and for the
+    // character light, which has `player_map_range`.
     float character_shadow_distance;
 };
 
@@ -49,10 +51,15 @@ struct PointLightFrameUniforms {
     float character_map_top; // World height of depth 0, in meters.
     float character_map_height_range; // From there down to depth 1.
     ShadowSettings shadow_settings[shadow_slot_count];
-    // `CharacterLight3D.CharacterShadows`.
-    float3 character_shadow_origin;
-    float character_shadow_length;
-    float character_shadow_source_radius;
+    // Where the character light seems to come from, for shading and for shadows of characters.
+    float3 character_light_origin;
+    float player_map_source_radius;
+    // The player's shadow map is a square of ground, `player_map_range` to each side of its center
+    // and `player_map_drop` below the light. The range is 0 if nobody is close enough to be in it.
+    float2 player_map_center_xz;
+    float player_map_range;
+    float player_map_drop;
+    float player_map_clip_far;
 };
 
 // `PointLight3D.Mode`: `physical` is diffuse plus a highlight, `fill` is diffuse only and also
@@ -111,18 +118,12 @@ Texture2D<float4> albedo_ao_texture;
 Texture2D<float> metallic_texture;
 
 [[vk::binding(8, 0)]]
-[[vk::image_format("rgba8")]]
-RWTexture2D<float4> shadow_mask_write;
+[[vk::image_format("rg32ui")]]
+RWTexture2D<uint2> shadow_mask_write;
 
+// See `packShadowMask`.
 [[vk::binding(9, 0)]]
-Texture2D<float4> shadow_mask_read;
-
-[[vk::binding(10, 0)]]
-[[vk::image_format("r8")]]
-RWTexture2D<float> character_mask_write;
-
-[[vk::binding(11, 0)]]
-Texture2D<float> character_mask_read;
+Texture2D<uint2> shadow_mask_read;
 
 // Height in meters of the tallest scenery over every spot of the ground, with maximum mips.
 [[vk::binding(12, 0)]]
@@ -139,6 +140,10 @@ RWTexture2D<float> character_block_write;
 
 [[vk::binding(15, 0)]]
 Texture2D<float> character_block_read;
+
+// Characters from the character light, and 1 where it reaches the end of the map.
+[[vk::binding(16, 0)]]
+Texture2D<float> player_depth_texture;
 
 struct FullscreenVertexOutput {
     float4 position : SV_Position;
@@ -178,6 +183,9 @@ static const float shadow_ray_irradiance_threshold = 0.002;
 // Both match `character_map.zig`.
 static const uint character_block_size = 8u;
 static const uint character_block_extent = 64u;
+// Both match `player_shadow_map.zig`.
+static const float player_map_extent = 256.0;
+static const float player_map_clip_near = 0.1;
 // Hard iteration bound for the character map. Three meters of open ground take about 10 steps, and
 // a ray that grazes somebody about 10 more.
 static const uint character_steps_max = 64u;
@@ -452,8 +460,7 @@ bool sceneryBlocksRay(float3 ray_start, float3 ray_end) {
 // Walks the character map from the light outward. Empty ground passes a block of texels at a time.
 //
 // Shadows fade with the distance from the light to the character (`shadow_distance`), so the first
-// character on the way casts the darkest one. With a `shadow_length` they also fade with the
-// distance from the character to the surface, so it can be any of them.
+// character on the way casts the darkest one.
 //
 // Two characters never count: whoever stands over the light, so people can carry one, and whoever
 // the ray ends on, because the map cannot tell their chin from their chest.
@@ -461,7 +468,6 @@ float traceCharacterShadow(
     float3 light_position,
     float3 surface_position,
     float shadow_distance,
-    float shadow_length,
     bool is_surface_on_character
 ) {
     float2 start =
@@ -488,10 +494,9 @@ float traceCharacterShadow(
 
     float ray_length = distance(light_position, surface_position);
     float t_end = min(shadow_distance / ray_length, 1.0);
-    // Whoever stands farther than `shadow_length` from the surface casts nothing on it.
-    float t = shadow_length > 0.0 ? max(1.0 - shadow_length / ray_length, 0.0) : 0.0;
+    float t = 0.0;
     bool is_in_tall_block = false;
-    bool has_left_light = t > 0.0;
+    bool has_left_light = false;
     float occlusion = 0.0;
     float occlusion_of_current = 0.0;
     for (uint step = 0u; step < character_steps_max && t < t_end; ++step) {
@@ -520,11 +525,6 @@ float traceCharacterShadow(
         } else if (has_left_light) {
             float strength =
                 1.0 - smoothstep(0.6 * shadow_distance, shadow_distance, t * ray_length);
-            if (shadow_length > 0.0) {
-                float distance_behind = (1.0 - t_exit) * ray_length;
-                strength *=
-                    1.0 - smoothstep(0.25 * shadow_length, shadow_length, distance_behind);
-            }
             // Only a character has to see the far side of the blocker, to know it is not their own.
             if (is_surface_on_character) {
                 occlusion_of_current = max(occlusion_of_current, strength);
@@ -532,7 +532,7 @@ float traceCharacterShadow(
                 occlusion = max(occlusion, strength);
             }
         }
-        if (occlusion > 0.0 && shadow_length <= 0.0) {
+        if (occlusion > 0.0) {
             return occlusion;
         }
 
@@ -574,6 +574,134 @@ float3 sourceOffset(float3 light_dir, uint2 half_pixel) {
     float3 bitangent = cross(light_dir, tangent);
     float2 offset = sourceDiscSample(half_pixel);
     return tangent * offset.x + bitangent * offset.y;
+}
+
+// How far below the character light somebody blocks the way to `position`, as a fraction of how far
+// below it `position` lies. 1 if nobody does.
+float playerMapBlocker(float3 position) {
+    float3 offset = position - frame.character_light_origin;
+    float drop = -offset.y;
+    if (drop <= player_map_clip_near) {
+        return 1.0;
+    }
+    // Everything on a ray from the light shares the texel of the spot where it meets the ground.
+    float2 ground = frame.character_light_origin.xz +
+        offset.xz * (frame.player_map_drop / drop);
+    float2 uv = (ground - frame.player_map_center_xz) / (2.0 * frame.player_map_range) + 0.5;
+    if (any(uv < 0.0) || any(uv >= 1.0)) {
+        return 1.0;
+    }
+    float depth = player_depth_texture.Load(int3(int2(uv * player_map_extent), 0));
+    if (depth >= 1.0) {
+        return 1.0;
+    }
+    float clip_far = frame.player_map_clip_far;
+    float blocker_drop = player_map_clip_near * clip_far /
+        (clip_far - depth * (clip_far - player_map_clip_near));
+    return min(blocker_drop / drop, 1.0);
+}
+
+// How much of the character light characters block, with percentage-closer soft shadows: four taps
+// find out how far away the blockers are, and four more blur by the penumbra that follows from it.
+// Shadows are sharp at the feet and get softer with the distance.
+float tracePlayerShadow(float3 world_position, float3 normal, uint2 half_pixel) {
+    float3 offset = world_position - frame.character_light_origin;
+    float drop = -offset.y;
+    if (drop <= player_map_clip_near) {
+        return 0.0;
+    }
+    float2 ground = frame.character_light_origin.xz +
+        offset.xz * (frame.player_map_drop / drop);
+    float fade = 1.0 - smoothstep(
+        0.7 * frame.player_map_range,
+        frame.player_map_range,
+        distance(ground, frame.player_map_center_xz)
+    );
+    if (fade <= 0.0) {
+        return 0.0;
+    }
+
+    // A texel covers less the closer it is to the light. Step clear of the surface's own.
+    float texel_size = 2.0 * frame.player_map_range / player_map_extent *
+        (drop / frame.player_map_drop);
+    float3 position = world_position + normal * (1.5 * texel_size);
+    float bias = 0.02 / drop;
+
+    // The 16 pixels of a 4x4 block and their 4 rotated taps cover the disc with 64 points.
+    float3 light_dir = normalize(frame.character_light_origin - position);
+    float3 helper = abs(light_dir.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+    float3 tangent = normalize(cross(helper, light_dir));
+    float3 bitangent = cross(light_dir, tangent);
+    float2 disc = sourceDiscSample(half_pixel);
+    float3 taps[2] = {
+        tangent * disc.x + bitangent * disc.y,
+        bitangent * disc.x - tangent * disc.y,
+    };
+
+    float source_radius = frame.player_map_source_radius;
+    float search_radius = max(source_radius, texel_size);
+    float blocker_sum = 0.0;
+    float blocker_count = 0.0;
+    [unroll]
+    for (int index = 0; index < 4; ++index) {
+        float3 tap = taps[index & 1] * (index < 2 ? search_radius : -search_radius);
+        float blocker = playerMapBlocker(position + tap);
+        if (blocker < 1.0 - bias) {
+            blocker_sum += blocker;
+            blocker_count += 1.0;
+        }
+    }
+    if (blocker_count == 0.0) {
+        return 0.0;
+    }
+
+    float blocker_mean = blocker_sum / blocker_count;
+    float penumbra_radius = clamp(
+        source_radius * (1.0 - blocker_mean) / blocker_mean,
+        texel_size,
+        2.0 * search_radius
+    );
+    float occlusion = 0.0;
+    [unroll]
+    for (int index = 0; index < 4; ++index) {
+        float3 tap = taps[index & 1] * (index < 2 ? penumbra_radius : -penumbra_radius);
+        occlusion += playerMapBlocker(position + tap) < 1.0 - bias ? 0.25 : 0.0;
+    }
+    return occlusion * fade;
+}
+
+// Scenery blocks the character light on the way to its position, and characters on the way to
+// where it seems to come from.
+float evaluateCharacterLightVisibility(
+    GPUPointLight light,
+    float source_radius,
+    uint2 half_pixel,
+    float3 world_position,
+    float3 normal
+) {
+    float3 to_light = light.position - world_position;
+    float dist_sq = dot(to_light, to_light);
+    if (dist_sq * light.inv_radius_sq >= 1.0 || dist_sq <= 1e-8) {
+        return 1.0;
+    }
+    if (dot(normal, frame.character_light_origin - world_position) <= 0.0) {
+        return 0.0;
+    }
+    float peak_radiance = max(light.radiance.r, max(light.radiance.g, light.radiance.b));
+    if (peak_radiance * evaluateAttenuation(light, dist_sq) < shadow_ray_irradiance_threshold) {
+        return 1.0;
+    }
+
+    float3 light_position = light.position +
+        sourceOffset(to_light * rsqrt(dist_sq), half_pixel) * source_radius;
+    float scenery_bias = 1.5 * frame.scenery_texel_size;
+    if (sceneryBlocksRay(world_position + normal * scenery_bias, light_position)) {
+        return 0.0;
+    }
+    if (frame.player_map_range <= 0.0) {
+        return 1.0;
+    }
+    return 1.0 - tracePlayerShadow(world_position, normal, half_pixel);
 }
 
 float evaluateLightVisibility(
@@ -624,19 +752,10 @@ float evaluateLightVisibility(
         return 1.0;
     }
 
-    float shadow_length = 0.0;
-    if (light.mode == point_light_mode_character) {
-        float3 to_origin = frame.character_shadow_origin - world_position;
-        float3 origin_dir = to_origin / max(length(to_origin), 1e-4);
-        light_position = frame.character_shadow_origin +
-            sourceOffset(origin_dir, half_pixel) * frame.character_shadow_source_radius;
-        shadow_length = frame.character_shadow_length;
-    }
     return 1.0 - traceCharacterShadow(
         light_position,
         world_position + normal * (1.5 * frame.character_map_texel_size),
         settings.character_shadow_distance,
-        shadow_length,
         is_surface_on_character
     );
 }
@@ -666,10 +785,35 @@ uint loadShadowBits(float2 uv) {
     return tile_masks_read[tile.y * frame.tile_extent.x + tile.x].shadowed;
 }
 
-// Half-resolution shadow masks: `rgba8_unorm` with one channel per shadowed light, and `r8_unorm`
-// for the character light. Each half-res `(hx, hy)` traces from full-res pixel
-// `min(2 * (hx, hy), screen_extent - 1)` so the bilateral upsampler can reuse full-res Hi-Z depth
-// and G-Buffer normals without extra buffers.
+struct ShadowVisibility {
+    float4 lights;
+    float character_light;
+};
+
+// One texel of the half-resolution shadow mask: 8 bits of visibility for each shadowed light, 8
+// for the character light, and `1 / linear_z` as a float without its last 8 bits, or 0 for sky.
+// The blur and the upsample compare the depth of every tap, so one load gives them all they need.
+uint2 packShadowMask(ShadowVisibility visibility, float inverse_z) {
+    uint character_bits = uint(saturate(visibility.character_light) * 255.0 + 0.5);
+    return uint2(
+        packUnorm4x8(visibility.lights),
+        (asuint(inverse_z) & 0xFFFFFF00u) | character_bits
+    );
+}
+
+ShadowVisibility unpackShadowVisibility(uint2 mask) {
+    ShadowVisibility visibility;
+    visibility.lights = unpackUnorm4x8ToFloat(mask.x);
+    visibility.character_light = float(mask.y & 0xFFu) / 255.0;
+    return visibility;
+}
+
+float unpackInverseZ(uint2 mask) {
+    return asfloat(mask.y & 0xFFFFFF00u);
+}
+
+// Each half-res `(hx, hy)` traces from full-res pixel `min(2 * (hx, hy), screen_extent - 1)`, so
+// the bilateral upsampler can compare its normal with the full-res G-Buffer.
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void traceShadowsMain(uint3 thread_id : SV_DispatchThreadID) {
@@ -688,8 +832,9 @@ void traceShadowsMain(uint3 thread_id : SV_DispatchThreadID) {
     float normal_length_sq = dot(normal_roughness.xyz, normal_roughness.xyz);
     bool is_sky = depth_range.x > depth_range.y || normal_length_sq < 1e-4;
 
-    float4 visibility = float4(1.0, 1.0, 1.0, 1.0);
-    float character_visibility = 1.0;
+    ShadowVisibility visibility;
+    visibility.lights = float4(1.0, 1.0, 1.0, 1.0);
+    visibility.character_light = 1.0;
     if (shadow_bits != 0u && !is_sky) {
         float linear_z = depth_range.x;
         float3 mapped_normal = normal_roughness.xyz * rsqrt(normal_length_sq);
@@ -700,24 +845,31 @@ void traceShadowsMain(uint3 thread_id : SV_DispatchThreadID) {
         while (shadow_bits != 0u) {
             uint slot = firstbitlow(shadow_bits);
             shadow_bits &= shadow_bits - 1u;
-            float slot_visibility = evaluateLightVisibility(
-                lights[shadowedLightIndex(slot)],
-                frame.shadow_settings[slot],
-                half_pixel,
-                world_position,
-                normal,
-                is_character
-            );
+            GPUPointLight light = lights[shadowedLightIndex(slot)];
+            ShadowSettings settings = frame.shadow_settings[slot];
             if (slot == character_light_slot) {
-                character_visibility = slot_visibility;
+                visibility.character_light = evaluateCharacterLightVisibility(
+                    light,
+                    settings.source_radius,
+                    half_pixel,
+                    world_position,
+                    normal
+                );
             } else {
-                visibility[slot] = slot_visibility;
+                visibility.lights[slot] = evaluateLightVisibility(
+                    light,
+                    settings,
+                    half_pixel,
+                    world_position,
+                    normal,
+                    is_character
+                );
             }
         }
     }
 
-    shadow_mask_write[half_pixel] = visibility;
-    character_mask_write[half_pixel] = character_visibility;
+    shadow_mask_write[half_pixel] =
+        packShadowMask(visibility, is_sky ? 0.0 : 1.0 / depth_range.x);
 }
 
 // One direction of a 7x7 tent (1, 2, 3, 4, 3, 2, 1) over the traced rays. The tent interpolates
@@ -730,70 +882,65 @@ void softenShadows(int2 half_pixel, int2 axis) {
         return;
     }
 
-    int2 screen_max = int2(frame.screen_extent) - 1;
-    int2 full_pixel = min(half_pixel * 2, screen_max);
-    float2 uv = (float2(full_pixel) + 0.5) / float2(frame.screen_extent);
-    uint shadow_bits = loadShadowBits(uv);
-    float4 visibility = shadow_mask_read.Load(int3(half_pixel, 0));
-    float character_visibility = character_mask_read.Load(int3(half_pixel, 0));
-    float2 depth_range = hiz_texture.Load(int3(full_pixel, 0));
-    if (shadow_bits == 0u || depth_range.x > depth_range.y) {
-        shadow_mask_write[half_pixel] = visibility;
-        character_mask_write[half_pixel] = character_visibility;
+    uint2 masks[7];
+    float inverse_z[7];
+    masks[3] = shadow_mask_read.Load(int3(half_pixel, 0));
+    inverse_z[3] = unpackInverseZ(masks[3]);
+    if (inverse_z[3] <= 0.0) {
+        shadow_mask_write[half_pixel] = masks[3];
         return;
     }
-
-    // Along a line on screen, `1 / z` of a plane is linear. Follow the straighter side of the
-    // pixel, so pixels next to an edge or a crease keep to their own surface.
-    float inverse_z[7];
-    inverse_z[3] = 1.0 / depth_range.x;
     [unroll]
     for (int index = 0; index < 7; ++index) {
         if (index != 3) {
             int2 tap = clamp(half_pixel + axis * (index - 3), int2(0, 0), half_max);
-            inverse_z[index] =
-                1.0 / hiz_texture.Load(int3(min(tap * 2, screen_max), 0)).x;
+            masks[index] = shadow_mask_read.Load(int3(tap, 0));
+            inverse_z[index] = unpackInverseZ(masks[index]);
         }
     }
+
+    // Along a line on screen, `1 / z` of a plane is linear. Follow the straighter side of the
+    // pixel, so pixels next to an edge or a crease keep to their own surface.
     float step_before = inverse_z[3] - inverse_z[2];
     float step_after = inverse_z[4] - inverse_z[3];
     float bend_before = abs(step_before - (inverse_z[2] - inverse_z[1]));
     float bend_after = abs((inverse_z[5] - inverse_z[4]) - step_after);
     float inverse_z_step = bend_before < bend_after ? step_before : step_after;
-    float tolerance = (0.03 + 0.002 * depth_range.x) * inverse_z[3] * inverse_z[3];
+    // `0.03 + 0.002 * z` meters, turned into a difference of `1 / z`.
+    float tolerance = (0.03 * inverse_z[3] + 0.002) * inverse_z[3];
 
-    float4 visibility_sum = visibility * 4.0;
-    float character_visibility_sum = character_visibility * 4.0;
+    ShadowVisibility visibility = unpackShadowVisibility(masks[3]);
+    float4 lights_sum = visibility.lights * 4.0;
+    float character_light_sum = visibility.character_light * 4.0;
     float weight_sum = 4.0;
     [unroll]
     for (int offset = -3; offset <= 3; ++offset) {
         if (offset == 0) {
             continue;
         }
-        int2 tap = clamp(half_pixel + axis * offset, int2(0, 0), half_max);
         float expected = inverse_z[3] + inverse_z_step * float(offset);
         float weight = abs(inverse_z[offset + 3] - expected) <= tolerance
             ? float(4 - abs(offset))
             : 0.0;
-        visibility_sum += shadow_mask_read.Load(int3(tap, 0)) * weight;
-        character_visibility_sum += character_mask_read.Load(int3(tap, 0)) * weight;
+        ShadowVisibility tap_visibility = unpackShadowVisibility(masks[offset + 3]);
+        lights_sum += tap_visibility.lights * weight;
+        character_light_sum += tap_visibility.character_light * weight;
         weight_sum += weight;
     }
 
     // Lights without a size keep their sharp shadows.
     for (uint slot = 0u; slot < character_light_slot; ++slot) {
         if (frame.shadow_settings[slot].source_radius > 0.0) {
-            visibility[slot] = visibility_sum[slot] / weight_sum;
+            visibility.lights[slot] = lights_sum[slot] / weight_sum;
         }
     }
     if (max(
         frame.shadow_settings[character_light_slot].source_radius,
-        frame.character_shadow_source_radius
+        frame.player_map_range
     ) > 0.0) {
-        character_visibility = character_visibility_sum / weight_sum;
+        visibility.character_light = character_light_sum / weight_sum;
     }
-    shadow_mask_write[half_pixel] = visibility;
-    character_mask_write[half_pixel] = character_visibility;
+    shadow_mask_write[half_pixel] = packShadowMask(visibility, inverse_z[3]);
 }
 
 [shader("compute")]
@@ -867,17 +1014,28 @@ bool loadSurface(int2 pixel, float2 uv, out SurfaceSample surface) {
     return true;
 }
 
-struct ShadowVisibility {
-    float4 lights;
-    float character_light;
-};
-
 ShadowVisibility sampleBilateralShadowMask(int2 pixel, float linear_z, float3 normal) {
     int2 h00 = pixel >> 1;
     int2 half_max = int2(frame.shadow_mask_extent) - 1;
     int2 screen_max = int2(frame.screen_extent) - 1;
-    float fx = ((pixel.x & 1) != 0) ? 0.5 : 0.0;
-    float fy = ((pixel.y & 1) != 0) ? 0.5 : 0.0;
+    // Even pixels lie on a texel of the mask, odd ones halfway between two.
+    int2 is_between = pixel & 1;
+    float fx = 0.5 * float(is_between.x);
+    float fy = 0.5 * float(is_between.y);
+
+    uint2 masks[4];
+    [unroll]
+    for (int index = 0; index < 4; ++index) {
+        int2 offset = int2(index & 1, index >> 1) * is_between;
+        masks[index] = shadow_mask_read.Load(int3(min(h00 + offset, half_max), 0));
+    }
+    // Most of the screen is fully lit or fully in shadow. Where all taps agree, no weights could
+    // change the result, so leave out the reads they need.
+    uint2 differences =
+        (masks[0] ^ masks[1]) | (masks[0] ^ masks[2]) | (masks[0] ^ masks[3]);
+    if ((differences.x | (differences.y & 0xFFu)) == 0u) {
+        return unpackShadowVisibility(masks[0]);
+    }
 
     float inv_sigma = 1.0 / (0.015 * max(linear_z, 1.0));
     ShadowVisibility vis_sum;
@@ -902,15 +1060,14 @@ ShadowVisibility sampleBilateralShadowMask(int2 pixel, float linear_z, float3 no
 
             int2 half_coord = min(h00 + int2(ox, oy), half_max);
             int2 full_coord = min(half_coord * 2, screen_max);
-            float2 tap_depth = hiz_texture.Load(int3(full_coord, 0));
-            if (tap_depth.x > tap_depth.y) {
+            uint2 mask = masks[oy * 2 + ox];
+            float tap_inverse_z = unpackInverseZ(mask);
+            if (tap_inverse_z <= 0.0) {
                 continue;
             }
 
-            ShadowVisibility tap_vis;
-            tap_vis.lights = shadow_mask_read.Load(int3(half_coord, 0));
-            tap_vis.character_light = character_mask_read.Load(int3(half_coord, 0));
-            float dz = abs(tap_depth.x - linear_z);
+            ShadowVisibility tap_vis = unpackShadowVisibility(mask);
+            float dz = abs(1.0 / tap_inverse_z - linear_z);
             if (dz < best_dz) {
                 best_dz = dz;
                 best_vis = tap_vis;
@@ -971,15 +1128,21 @@ float3 evaluatePointLightBRDF(GPUPointLight light, SurfaceSample surface, float 
     float inv_dist = rsqrt(dist_sq);
     float3 light_dir = to_light * inv_dist;
     float n_dot_l = dot(surface.normal, light_dir);
-    if (n_dot_l <= 0.0) {
+    bool is_character_light = light.mode == point_light_mode_character;
+    // The character light shades from where it seems to come from. Only its sheen stays with its
+    // position, close to the player.
+    float diffuse_n_dot_l = is_character_light
+        ? dot(surface.normal, normalize(frame.character_light_origin - surface.world_position))
+        : n_dot_l;
+    if (diffuse_n_dot_l <= 0.0) {
         return float3(0.0, 0.0, 0.0);
     }
 
     float attenuation = room_fade * evaluateAttenuation(light, dist_sq);
 
-    float micro_shadow = evaluateMicroShadow(n_dot_l, surface.occlusion);
-    float3 light_scale = light.radiance * (attenuation * n_dot_l * visibility * micro_shadow);
-    bool is_character_light = light.mode == point_light_mode_character;
+    float micro_shadow = evaluateMicroShadow(diffuse_n_dot_l, surface.occlusion);
+    float3 light_scale =
+        light.radiance * (attenuation * diffuse_n_dot_l * visibility * micro_shadow);
     float highlight_strength = is_character_light
         ? 1.0 - smoothstep(
             character_specular_roughness_full,
@@ -987,7 +1150,7 @@ float3 evaluatePointLightBRDF(GPUPointLight light, SurfaceSample surface, float 
             sqrt(surface.alpha)
         )
         : 1.0;
-    if (light.mode == point_light_mode_fill || highlight_strength <= 0.0) {
+    if (light.mode == point_light_mode_fill || highlight_strength <= 0.0 || n_dot_l <= 0.0) {
         return surface.fill_albedo_over_pi * light_scale;
     }
 
@@ -1031,7 +1194,7 @@ float3 evaluatePointLightBRDF(GPUPointLight light, SurfaceSample surface, float 
 }
 
 // Single pure-ALU shading draw covering all unshadowed lights plus the shadowed lights via the
-// half-resolution bilateral shadow masks. Contains zero raymarching code or shadow DDA registers.
+// half-resolution bilateral shadow mask. Contains zero raymarching code or shadow DDA registers.
 [shader("fragment")]
 float4 shadeFragmentMain(FullscreenVertexOutput input) : SV_Target0 {
     int2 pixel = int2(input.position.xy);
