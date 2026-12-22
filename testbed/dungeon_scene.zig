@@ -9,11 +9,11 @@ const Vec3 = fr.math.Vec3;
 const Quaternion = fr.math.Quaternion;
 const Transform = fr.math.Transform;
 const PerspectiveCamera = fr.camera.PerspectiveCamera;
+const HeightMap = fr.HeightMap;
 const Renderer = fr.Renderer;
 const VulkanRenderer = fr.VulkanRenderer;
 const Vertex3D = Renderer.Vertex3D;
 const MeshHandle = Renderer.MeshHandle;
-const SkinnedModelHandle = Renderer.SkinnedModelHandle;
 const Lighting3D = Renderer.Lighting3D;
 const GPUPassTimings3D = Renderer.GPUPassTimings3D;
 const CommandBuffer3D = Renderer.CommandBuffer3D;
@@ -31,13 +31,14 @@ pub const DungeonAssets = struct {
     courtyard_floor: MeshHandle,
     wing_floor: MeshHandle,
     shrine_floor: MeshHandle,
-    mud_garden_floor: MeshHandle,
+    garden_ground: MeshHandle,
     brick_walls: [brick_dungeon_walls.len]MeshHandle,
     metal_walls: [metallic_accent_walls.len]MeshHandle,
     pillar_shaft: MeshHandle,
     pillar_plinth: MeshHandle,
     shrine_dais: MeshHandle,
     receiver_column: MeshHandle,
+    roof: [roof_blocks.len]MeshHandle,
     cube: MeshHandle,
     cobblestone_srgb: fr.TextureSRGB,
     courtyard_wet_orm: fr.TextureLinear,
@@ -46,7 +47,6 @@ pub const DungeonAssets = struct {
     mud: PBRTextureSet,
     marble: PBRTextureSet,
     metal: PBRTextureSet,
-    character_large: SkinnedModelHandle,
     font: fr.TexturePremultipliedSRGB,
 };
 
@@ -58,6 +58,7 @@ pub const metal_meters_per_tile: f32 = 2.2;
 pub const marble_meters_per_tile: f32 = 3.0;
 // The scan contains bootprints, which are life-size (~0.34 m) at this scale.
 pub const mud_meters_per_tile: f32 = 1.2;
+const garden_ground_size_meters: f32 = 100.0;
 
 pub const WallSegment = struct {
     center_x: f32,
@@ -81,6 +82,14 @@ pub const WallSegment = struct {
             .size_z = size_z,
         };
     }
+
+    fn transform(self: WallSegment) Transform {
+        return Transform.init(
+            Vec3.init(self.center_x, self.size_y * 0.5, self.center_z),
+            Quaternion.identity,
+            Vec3.init(self.size_x, self.size_y, self.size_z),
+        );
+    }
 };
 
 pub const brick_dungeon_walls = [_]WallSegment{
@@ -94,10 +103,6 @@ pub const brick_dungeon_walls = [_]WallSegment{
     WallSegment.init(0.0, -15.0, 13.2, wall_height, wall_thickness),
     WallSegment.init(-7.0, -10.5, wall_thickness, wall_height, 8.2),
     WallSegment.init(7.0, -10.5, wall_thickness, wall_height, 8.2),
-    // South Garden outer walls (west x = -7, east x = +7, low south parapet z = +15).
-    WallSegment.init(-7.0, 10.5, wall_thickness, wall_height, 8.2),
-    WallSegment.init(7.0, 10.5, wall_thickness, wall_height, 8.2),
-    WallSegment.init(0.0, 15.0, 13.2, parapet_height, wall_thickness),
     // West doorway divider at x = -7 (3.2m open doorway z in [-1.6, 1.6]).
     WallSegment.init(-7.0, -3.9, wall_thickness, wall_height, 3.4),
     WallSegment.init(-7.0, 3.9, wall_thickness, wall_height, 3.4),
@@ -127,7 +132,60 @@ const PillarSpec = struct {
     z: f32,
     width: f32 = 0.85,
     height: f32 = 2.85,
+
+    fn shaftTransform(self: PillarSpec) Transform {
+        return Transform.init(
+            Vec3.init(self.x, self.height * 0.5, self.z),
+            Quaternion.identity,
+            Vec3.init(self.width, self.height, self.width),
+        );
+    }
+
+    fn plinthTransform(self: PillarSpec) Transform {
+        return Transform.init(
+            Vec3.init(self.x, 0.14, self.z),
+            Quaternion.identity,
+            Vec3.init(self.width + 0.28, 0.28, self.width + 0.28),
+        );
+    }
 };
+
+const courtyard_floor_transform = floorTransform(0.0, 0.0, 14.0, 12.0);
+const shrine_floor_transform = floorTransform(0.0, -10.5, 14.0, 9.0);
+/// Open ground around the building and under it, a centimeter below the room floors that cover it.
+const garden_ground_transform = Transform.init(
+    Vec3.init(0.0, -0.21, 10.0),
+    Quaternion.identity,
+    Vec3.init(garden_ground_size_meters, 0.4, garden_ground_size_meters),
+);
+const west_floor_transform = floorTransform(-12.0, 0.0, 10.0, 12.0);
+const east_floor_transform = floorTransform(12.0, 0.0, 10.0, 12.0);
+const shrine_dais_transform = Transform.init(
+    Vec3.init(0.0, 0.16, -12.4),
+    Quaternion.identity,
+    Vec3.init(5.4, 0.32, 3.0),
+);
+const receiver_column_transforms = [_]Transform{
+    receiverColumnTransform(-1.8),
+    receiverColumnTransform(1.8),
+};
+
+/// The top surface sits at `y = 0.0`.
+fn floorTransform(center_x: f32, center_z: f32, size_x: f32, size_z: f32) Transform {
+    return Transform.init(
+        Vec3.init(center_x, -0.2, center_z),
+        Quaternion.identity,
+        Vec3.init(size_x, 0.4, size_z),
+    );
+}
+
+fn receiverColumnTransform(center_x: f32) Transform {
+    return Transform.init(
+        Vec3.init(center_x, 0.85, -9.2),
+        Quaternion.identity,
+        Vec3.init(0.70, 1.70, 0.70),
+    );
+}
 
 pub const pillars = [_]PillarSpec{
     // Outer & junction corner pilasters (wider + taller than walls to avoid Z-fighting).
@@ -141,8 +199,6 @@ pub const pillars = [_]PillarSpec{
     .{ .x = 7.0, .z = 6.0, .width = 0.95, .height = 1.85 },
     .{ .x = -7.0, .z = -15.0, .width = 0.95, .height = 2.95 },
     .{ .x = 7.0, .z = -15.0, .width = 0.95, .height = 2.95 },
-    .{ .x = -7.0, .z = 15.0, .width = 0.95, .height = 1.60 },
-    .{ .x = 7.0, .z = 15.0, .width = 0.95, .height = 1.60 },
     // Doorway jamb pillars (West, East, North, and South entrance).
     .{ .x = -7.0, .z = -1.9, .width = 0.88, .height = 2.95 },
     .{ .x = -7.0, .z = 1.9, .width = 0.88, .height = 2.95 },
@@ -165,6 +221,87 @@ pub const pillars = [_]PillarSpec{
     .{ .x = -3.8, .z = -10.4, .width = 0.82, .height = 2.90 },
     .{ .x = 3.8, .z = -10.4, .width = 0.82, .height = 2.90 },
 };
+
+/// Axis-aligned box in world-space meters.
+const RoofBlock = struct {
+    min: Vec3,
+    max: Vec3,
+
+    fn size(self: RoofBlock) Vec3 {
+        return self.max.sub(self.min);
+    }
+
+    fn transform(self: RoofBlock) Transform {
+        return Transform.init(
+            self.min.add(self.max).scale(0.5),
+            Quaternion.identity,
+            self.size(),
+        );
+    }
+
+    fn slab(min_x: f32, min_z: f32, max_x: f32, max_z: f32) RoofBlock {
+        return .{
+            .min = Vec3.init(min_x, roof_underside_meters, min_z),
+            .max = Vec3.init(max_x, roof_top_meters, max_z),
+        };
+    }
+
+    /// Carries the roof along the garden side, where the walls only reach up to the parapet.
+    fn gardenPost(center_x: f32) RoofBlock {
+        const half_width: f32 = 0.25;
+        return .{
+            .min = Vec3.init(center_x - half_width, parapet_height - 0.05, 6.0 - half_width),
+            .max = Vec3.init(center_x + half_width, roof_underside_meters, 6.0 + half_width),
+        };
+    }
+};
+
+// The walls end inside the roof, so no moonlight slips in between them.
+const roof_underside_meters: f32 = wall_height - 0.05;
+const roof_top_meters: f32 = 3.15;
+
+/// Square opening above the courtyard. The moon stands in the north-west, so its light lands
+/// about two meters south-east of the opening, in the middle of the floor.
+const roof_opening = .{ .min_x = -3.6, .min_z = -3.6, .max_x = 0.4, .max_z = 0.4 };
+
+/// Flat roof over every room but the garden, reaching 0.55 m past the wall center lines.
+const roof_blocks = blk: {
+    @setEvalBranchQuota(10_000);
+    break :blk [_]RoofBlock{
+        // West wing, courtyard and east wing, in four pieces around the opening.
+        RoofBlock.slab(-17.55, -6.55, roof_opening.min_x, 6.55),
+        RoofBlock.slab(roof_opening.max_x, -6.55, 17.55, 6.55),
+        RoofBlock.slab(roof_opening.min_x, -6.55, roof_opening.max_x, roof_opening.min_z),
+        RoofBlock.slab(roof_opening.min_x, roof_opening.max_z, roof_opening.max_x, 6.55),
+        // Shrine.
+        RoofBlock.slab(-7.55, -15.55, 7.55, -6.55),
+        RoofBlock.gardenPost(-17.0),
+        RoofBlock.gardenPost(-12.0),
+        RoofBlock.gardenPost(-7.0),
+        RoofBlock.gardenPost(-2.1),
+        RoofBlock.gardenPost(2.1),
+        RoofBlock.gardenPost(7.0),
+        RoofBlock.gardenPost(12.0),
+        RoofBlock.gardenPost(17.0),
+    };
+};
+
+comptime {
+    // Taller pillars would poke through the roof.
+    for (pillars) |pillar| assert(pillar.height < roof_top_meters);
+}
+
+/// Horizontal distance from the building: 0 anywhere under its roof, eaves aside.
+pub fn distanceFromBuilding(position: Vec3) f32 {
+    const wings_x = @max(@abs(position.x) - 17.0, 0.0);
+    const wings_z = @max(@abs(position.z) - 6.0, 0.0);
+    const shrine_x = @max(@abs(position.x) - 7.0, 0.0);
+    const shrine_z = @max(@max(-15.0 - position.z, position.z + 6.0), 0.0);
+    return @min(
+        @sqrt(wings_x * wings_x + wings_z * wings_z),
+        @sqrt(shrine_x * shrine_x + shrine_z * shrine_z),
+    );
+}
 
 pub fn loadPBRTextureSet(
     io: std.Io,
@@ -279,8 +416,8 @@ pub fn loadDungeonAssets(
     const courtyard_floor = try renderer.createMesh(&courtyard_floor_vertices, &unit_cube_indices);
     const wing_floor = try renderer.createMesh(&wing_floor_vertices, &unit_cube_indices);
     const shrine_floor = try renderer.createMesh(&shrine_floor_vertices, &unit_cube_indices);
-    const mud_garden_floor = try renderer.createMesh(
-        &mud_garden_floor_vertices,
+    const garden_ground = try renderer.createMesh(
+        &garden_ground_vertices,
         &unit_cube_indices,
     );
 
@@ -335,14 +472,14 @@ pub fn loadDungeonAssets(
         metal_meters_per_tile,
     );
     const receiver_column = try renderer.createMesh(&receiver_column_vertices, &unit_cube_indices);
+    var roof: [roof_blocks.len]MeshHandle = undefined;
+    for (roof_blocks, &roof) |block, *mesh| {
+        const size = block.size();
+        const vertices =
+            makeWorldScaledBoxVertices(size.x, size.y, size.z, brick_meters_per_tile);
+        mesh.* = try renderer.createMesh(&vertices, &unit_cube_indices);
+    }
     const cube = try renderer.createMesh(&unit_cube_vertices, &unit_cube_indices);
-
-    const character_large = try renderer.loadSkinnedGLB(
-        io,
-        gpa,
-        "assets/mesh/character-large.glb",
-        .{},
-    );
 
     const monogram = fr.Renderer.monogram;
     const font = try renderer.createTexturePremultipliedSRGB(gpa, .{
@@ -356,13 +493,14 @@ pub fn loadDungeonAssets(
         .courtyard_floor = courtyard_floor,
         .wing_floor = wing_floor,
         .shrine_floor = shrine_floor,
-        .mud_garden_floor = mud_garden_floor,
+        .garden_ground = garden_ground,
         .brick_walls = brick_walls,
         .metal_walls = metal_walls,
         .pillar_shaft = pillar_shaft,
         .pillar_plinth = pillar_plinth,
         .shrine_dais = shrine_dais,
         .receiver_column = receiver_column,
+        .roof = roof,
         .cube = cube,
         .cobblestone_srgb = cobblestone_srgb,
         .courtyard_wet_orm = procedural_surface.courtyard_wet_orm,
@@ -371,9 +509,47 @@ pub fn loadDungeonAssets(
         .mud = mud,
         .marble = marble,
         .metal = metal,
-        .character_large = character_large,
         .font = font,
     };
+}
+
+/// Height map of everything `recordDungeonArchitecture` draws without the courtyard pedestals,
+/// plus `props`, which are transforms of unit cubes. The roof stays out: everything under it
+/// would count as solid, and it is above every light anyway. Takes a few milliseconds.
+pub fn bakeSceneryHeightMap(gpa: std.mem.Allocator, props: []const Transform) !HeightMap {
+    // The outer walls reach about half a meter past the room bounds.
+    var height_map = try HeightMap.init(
+        gpa,
+        .{ .min_x = -17.6, .min_z = -15.6, .max_x = 17.6, .max_z = 15.6 },
+        0.05,
+    );
+    errdefer height_map.deinit(gpa);
+
+    const single_boxes = [_]Transform{
+        courtyard_floor_transform,
+        shrine_floor_transform,
+        garden_ground_transform,
+        west_floor_transform,
+        east_floor_transform,
+        shrine_dais_transform,
+    };
+    bakeBoxes(&height_map, &single_boxes);
+    bakeBoxes(&height_map, &receiver_column_transforms);
+    bakeBoxes(&height_map, props);
+    for (brick_dungeon_walls ++ metallic_accent_walls) |wall| {
+        bakeBoxes(&height_map, &.{wall.transform()});
+    }
+    for (pillars) |pillar| {
+        bakeBoxes(&height_map, &.{ pillar.shaftTransform(), pillar.plinthTransform() });
+    }
+    height_map.buildLevels();
+    return height_map;
+}
+
+fn bakeBoxes(height_map: *HeightMap, transforms: []const Transform) void {
+    for (transforms) |transform| {
+        height_map.addMesh(&unit_cube_vertices, &unit_cube_indices, transform);
+    }
 }
 
 /// Records the five-room dungeon architecture (floors, brick/metal walls, pilasters, pillars,
@@ -396,7 +572,7 @@ pub fn recordDungeonArchitecture(
     });
     command_buffer.pushMesh(
         assets.courtyard_floor,
-        Transform.init(Vec3.init(0.0, -0.2, 0.0), Quaternion.identity, Vec3.init(14.0, 0.4, 12.0)),
+        courtyard_floor_transform,
         courtyard_floor_material,
     );
 
@@ -411,15 +587,11 @@ pub fn recordDungeonArchitecture(
     });
     command_buffer.pushMesh(
         assets.shrine_floor,
-        Transform.init(
-            Vec3.init(0.0, -0.2, -10.5),
-            Quaternion.identity,
-            Vec3.init(14.0, 0.4, 9.0),
-        ),
+        shrine_floor_transform,
         shrine_floor_material,
     );
 
-    const south_garden_floor_material = command_buffer.pushMaterial(.{
+    const garden_ground_material = command_buffer.pushMaterial(.{
         .base_color = .{ 1.0, 1.0, 1.0, 1.0 },
         .roughness = 0.95,
         .metallic = 0.0,
@@ -430,13 +602,9 @@ pub fn recordDungeonArchitecture(
         .normal_texture = assets.mud.normal,
     });
     command_buffer.pushMesh(
-        assets.mud_garden_floor,
-        Transform.init(
-            Vec3.init(0.0, -0.2, 10.5),
-            Quaternion.identity,
-            Vec3.init(14.0, 0.4, 9.0),
-        ),
-        south_garden_floor_material,
+        assets.garden_ground,
+        garden_ground_transform,
+        garden_ground_material,
     );
 
     const west_floor_material = command_buffer.pushMaterial(.{
@@ -450,11 +618,7 @@ pub fn recordDungeonArchitecture(
     });
     command_buffer.pushMesh(
         assets.wing_floor,
-        Transform.init(
-            Vec3.init(-12.0, -0.2, 0.0),
-            Quaternion.identity,
-            Vec3.init(10.0, 0.4, 12.0),
-        ),
+        west_floor_transform,
         west_floor_material,
     );
 
@@ -469,11 +633,7 @@ pub fn recordDungeonArchitecture(
     });
     command_buffer.pushMesh(
         assets.wing_floor,
-        Transform.init(
-            Vec3.init(12.0, -0.2, 0.0),
-            Quaternion.identity,
-            Vec3.init(10.0, 0.4, 12.0),
-        ),
+        east_floor_transform,
         east_floor_material,
     );
 
@@ -491,11 +651,7 @@ pub fn recordDungeonArchitecture(
     for (brick_dungeon_walls, 0..) |wall, index| {
         command_buffer.pushMesh(
             assets.brick_walls[index],
-            Transform.init(
-                Vec3.init(wall.center_x, wall.size_y * 0.5, wall.center_z),
-                Quaternion.identity,
-                Vec3.init(wall.size_x, wall.size_y, wall.size_z),
-            ),
+            wall.transform(),
             brick_wall_material,
         );
     }
@@ -513,11 +669,7 @@ pub fn recordDungeonArchitecture(
     for (metallic_accent_walls, 0..) |wall, index| {
         command_buffer.pushMesh(
             assets.metal_walls[index],
-            Transform.init(
-                Vec3.init(wall.center_x, wall.size_y * 0.5, wall.center_z),
-                Quaternion.identity,
-                Vec3.init(wall.size_x, wall.size_y, wall.size_z),
-            ),
+            wall.transform(),
             metallic_wall_material,
         );
     }
@@ -555,31 +707,19 @@ pub fn recordDungeonArchitecture(
     for (pillars) |pillar| {
         command_buffer.pushMesh(
             assets.pillar_shaft,
-            Transform.init(
-                Vec3.init(pillar.x, pillar.height * 0.5, pillar.z),
-                Quaternion.identity,
-                Vec3.init(pillar.width, pillar.height, pillar.width),
-            ),
+            pillar.shaftTransform(),
             pillar_material,
         );
         command_buffer.pushMesh(
             assets.pillar_plinth,
-            Transform.init(
-                Vec3.init(pillar.x, 0.14, pillar.z),
-                Quaternion.identity,
-                Vec3.init(pillar.width + 0.28, 0.28, pillar.width + 0.28),
-            ),
+            pillar.plinthTransform(),
             plinth_material,
         );
     }
 
     command_buffer.pushMesh(
         assets.shrine_dais,
-        Transform.init(
-            Vec3.init(0.0, 0.16, -12.4),
-            Quaternion.identity,
-            Vec3.init(5.4, 0.32, 3.0),
-        ),
+        shrine_dais_transform,
         dais_material,
     );
     if (include_courtyard_pedestals) {
@@ -615,22 +755,42 @@ pub fn recordDungeonArchitecture(
     });
     command_buffer.pushMesh(
         assets.receiver_column,
-        Transform.init(
-            Vec3.init(-1.8, 0.85, -9.2),
-            Quaternion.identity,
-            Vec3.init(0.70, 1.70, 0.70),
-        ),
+        receiver_column_transforms[0],
         receiver_material,
     );
     command_buffer.pushMesh(
         assets.receiver_column,
-        Transform.init(
-            Vec3.init(1.8, 0.85, -9.2),
-            Quaternion.identity,
-            Vec3.init(0.70, 1.70, 0.70),
-        ),
+        receiver_column_transforms[1],
         receiver_material,
     );
+}
+
+/// Records the roof. While `is_visible` is false only its shadow remains, so a camera above it sees
+/// into the rooms, and moonlight still comes in through the opening alone.
+pub fn recordRoof(
+    command_buffer: *CommandBuffer3D,
+    assets: DungeonAssets,
+    is_visible: bool,
+) void {
+    if (!is_visible) {
+        for (roof_blocks, assets.roof) |block, mesh| {
+            command_buffer.pushMeshShadowOnly(mesh, block.transform());
+        }
+        return;
+    }
+
+    const roof_material = command_buffer.pushMaterial(.{
+        .base_color = .{ 0.46, 0.47, 0.52, 1.0 },
+        .roughness = 1.0,
+        .metallic = 0.0,
+        .occlusion_strength = 0.85,
+        .base_color_texture = assets.bricks.base_color,
+        .orm_texture = assets.bricks.orm,
+        .normal_texture = assets.bricks.normal,
+    });
+    for (roof_blocks, assets.roof) |block, mesh| {
+        command_buffer.pushMesh(mesh, block.transform(), roof_material);
+    }
 }
 
 pub fn buildSceneLighting(light_elapsed_seconds: f32, sun_enabled: bool) Lighting3D {
@@ -662,6 +822,17 @@ pub fn buildSceneLighting(light_elapsed_seconds: f32, sun_enabled: bool) Lightin
         .light_color = Vec3.init(4.5, 4.3, 4.0),
         .sky_ambient = Vec3.init(0.12, 0.17, 0.26),
         .ground_ambient = Vec3.init(0.05, 0.04, 0.035),
+    };
+}
+
+/// Dim blue light from the north-west, for outdoor nights at the indoor exposure.
+pub fn buildMoonLighting() Lighting3D {
+    return .{
+        // 48 degrees above the horizon. North is -Z and west is -X.
+        .to_light = Vec3.init(-0.5, 0.8, -0.5).normalize(),
+        .light_color = Vec3.init(0.158, 0.220, 0.374),
+        .sky_ambient = Vec3.init(0.0026, 0.0040, 0.0074),
+        .ground_ambient = Vec3.zero,
     };
 }
 
@@ -1429,7 +1600,12 @@ pub const unit_cube_vertices = makeUnitBoxVertices(1.0, 1.0, 1.0, 1.0);
 const courtyard_floor_vertices = makeUnitBoxVertices(7.0, 6.0, 7.0, 0.2);
 const wing_floor_vertices = makeWorldScaledBoxVertices(10.0, 0.4, 12.0, marble_meters_per_tile);
 const shrine_floor_vertices = makeWorldScaledBoxVertices(14.0, 0.4, 9.0, marble_meters_per_tile);
-const mud_garden_floor_vertices = makeWorldScaledBoxVertices(14.0, 0.4, 9.0, mud_meters_per_tile);
+const garden_ground_vertices = makeWorldScaledBoxVertices(
+    garden_ground_size_meters,
+    0.4,
+    garden_ground_size_meters,
+    mud_meters_per_tile,
+);
 
 pub const unit_cube_indices = [_]u32{
     0,  1,  2,  0,  2,  3,

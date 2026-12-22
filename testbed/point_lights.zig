@@ -1,10 +1,14 @@
 //! Analytical point-light testbed sharing the five-room dungeon architecture from `gpu_3d`.
 //!
 //! Exercises the three primary ARPG light archetypes together:
-//! - One unshadowed player light radius following the T-pose character (movable with ESDF).
-//! - Screen-space-shadowed wall torches (glowing cubes on doorway jambs and walls).
-//! - Swarms of drifting unshadowed fireflies across all five rooms (stress-testing culling,
+//! - The player's light radius following the character (movable with ESDF).
+//! - Shadowed flames: wall torches, and a campfire in the garden with people and foxes around it.
+//! - Swarms of drifting unshadowed fireflies in the other rooms (stress-testing culling,
 //!   priority/downgrade budgets, multi-light specular, and live GPU pass timings).
+//!
+//! A roof covers the building, and an open garden surrounds it. The roof is only drawn while the
+//! hero is outside, but it always keeps moonlight out, except through the opening above the
+//! courtyard.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -14,6 +18,8 @@ const fr = @import("fracture");
 const Vec3 = fr.math.Vec3;
 const Quaternion = fr.math.Quaternion;
 const Transform = fr.math.Transform;
+const Mat4 = fr.math.Mat4;
+const animation = fr.animation;
 const Renderer = fr.Renderer;
 const PointLight3D = Renderer.PointLight3D;
 const VulkanRenderer = fr.VulkanRenderer;
@@ -26,10 +32,26 @@ const CommandBuffer3D = Renderer.CommandBuffer3D;
 const DrawStats3D = Renderer.DrawStats3D;
 
 const dungeon = @import("dungeon_scene.zig");
+const idle_people = @import("idle_people.zig");
+const roaming_fox = @import("roaming_fox.zig");
 const DungeonAssets = dungeon.DungeonAssets;
 const SceneCamera = dungeon.SceneCamera;
 const WorkTimingHistory = dungeon.WorkTimingHistory;
 const WorkTimingSummary = dungeon.WorkTimingSummary;
+
+const Sky = enum {
+    night,
+    moon,
+    sun,
+
+    fn next(self: Sky) Sky {
+        return switch (self) {
+            .night => .moon,
+            .moon => .sun,
+            .sun => .night,
+        };
+    }
+};
 
 const firefly_count_steps = [_]u32{ 64, 128, 200, 0, 24 };
 const firefly_count_max: u32 = 200;
@@ -83,9 +105,9 @@ const TorchSpec = struct {
     phase: f32,
 };
 
-// Wall-mounted torches offset ~0.35 m from each brick/metal wall face so the wall behind them
-// never self-occludes the screen-space shadow raymarch. The East Alchemist Chamber is left torch-
-// free to showcase its emerald and magenta fireflies without overhead torchlight.
+// Wall-mounted torches ~0.35 m in front of each brick/metal wall face. The East Alchemist Chamber
+// is left torch-free to showcase its emerald and magenta fireflies without overhead torchlight,
+// and the southern room because the campfire lights it.
 const wall_torches = [_]TorchSpec{
     // Courtyard doorway jambs (cast shadows across the four freestanding courtyard columns).
     .{
@@ -162,31 +184,65 @@ const wall_torches = [_]TorchSpec{
         .radius = 7.2,
         .phase = 3.9,
     },
-    // South Mud Garden.
-    .{
-        .room = .south,
-        .position = .{ .x = -6.30, .y = 1.90, .z = 10.5 },
-        .mount_offset = .{ .x = -0.26, .y = 0.0, .z = 0.0 },
-        .color = .{ .x = 1.0, .y = 0.62, .z = 0.22 },
-        .intensity = 3.6,
-        .radius = 6.8,
-        .phase = 4.7,
-    },
-    .{
-        .room = .south,
-        .position = .{ .x = 6.30, .y = 1.90, .z = 10.5 },
-        .mount_offset = .{ .x = 0.26, .y = 0.0, .z = 0.0 },
-        .color = .{ .x = 1.0, .y = 0.60, .z = 0.20 },
-        .intensity = 3.6,
-        .radius = 6.8,
-        .phase = 5.6,
-    },
+};
+
+const campfire_position: Vec3 = .{ .x = 0.0, .y = 0.0, .z = 11.0 };
+const campfire_color: Vec3 = .{ .x = 1.0, .y = 0.47, .z = 0.14 };
+const campfire_stone_count: u32 = 9;
+
+/// Ring of stones around the campfire. They never move, so they are part of the height map.
+const campfire_stones: [campfire_stone_count]Transform = blk: {
+    @setEvalBranchQuota(10_000);
+    var stones: [campfire_stone_count]Transform = undefined;
+    for (&stones, 0..) |*stone, index| {
+        const step: f32 = @floatFromInt(index);
+        const angle = step * (2.0 * std.math.pi / @as(f32, campfire_stone_count));
+        // Uneven sizes, so the ring does not look machined.
+        const size = 0.20 + 0.05 * @sin(step * 2.6);
+        stone.* = Transform.init(
+            Vec3.init(
+                campfire_position.x + 0.62 * @cos(angle),
+                size * 0.35,
+                campfire_position.z + 0.62 * @sin(angle),
+            ),
+            Quaternion.rotateY(step * 1.7),
+            Vec3.init(size * 1.25, size * 0.9, size),
+        );
+    }
+    break :blk stones;
+};
+
+const CampfireGuest = struct { x: f32, z: f32 };
+
+/// People standing around the campfire, facing it: two close enough to cast a shadow, and one
+/// too far away. The near side stays open, so the camera sees their lit fronts.
+const campfire_guests = [_]CampfireGuest{
+    .{ .x = -1.3, .z = 9.2 },
+    .{ .x = -2.0, .z = 12.1 },
+    .{ .x = 4.6, .z = 12.6 },
+};
+
+/// The hero and the campfire's guests, as they stand this frame.
+const PeopleFrame = struct {
+    model: Renderer.SkinnedModelHandle,
+    hero_skin: Renderer.SkinHandle,
+    guest_skins: [campfire_guests.len]Renderer.SkinHandle,
+};
+
+/// Everything foxes have to walk around.
+const fox_obstacles: [1 + campfire_guests.len]roaming_fox.Obstacle = blk: {
+    var obstacles: [1 + campfire_guests.len]roaming_fox.Obstacle = undefined;
+    obstacles[0] = .{ .x = campfire_position.x, .z = campfire_position.z, .radius_meters = 1.6 };
+    for (campfire_guests, obstacles[1..]) |guest, *obstacle| {
+        obstacle.* = .{ .x = guest.x, .z = guest.z, .radius_meters = 0.85 };
+    }
+    break :blk obstacles;
 };
 
 const RoomSpec = struct {
     bounds: PointLight3D.RoomBounds,
-    firefly_color_a: Vec3,
-    firefly_color_b: Vec3,
+    /// Each firefly gets a mix of the two. `null` keeps fireflies out of the room.
+    firefly_colors: ?[2]Vec3,
 };
 
 comptime {
@@ -204,8 +260,10 @@ const room_specs = [_]RoomSpec{
             .max_x = 7.0,
             .max_z = 6.0,
         },
-        .firefly_color_a = .{ .x = 1.0, .y = 0.62, .z = 0.06 },
-        .firefly_color_b = .{ .x = 1.0, .y = 0.32, .z = 0.04 },
+        .firefly_colors = .{
+            .{ .x = 1.0, .y = 0.62, .z = 0.06 },
+            .{ .x = 1.0, .y = 0.32, .z = 0.04 },
+        },
     },
     // West Arcane Sanctum: electric cyan and arcane violet wisps.
     .{
@@ -215,8 +273,10 @@ const room_specs = [_]RoomSpec{
             .max_x = -7.0,
             .max_z = 6.0,
         },
-        .firefly_color_a = .{ .x = 0.06, .y = 0.84, .z = 1.0 },
-        .firefly_color_b = .{ .x = 0.48, .y = 0.18, .z = 1.0 },
+        .firefly_colors = .{
+            .{ .x = 0.06, .y = 0.84, .z = 1.0 },
+            .{ .x = 0.48, .y = 0.18, .z = 1.0 },
+        },
     },
     // East Alchemist Chamber: vivid emerald and neon magenta motes.
     .{
@@ -226,8 +286,10 @@ const room_specs = [_]RoomSpec{
             .max_x = 17.0,
             .max_z = 6.0,
         },
-        .firefly_color_a = .{ .x = 0.08, .y = 1.0, .z = 0.24 },
-        .firefly_color_b = .{ .x = 1.0, .y = 0.10, .z = 0.68 },
+        .firefly_colors = .{
+            .{ .x = 0.08, .y = 1.0, .z = 0.24 },
+            .{ .x = 1.0, .y = 0.10, .z = 0.68 },
+        },
     },
     // North Crimson Shrine: crimson ruby and molten gold sparks.
     .{
@@ -237,19 +299,20 @@ const room_specs = [_]RoomSpec{
             .max_x = 7.0,
             .max_z = -6.0,
         },
-        .firefly_color_a = .{ .x = 1.0, .y = 0.12, .z = 0.08 },
-        .firefly_color_b = .{ .x = 1.0, .y = 0.64, .z = 0.08 },
+        .firefly_colors = .{
+            .{ .x = 1.0, .y = 0.12, .z = 0.08 },
+            .{ .x = 1.0, .y = 0.64, .z = 0.08 },
+        },
     },
-    // South Mud Garden: spring lime and warm honey fireflies.
+    // Garden south of the building: the campfire is its only light, so no fireflies.
     .{
         .bounds = .{
-            .min_x = -7.0,
+            .min_x = -50.0,
             .min_z = 6.0,
-            .max_x = 7.0,
-            .max_z = 15.0,
+            .max_x = 50.0,
+            .max_z = 60.0,
         },
-        .firefly_color_a = .{ .x = 0.54, .y = 1.0, .z = 0.08 },
-        .firefly_color_b = .{ .x = 1.0, .y = 0.68, .z = 0.08 },
+        .firefly_colors = null,
     },
 };
 
@@ -270,9 +333,16 @@ fn buildFireflies() [firefly_count_max]Firefly {
     var prng = std.Random.DefaultPrng.init(0x5EED_F12E_F11E);
     const random = prng.random();
 
-    for (&fireflies, 0..) |*firefly, index| {
-        const room: Room = @fromBackingInt(@intCast(index % room_specs.len));
-        const spec = room_specs[index % room_specs.len];
+    var next_room_index: u32 = 0;
+    for (&fireflies) |*firefly| {
+        // Take turns, so the first N fireflies are spread evenly for every N.
+        while (room_specs[@as(usize, next_room_index)].firefly_colors == null) {
+            next_room_index = (next_room_index + 1) % @as(u32, room_specs.len);
+        }
+        const room: Room = @fromBackingInt(next_room_index);
+        const spec = room_specs[@as(usize, next_room_index)];
+        next_room_index = (next_room_index + 1) % @as(u32, room_specs.len);
+        const color_a, const color_b = spec.firefly_colors.?;
         const wall_margin_meters: f32 = 1.0;
         const min_x = spec.bounds.min_x + wall_margin_meters;
         const max_x = spec.bounds.max_x - wall_margin_meters;
@@ -284,12 +354,9 @@ fn buildFireflies() [firefly_count_max]Firefly {
 
         const tint_t = random.float(f32);
         const color = Vec3.init(
-            spec.firefly_color_a.x +
-                (spec.firefly_color_b.x - spec.firefly_color_a.x) * tint_t,
-            spec.firefly_color_a.y +
-                (spec.firefly_color_b.y - spec.firefly_color_a.y) * tint_t,
-            spec.firefly_color_a.z +
-                (spec.firefly_color_b.z - spec.firefly_color_a.z) * tint_t,
+            color_a.x + (color_b.x - color_a.x) * tint_t,
+            color_a.y + (color_b.y - color_a.y) * tint_t,
+            color_a.z + (color_b.z - color_a.z) * tint_t,
         );
         firefly.* = .{
             .room = room,
@@ -337,7 +404,7 @@ const Room = enum(u32) {
             .west => Vec3.init(-10.5, 0.0, 0.0),
             .east => Vec3.init(11.0, 0.0, -2.5),
             .shrine => Vec3.init(0.0, 0.0, -9.8),
-            .south => Vec3.init(0.0, 0.0, 10.5),
+            .south => Vec3.init(3.2, 0.0, 9.0),
         };
     }
 };
@@ -416,7 +483,7 @@ const SceneInput = struct {
         quit: bool = false,
         toggle_fullscreen: bool = false,
         toggle_pause: bool = false,
-        toggle_sun: bool = false,
+        cycle_sky: bool = false,
         toggle_character_light: bool = false,
         toggle_torches: bool = false,
         toggle_torch_shadows: bool = false,
@@ -425,6 +492,7 @@ const SceneInput = struct {
         toggle_camera_mode: bool = false,
         toggle_gi: bool = false,
         toggle_gi_specular: bool = false,
+        toggle_gi_multi_bounce: bool = false,
         cycle_render_scale: bool = false,
         toggle_look_preset: bool = false,
         toggle_bloom: bool = false,
@@ -465,7 +533,7 @@ const SceneInput = struct {
                             if (event == .key_pressed) action.toggle_pause = true;
                         },
                         .n => {
-                            if (event == .key_pressed) action.toggle_sun = true;
+                            if (event == .key_pressed) action.cycle_sky = true;
                         },
                         .k => {
                             if (event == .key_pressed) action.toggle_character_light = true;
@@ -490,6 +558,9 @@ const SceneInput = struct {
                         },
                         .x => {
                             if (event == .key_pressed) action.toggle_gi_specular = true;
+                        },
+                        .y => {
+                            if (event == .key_pressed) action.toggle_gi_multi_bounce = true;
                         },
                         .u => {
                             if (event == .key_pressed) action.cycle_render_scale = true;
@@ -617,13 +688,46 @@ pub fn main(init: std.process.Init) !void {
 
     const assets = try dungeon.loadDungeonAssets(io, gpa, &renderer);
     const fireflies = buildFireflies();
+    {
+        // A shipped level would load this from a file its build step baked.
+        var height_map = try dungeon.bakeSceneryHeightMap(gpa, &campfire_stones);
+        defer height_map.deinit(gpa);
+        try renderer.setSceneryHeightMap(&height_map);
+    }
+
+    var animation_store = try animation.AnimationStore.init(gpa, .{});
+    defer animation_store.deinit(gpa);
+    const fox_assets = try roaming_fox.loadFoxAssets(io, gpa, &renderer, &animation_store);
+    const fox_node_count = animation_store.skeletonNodeCount(fox_assets.skeleton);
+    const fox_joint_count = animation_store.skeletonJointCount(fox_assets.skeleton);
+    assert(fox_joint_count == renderer.skinnedModelJointCount(fox_assets.model));
+
+    var fox_poses = try animation.PoseStorage.init(
+        gpa,
+        1 + roaming_fox.roaming_fox_count, // The foxes' slots start at 1.
+        fox_node_count,
+    );
+    defer fox_poses.deinit(gpa);
+    var pose_workspace = try animation.PoseWorkspace.init(gpa, fox_node_count);
+    defer pose_workspace.deinit(gpa);
+    var foxes = roaming_fox.initRoamingFoxes(fox_assets, &fox_obstacles);
+    var fox_skin_matrices: [Renderer.skin_joint_count_max]Mat4 = undefined;
+    const person_assets =
+        try idle_people.loadPersonAssets(io, gpa, &renderer, &animation_store);
+    var people = try idle_people.IdlePeople.init(
+        gpa,
+        &animation_store,
+        person_assets,
+        1 + campfire_guests.len, // The hero comes first.
+    );
+    defer people.deinit(gpa);
 
     std.log.info(
         "Controls: ESDF move hero (ARPG) / pan (Orbit), 1-5 room jump, Scroll zoom, " ++
-            "C ARPG/Orbit, R reset, N sun, K hero light, L torches, H torch shadows, " ++
-            "Q firefly count, G GI, X specular GI, V debug view, U render scale, " ++
-            "T AgX look, B bloom, [/] exposure EV, M GPU pass timings, Tab HUD, Space pause, " ++
-            "Alt+Enter fullscreen, Esc quit",
+            "C ARPG/Orbit, R reset, N night/moon/sun, K hero light, L flames, H flame shadows, " ++
+            "Q firefly count, G GI, X specular GI, Y GI multi-bounce, V debug view, " ++
+            "U render scale, T AgX look, B bloom, [/] exposure EV, M GPU pass timings, " ++
+            "Tab HUD, Space pause, Alt+Enter fullscreen, Esc quit",
         .{},
     );
     platform.setCursorHidden(false);
@@ -637,13 +741,14 @@ pub fn main(init: std.process.Init) !void {
     scene_camera.syncCamera();
 
     var debug_view: DebugView = .lit;
-    var sun_enabled = false;
+    var sky: Sky = .moon;
     var character_light_enabled = true;
     var torches_enabled = true;
     var torch_shadows_enabled = true;
     var firefly_step_index: u32 = 0;
     var gi_enabled = true;
     var gi_specular_enabled = true;
+    var gi_multi_bounce_enabled = (GI3D{}).multi_bounce_enabled;
     var render_scale_preset: RenderScalePreset = .target_720p;
     var use_punchy_look = true;
     var bloom_enabled = true;
@@ -682,15 +787,19 @@ pub fn main(init: std.process.Init) !void {
         last_frame_time = now;
         if (!animation_paused) {
             elapsed_seconds += delta_seconds;
+            for (&foxes) |*fox| {
+                fox.update(&animation_store, fox_assets.clips, &fox_obstacles, delta_seconds);
+            }
+            people.update(&animation_store, delta_seconds);
         }
 
         const action = input.processEvents(events);
         if (action.quit) break;
         if (action.toggle_fullscreen) platform.toggleFullscreen();
         if (action.toggle_pause) animation_paused = !animation_paused;
-        if (action.toggle_sun) {
-            sun_enabled = !sun_enabled;
-            exposure_ev = if (sun_enabled) 0.0 else 3.0;
+        if (action.cycle_sky) {
+            sky = sky.next();
+            exposure_ev = if (sky == .sun) 0.0 else 3.0;
         }
         if (action.toggle_character_light) character_light_enabled = !character_light_enabled;
         if (action.toggle_torches) torches_enabled = !torches_enabled;
@@ -702,6 +811,10 @@ pub fn main(init: std.process.Init) !void {
         if (action.toggle_camera_mode) scene_camera.toggleMode();
         if (action.toggle_gi) gi_enabled = !gi_enabled;
         if (action.toggle_gi_specular) gi_specular_enabled = !gi_specular_enabled;
+        if (action.toggle_gi_multi_bounce) {
+            gi_multi_bounce_enabled = !gi_multi_bounce_enabled;
+            std.log.info("GI multi-bounce: {s}", .{if (gi_multi_bounce_enabled) "on" else "off"});
+        }
         if (action.cycle_render_scale) {
             render_scale_preset = render_scale_preset.next();
         }
@@ -777,15 +890,24 @@ pub fn main(init: std.process.Init) !void {
         const aspect_ratio = @as(f32, @floatFromInt(drawable_size.width)) /
             @as(f32, @floatFromInt(drawable_size.height));
         const view = scene_camera.camera.view3D(aspect_ratio);
-        const lighting = dungeon.buildSceneLighting(0.0, sun_enabled);
-        const shadow: Shadow3D = .{ .enabled = sun_enabled };
+        const roof_cover = roofCover(character_position);
+        var lighting = switch (sky) {
+            .night => dungeon.buildSceneLighting(0.0, false),
+            .moon => dungeon.buildMoonLighting(),
+            .sun => dungeon.buildSceneLighting(0.0, true),
+        };
+        // Sky light has no direction, so the shadow map cannot keep it out of the rooms.
+        lighting.sky_ambient = lighting.sky_ambient.scale(1.0 - roof_cover);
+        lighting.ground_ambient = lighting.ground_ambient.scale(1.0 - roof_cover);
+        const shadow: Shadow3D = .{ .enabled = sky != .night };
         // Cap interior bounce radiance at 1.25 (10.0 after +3 EV exposure) so real near-torch wall
         // bounce passes untouched while moving metallic/wet specular peaks never strobe GI.
         const gi: GI3D = .{
             .enabled = gi_enabled,
             .specular_enabled = gi_specular_enabled,
+            .multi_bounce_enabled = gi_multi_bounce_enabled,
             .probe_spacing = .auto,
-            .max_bounce_radiance = if (sun_enabled) 16.0 else 1.25,
+            .max_bounce_radiance = if (sky == .sun) 16.0 else 1.25,
         };
         const render_scale = render_scale_preset.resolveScale(drawable_size.height);
         const environment: Environment3D = .{
@@ -797,30 +919,68 @@ pub fn main(init: std.process.Init) !void {
                 .look = if (use_punchy_look) .punchy else .default,
                 .bloom = .{
                     .intensity = if (bloom_enabled) 0.06 else 0.0,
-                    .threshold = if (sun_enabled) 1.0 else 0.35,
+                    .threshold = if (sky == .sun) 1.0 else 0.35,
                 },
             },
             .render_scale = render_scale,
-            // The four torches nearest the hero cast shadows.
+            // The four flames nearest the hero cast shadows.
             .point_light_focus = character_position,
         };
 
-        const clear_color = if (sun_enabled) dungeon.background_clear_srgb else fr.Color.black;
+        const clear_color = if (sky == .sun) dungeon.background_clear_srgb else fr.Color.black;
         const command_buffer = renderer.beginDrawing3D(clear_color, view, environment);
         command_buffer.debug_view = debug_view;
 
+        for (&foxes) |*fox| {
+            const skin_matrices = fox_skin_matrices[0..@as(usize, fox_joint_count)];
+            fox.animator.evaluate(
+                &animation_store,
+                &pose_workspace,
+                fox_poses.pose(fox.pose_slot),
+                skin_matrices,
+            );
+            const skin = command_buffer.pushSkinPose(skin_matrices);
+            command_buffer.pushSkinnedModel(fox_assets.model, fox.transform(), skin);
+        }
+
+        var people_frame: PeopleFrame = .{
+            .model = person_assets.model,
+            .hero_skin = people.pushSkinPose(&animation_store, command_buffer, 0),
+            .guest_skins = undefined,
+        };
+        for (&people_frame.guest_skins, 1..) |*skin, person_index| {
+            skin.* = people.pushSkinPose(
+                &animation_store,
+                command_buffer,
+                @intCast(person_index),
+            );
+        }
+
         const active_firefly_count = firefly_count_steps[@as(usize, firefly_step_index)];
         const to_camera_ground = scene_camera.groundForwardAxis().scale(-1.0);
+        // Under an open sky the moon or the sun takes over from the hero's own light.
+        const character_light_fade: f32 = if (!character_light_enabled)
+            0.0
+        else if (sky == .night)
+            1.0
+        else
+            roof_cover;
+        dungeon.recordRoof(
+            command_buffer,
+            assets,
+            dungeon.distanceFromBuilding(scene_camera.target) > 0.0,
+        );
         recordPointLightScene(
             command_buffer,
             assets,
+            &people_frame,
             &fireflies,
             active_firefly_count,
             character_position,
             character_yaw_radians,
             to_camera_ground,
             elapsed_seconds,
-            character_light_enabled,
+            character_light_fade,
             torches_enabled,
             torch_shadows_enabled,
         );
@@ -832,13 +992,14 @@ pub fn main(init: std.process.Init) !void {
                 assets.font,
                 scene_camera.modeLabel(),
                 debug_view,
-                sun_enabled,
+                sky,
                 character_light_enabled,
                 torches_enabled,
                 torch_shadows_enabled,
                 active_firefly_count,
                 gi_enabled,
                 gi_specular_enabled,
+                gi_multi_bounce_enabled,
                 render_scale_preset.label(),
                 render_scale,
                 use_punchy_look,
@@ -886,8 +1047,14 @@ fn updateCharacterMovement(
 
     const direction = camera.groundForwardAxis().scale(forward_axis / length)
         .add(camera.groundRightAxis().scale(right_axis / length));
-    const next_x = std.math.clamp(position.x + direction.x * step, -16.2, 16.2);
-    const next_z = std.math.clamp(position.z + direction.z * step, -14.2, 14.2);
+    // Walls do not stop the hero, but the building's outline does, and so does the garden's far
+    // side, before the ground ends.
+    const building_x_max: f32 = 16.2;
+    const garden_min_z = Room.south.bounds().min_z;
+    const x_max: f32 = if (position.z >= garden_min_z) 30.0 else building_x_max;
+    const next_x = std.math.clamp(position.x + direction.x * step, -x_max, x_max);
+    const z_min: f32 = if (@abs(next_x) > building_x_max) garden_min_z else -14.2;
+    const next_z = std.math.clamp(position.z + direction.z * step, z_min, 40.0);
 
     position.* = Vec3.init(next_x, 0.0, next_z);
     yaw_radians.* = std.math.atan2(direction.x, direction.z);
@@ -895,7 +1062,7 @@ fn updateCharacterMovement(
 
 /// Pushes one copy of `light` per room it reaches: the character's room, plus the next room while
 /// the character approaches the doorway between them.
-fn pushCharacterLight(
+fn pushCharacterFill(
     command_buffer: *CommandBuffer3D,
     character_position: Vec3,
     light: PointLight3D,
@@ -906,6 +1073,12 @@ fn pushCharacterLight(
         room_light.intensity *= characterLightFade(room, character_position);
         command_buffer.pushPointLight(room_light);
     }
+}
+
+/// 1 anywhere in the building, fading to 0 over the first two meters outside.
+fn roofCover(position: Vec3) f32 {
+    const fade_meters: f32 = 2.0;
+    return @max(1.0 - dungeon.distanceFromBuilding(position) / fade_meters, 0.0);
 }
 
 fn characterLightFade(room: Room, character_position: Vec3) f32 {
@@ -921,35 +1094,38 @@ fn characterLightFade(room: Room, character_position: Vec3) f32 {
 fn recordPointLightScene(
     command_buffer: *CommandBuffer3D,
     assets: DungeonAssets,
+    people: *const PeopleFrame,
     fireflies: *const [firefly_count_max]Firefly,
     firefly_count: u32,
     character_position: Vec3,
     character_yaw_radians: f32,
     to_camera_ground: Vec3,
     elapsed_seconds: f32,
-    character_light_enabled: bool,
+    character_light_fade: f32,
     torches_enabled: bool,
     torch_shadows_enabled: bool,
 ) void {
     assert(firefly_count <= firefly_count_max);
+    assert(character_light_fade >= 0.0);
+    assert(character_light_fade <= 1.0);
 
     dungeon.recordDungeonArchitecture(command_buffer, assets, false);
 
-    // T-pose hero character with a small always-on camera-side fill light so vertical torso and
-    // leg faces remain readable even when no overhead or nearby room light hits them directly.
+    // The hero has a small always-on camera-side fill light, so vertical torso and leg faces remain
+    // readable even when no overhead or nearby room light hits them directly.
     const character_transform = Transform.init(
         character_position,
         Quaternion.rotateY(character_yaw_radians),
-        Vec3.splat(0.65),
+        Vec3.splat(idle_people.person_model_scale),
     );
-    command_buffer.pushSkinnedModel(assets.character_large, character_transform, .bind_pose);
+    command_buffer.pushSkinnedModel(people.model, character_transform, people.hero_skin);
 
     const character_fill_position = Vec3.init(
         character_position.x + to_camera_ground.x * 1.15,
         1.45,
         character_position.z + to_camera_ground.z * 1.15,
     );
-    pushCharacterLight(command_buffer, character_position, .{
+    pushCharacterFill(command_buffer, character_position, .{
         .position = character_fill_position,
         .color = Vec3.init(1.0, 0.94, 0.86),
         .intensity = 0.55,
@@ -958,20 +1134,32 @@ fn recordPointLightScene(
         .priority = 205,
     });
 
-    if (character_light_enabled) {
-        // `.fill` so wet floors never reflect a floating bulb above the character's head.
-        pushCharacterLight(command_buffer, character_position, .{
-            .position = Vec3.init(character_position.x, 2.40, character_position.z),
-            .color = Vec3.init(1.0, 0.92, 0.80),
-            .intensity = 2.6,
-            .radius = 7.5,
-            .mode = .fill,
-            .priority = 200,
-        });
-    }
+    // The hero wears a glowing mask: it lights what they face, and their body shades the rest.
+    const mask_position = character_position
+        .add(character_transform.rotation.rotateVector(Vec3.unit_z).scale(0.50))
+        .add(Vec3.unit_y.scale(1.9));
 
-    // Wall-mounted glowing torch cubes; the 4 nearest visible torches to the player win the
-    // shadow-caster budget while farther visible torches downgrade cleanly to unshadowed.
+    // Below the 2.6 m walls and 2.85 m pillars, so everything behind them stays dark. Covers about
+    // three quarters of the screen's width.
+    command_buffer.pushCharacterLight(.{
+        .position = Vec3.init(character_position.x, 2.10, character_position.z),
+        .color = Vec3.init(1.0, 0.92, 0.80),
+        .intensity = 1.5 * character_light_fade,
+        .radius = 11.0,
+        .character_shadows = .{ .origin = mask_position },
+    });
+
+    recordCampfire(
+        command_buffer,
+        assets,
+        people,
+        elapsed_seconds,
+        torches_enabled,
+        torch_shadows_enabled,
+    );
+
+    // Wall-mounted glowing torch cubes; the 4 nearest visible flames to the player win the
+    // shadow-caster budget while farther visible ones downgrade cleanly to unshadowed.
     if (torches_enabled) {
         const sconce_material = command_buffer.pushMaterial(.{
             .base_color = .{ 0.16, 0.16, 0.18, 1.0 },
@@ -1019,13 +1207,15 @@ fn recordPointLightScene(
                 .intensity = torch.intensity * flicker,
                 .radius = torch.radius,
                 .cast_shadows = torch_shadows_enabled,
+                .source_radius_meters = 0.3,
+                .character_shadow_distance_meters = 3.5,
                 .room = torch.room.bounds(),
                 .priority = 150,
             });
         }
     }
 
-    // Floating unshadowed fireflies distributed across all five rooms.
+    // Floating unshadowed fireflies, everywhere but in the campfire room.
     for (fireflies[0..@as(usize, firefly_count)]) |firefly| {
         const phase_x = elapsed_seconds * firefly.drift_frequency.x + firefly.phase;
         const phase_y = elapsed_seconds * firefly.drift_frequency.y + firefly.phase * 1.7;
@@ -1036,9 +1226,8 @@ fn recordPointLightScene(
             firefly.anchor.z + firefly.drift_amplitude.z * @cos(phase_z),
         );
         const pulse = 0.72 + 0.28 * @sin(elapsed_seconds * firefly.pulse_speed + firefly.phase);
-        // Bright saturated emissive (`0.95` pre-exposure, staying below the `1.25` interior GI
-        // bounce cap) lets Radiance Cascades produce smooth colored specular reflections on wet
-        // floors and metallic surfaces while analytical point lights stay diffuse-only.
+        // The point light below supplies the firefly's light and its exact highlight on wet floors.
+        // GI cannot place such a small light precisely, and adds a streak that wobbles as it moves.
         const firefly_material = command_buffer.pushMaterial(.{
             .base_color = .{ firefly.color.x, firefly.color.y, firefly.color.z, 1.0 },
             .emissive_factor = .{
@@ -1049,6 +1238,7 @@ fn recordPointLightScene(
             .roughness = 0.30,
             .metallic = 0.0,
             .cast_shadows = false,
+            .lights_indirect = false,
         });
         command_buffer.pushMesh(
             assets.cube,
@@ -1061,11 +1251,106 @@ fn recordPointLightScene(
             .color = firefly.color,
             .intensity = firefly.base_intensity * pulse,
             .radius = firefly.radius,
-            .mode = .fill,
+            .mode = .fill_with_highlight,
             .room = firefly.room.bounds(),
             .priority = 10,
         });
     }
+}
+
+/// Campfire with its ring of stones and the people around it.
+fn recordCampfire(
+    command_buffer: *CommandBuffer3D,
+    assets: DungeonAssets,
+    people: *const PeopleFrame,
+    elapsed_seconds: f32,
+    is_burning: bool,
+    casts_shadows: bool,
+) void {
+    const stone_material = command_buffer.pushMaterial(.{
+        .base_color = .{ 0.20, 0.19, 0.18, 1.0 },
+        .roughness = 0.9,
+        .metallic = 0.0,
+    });
+    for (campfire_stones) |stone| command_buffer.pushMesh(assets.cube, stone, stone_material);
+
+    // The logs lie inside the flames, so they cannot block their light: they stay out of the
+    // height map.
+    const log_material = command_buffer.pushMaterial(.{
+        .base_color = .{ 0.10, 0.06, 0.04, 1.0 },
+        .roughness = 0.95,
+        .metallic = 0.0,
+        .cast_shadows = false,
+    });
+    for (0..3) |index| {
+        command_buffer.pushMesh(
+            assets.cube,
+            Transform.init(
+                campfire_position.add(Vec3.init(0.0, 0.07, 0.0)),
+                Quaternion.rotateY(@as(f32, @floatFromInt(index)) * (std.math.pi / 3.0)),
+                Vec3.init(0.80, 0.11, 0.12),
+            ),
+            log_material,
+        );
+    }
+
+    for (campfire_guests, people.guest_skins) |guest, skin| {
+        const yaw_radians = std.math.atan2(
+            campfire_position.x - guest.x,
+            campfire_position.z - guest.z,
+        );
+        command_buffer.pushSkinnedModel(people.model, Transform.init(
+            Vec3.init(guest.x, 0.0, guest.z),
+            Quaternion.rotateY(yaw_radians),
+            Vec3.splat(idle_people.person_model_scale),
+        ), skin);
+    }
+    if (!is_burning) return;
+
+    const flicker = 1.0 +
+        0.07 * @sin(elapsed_seconds * 6.1) +
+        0.05 * @sin(elapsed_seconds * 11.3 + 1.7);
+    // The point light below does the lighting. The flames must not light the room a second time.
+    const flame_material = command_buffer.pushMaterial(.{
+        .base_color = .{ 0.10, 0.05, 0.02, 1.0 },
+        .emissive_factor = .{ 1.9 * flicker, 0.62 * flicker, 0.10 * flicker },
+        .roughness = 0.9,
+        .metallic = 0.0,
+        .cast_shadows = false,
+        .lights_indirect = false,
+    });
+    for (0..7) |index| {
+        const step: f32 = @floatFromInt(index);
+        const angle = step * 2.4;
+        const distance = 0.05 * step;
+        const sway = 1.0 + 0.18 * @sin(elapsed_seconds * 7.0 + step * 2.1);
+        const height = (0.62 - 0.07 * step) * sway;
+        command_buffer.pushMesh(
+            assets.cube,
+            Transform.init(
+                campfire_position.add(Vec3.init(
+                    distance * @cos(angle),
+                    0.10 + height * 0.5,
+                    distance * @sin(angle),
+                )),
+                Quaternion.rotateY(angle + elapsed_seconds * 0.7),
+                Vec3.init(0.11, height, 0.11),
+            ),
+            flame_material,
+        );
+    }
+
+    command_buffer.pushPointLight(.{
+        .position = campfire_position.add(Vec3.init(0.0, 0.80, 0.0)),
+        .color = campfire_color,
+        .intensity = 22.0 * flicker,
+        .radius = 10.0,
+        .cast_shadows = casts_shadows,
+        .source_radius_meters = 0.45,
+        .character_shadow_distance_meters = 3.5,
+        .room = Room.south.bounds(),
+        .priority = 160,
+    });
 }
 
 fn recordHudOverlay(
@@ -1074,13 +1359,14 @@ fn recordHudOverlay(
     font: fr.TexturePremultipliedSRGB,
     camera_mode_label: []const u8,
     debug_view: DebugView,
-    sun_enabled: bool,
+    sky: Sky,
     character_light_enabled: bool,
     torches_enabled: bool,
     torch_shadows_enabled: bool,
     firefly_count: u32,
     gi_enabled: bool,
     gi_specular_enabled: bool,
+    gi_multi_bounce_enabled: bool,
     render_scale_label: []const u8,
     render_scale: f32,
     use_punchy_look: bool,
@@ -1123,15 +1409,15 @@ fn recordHudOverlay(
         &text_buffer,
         "{s}\n" ++
             "Cam[C]: {s} | View[V]: {s} | Rooms[1-5] | Move[ESDF] | HUD[Tab]\n" ++
-            "Sun[N]: {s} | HeroLight[K]: {s} | Torches[L]: {s} | TorchShd[H]: {s}\n" ++
+            "Sky[N]: {s} | HeroLight[K]: {s} | Flames[L]: {s} | FlameShd[H]: {s}\n" ++
             "Fireflies[Q]: {d} | Active Lights: {d} (shd:{d} dng:{d} drop:{d})\n" ++
-            "GI[G]: {s} | Spec[X]: {s} | Scale[U]: {s} ({d}x{d})\n" ++
+            "GI[G]: {s} | Spec[X]: {s} | Bounce[Y]: {s} | Scale[U]: {s} ({d}x{d})\n" ++
             "Look[T]: {s} | Bloom[B]: {s} | EV[[/]]: {s}{d:.2} | Anim[Spc]: {s}",
         .{
             timing_line,
             camera_mode_label,
             debug_view.label(),
-            if (sun_enabled) "on" else "off",
+            @tagName(sky),
             if (character_light_enabled) "on" else "off",
             if (torches_enabled) "on" else "off",
             if (torch_shadows_enabled) "on" else "off",
@@ -1142,6 +1428,7 @@ fn recordHudOverlay(
             stats_3d.dropped_point_light_count,
             if (gi_enabled) "on" else "off",
             if (gi_specular_enabled) "on" else "off",
+            if (gi_multi_bounce_enabled) "multi" else "one",
             render_scale_label,
             render_extent.width,
             render_extent.height,

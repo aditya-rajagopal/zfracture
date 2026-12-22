@@ -140,6 +140,11 @@ pub const ChannelMatchMode = enum {
     by_node_index,
     /// Matches animation channels by glTF node name (clips in a separate animation `.glb`).
     by_name,
+    /// Like `by_name`, for clips made on a body with other proportions. Both files need the same
+    /// joint names and bone axes, and the clip file's nodes must hold its rest pose. Rotations stay
+    /// as authored. Translations count as offsets from that rest pose, scaled to the skeleton's own
+    /// bones, so every bone keeps its length and hips bob in proportion.
+    by_name_retargeted,
 };
 
 pub const SkeletonLoadOptions = struct {
@@ -416,6 +421,43 @@ const RigidTransform = struct {
             base = base.compose(base);
         }
         return result;
+    }
+};
+
+/// Carries translation keys authored on one rest pose over to another.
+const TranslationRemap = struct {
+    source_rest: Vec3 = Vec3.zero,
+    target_rest: Vec3 = Vec3.zero,
+    scale: f32 = 1.0,
+
+    const identity: TranslationRemap = .{};
+
+    fn between(source_rest: Vec3, target_rest: Vec3) TranslationRemap {
+        const source_length = source_rest.length();
+        const target_length = target_rest.length();
+        assert(std.math.isFinite(source_length));
+        assert(std.math.isFinite(target_length));
+
+        // A node that rests on its parent has no length to compare, as a root bone on the ground:
+        // its travel stays as authored.
+        const length_min: f32 = 1e-3;
+        const is_comparable = source_length > length_min and target_length > length_min;
+        return .{
+            .source_rest = source_rest,
+            .target_rest = target_rest,
+            .scale = if (is_comparable) target_length / source_length else 1.0,
+        };
+    }
+
+    /// Scales the distance from rest, so a key at rest lands on the other rest pose exactly.
+    /// Loading drops tracks that never leave rest, and compares with a tolerance far below the
+    /// rounding error of a skeleton in centimeters.
+    fn applyToPoint(self: TranslationRemap, point: Vec3) Vec3 {
+        return self.target_rest.add(point.sub(self.source_rest).scale(self.scale));
+    }
+
+    fn applyToTangent(self: TranslationRemap, tangent: Vec3) Vec3 {
+        return tangent.scale(self.scale);
     }
 };
 
@@ -1563,10 +1605,18 @@ pub const AnimationStore = struct {
                 .translation => {
                     if ((seen.* & 0x01) != 0) return error.DuplicateAnimationChannel;
                     seen.* |= 0x01;
+                    const remap: TranslationRemap = switch (match_mode) {
+                        .by_node_index, .by_name => .identity,
+                        .by_name_retargeted => .between(
+                            try restTranslation(document, target_gltf_node),
+                            rest_local.translation,
+                        ),
+                    };
                     target_entry.translation = try self.loadVec3Channel(
                         document,
                         sampler,
                         rest_local.translation,
+                        remap,
                         first_time_track,
                         timeline_entry,
                     );
@@ -1578,6 +1628,7 @@ pub const AnimationStore = struct {
                         document,
                         sampler,
                         rest_local.scale,
+                        .identity,
                         first_time_track,
                         timeline_entry,
                     );
@@ -1741,7 +1792,7 @@ pub const AnimationStore = struct {
                 }
                 return null;
             },
-            .by_name => {
+            .by_name, .by_name_retargeted => {
                 const gltf_name = document.nodes[@as(usize, target_gltf_node)].name orelse {
                     return null;
                 };
@@ -1797,6 +1848,7 @@ pub const AnimationStore = struct {
         document: *const glb.Document,
         sampler: glb.AnimationSampler,
         rest_value: Vec3,
+        remap: TranslationRemap,
         first_time_track: u32,
         timeline: *ValidatedTimeline,
     ) Error!?Vec3Channel {
@@ -1812,7 +1864,13 @@ pub const AnimationStore = struct {
             var is_constant = sampler.interpolation != .cubicspline;
             var first_value: Vec3 = Vec3.zero;
             for (0..@as(usize, value_count)) |index| {
-                const value = try readVec3Value(document, sampler.output, direct_slice, index);
+                const authored = try readVec3Value(document, sampler.output, direct_slice, index);
+                // Cubic splines store `(in_tangent, value, out_tangent)` triplets.
+                const is_tangent = sampler.interpolation == .cubicspline and index % 3 != 1;
+                const value = if (is_tangent)
+                    remap.applyToTangent(authored)
+                else
+                    remap.applyToPoint(authored);
                 self.vec3_keys[@as(usize, first_key) + index] = value;
                 if (index == 0) {
                     first_value = value;
@@ -1840,9 +1898,13 @@ pub const AnimationStore = struct {
         }
 
         if (sampler.interpolation == .cubicspline) return error.StoreFull;
-        const first_value = try readVec3Value(document, sampler.output, direct_slice, 0);
+        const first_value = remap.applyToPoint(
+            try readVec3Value(document, sampler.output, direct_slice, 0),
+        );
         for (1..@as(usize, value_count)) |index| {
-            const value = try readVec3Value(document, sampler.output, direct_slice, index);
+            const value = remap.applyToPoint(
+                try readVec3Value(document, sampler.output, direct_slice, index),
+            );
             if (!vec3ApproxEqual(first_value, value)) return error.StoreFull;
         }
         if (vec3ApproxEqual(first_value, rest_value)) return null;
@@ -3815,6 +3877,15 @@ fn normalizeQuaternionChecked(raw: [4]f32) Error!Quaternion {
     if (!std.math.isFinite(length_sq) or length_sq <= 1e-12) return error.InvalidAnimationData;
     const quaternion: Quaternion = .{ .x = raw[0], .y = raw[1], .z = raw[2], .w = raw[3] };
     return quaternion.normalize();
+}
+
+/// Rest translation of a node that an animation moves.
+fn restTranslation(document: *const glb.Document, gltf_node: u32) Error!Vec3 {
+    assert(gltf_node < document.nodes.len);
+    return switch (document.nodes[@as(usize, gltf_node)].transform) {
+        .trs => |trs| (try convertTRSTransform(trs)).translation,
+        .matrix => error.AnimatedMatrixNode,
+    };
 }
 
 fn readVec3Value(
@@ -5957,5 +6028,158 @@ test "loads Fox.glb and character-large.glb and evaluates dead-blended finite sk
 
         const upper_body = try store.createSubtreeMask(character.skeleton, "Hips");
         try std.testing.expect(store.isMaskValid(upper_body));
+    }
+}
+
+// Goal: clips made on a short body keep the bone lengths of a tall one and move its hips in
+// proportion, for linear and cubic spline keys, while `.by_name` still copies keys as authored.
+test "retargeted clips keep the bone lengths of the skeleton they are loaded onto" {
+    const gpa = std.testing.allocator;
+    var fixture: SyntheticFixture = .{};
+    defer fixture.deinit(gpa);
+    const rig = try buildScaledTwoJointRig(&fixture, gpa);
+
+    // The short body's hip rests at 50 and dips to 40. The tall one rests at 100.
+    var short_nodes = rig.nodes;
+    short_nodes[1].transform = .{ .trs = .{ .translation = .{ 0.0, 50.0, 0.0 } } };
+    short_nodes[2].transform = .{ .trs = .{ .translation = .{ 0.0, 80.0, 0.0 } } };
+    const times = [_]f32{ 0.0, 1.0 };
+    const hip_keys = [_][3]f32{ .{ 0.0, 50.0, 0.0 }, .{ 0.0, 40.0, 5.0 } };
+    const spine_keys = [_][3]f32{ .{ 0.0, 80.0, 0.0 }, .{ 0.0, 80.0, 0.0 } };
+    // Flat at both ends except for the tangent that leaves the first key.
+    const hip_spline_keys = [_][3]f32{
+        .{ 0.0, 0.0, 0.0 }, .{ 0.0, 50.0, 0.0 }, .{ 8.0, 0.0, 0.0 },
+        .{ 0.0, 0.0, 0.0 }, .{ 0.0, 50.0, 0.0 }, .{ 0.0, 0.0, 0.0 },
+    };
+    const time_accessor = try fixture.addAccessor(
+        gpa,
+        .scalar,
+        .f32,
+        times.len,
+        std.mem.sliceAsBytes(&times),
+    );
+    var output_accessors: [3]u32 = undefined;
+    for (&output_accessors, [_][]const [3]f32{
+        &hip_keys,
+        &spine_keys,
+        &hip_spline_keys,
+    }) |*accessor, keys| {
+        accessor.* = try fixture.addAccessor(
+            gpa,
+            .vec3,
+            .f32,
+            @intCast(keys.len),
+            std.mem.sliceAsBytes(keys),
+        );
+    }
+    const samplers = [_]glb.AnimationSampler{
+        .{ .input = time_accessor, .output = output_accessors[0], .interpolation = .linear },
+        .{ .input = time_accessor, .output = output_accessors[1], .interpolation = .linear },
+        .{ .input = time_accessor, .output = output_accessors[2], .interpolation = .cubicspline },
+    };
+    const dip_channels = [_]glb.AnimationChannel{
+        .{ .sampler = 0, .target_node = 1, .target_path = .translation },
+        .{ .sampler = 1, .target_node = 2, .target_path = .translation },
+    };
+    const sway_channels = [_]glb.AnimationChannel{
+        .{ .sampler = 2, .target_node = 1, .target_path = .translation },
+    };
+    const animations = [_]glb.Animation{
+        .{ .name = "Dip", .channels = &dip_channels, .samplers = &samplers },
+        .{ .name = "Sway", .channels = &sway_channels, .samplers = &samplers },
+    };
+    const tall_document = fixture.makeDocument(&rig.nodes, &rig.skins, &.{});
+    const short_document = fixture.makeDocument(&short_nodes, &.{}, &animations);
+
+    var store = try AnimationStore.init(gpa, .{});
+    defer store.deinit(gpa);
+    var scratch_arena = std.heap.ArenaAllocator.init(gpa);
+    defer scratch_arena.deinit();
+    const scratch = scratch_arena.allocator();
+    const skeleton = try store.loadSkeletonFromGLB(&tall_document, scratch, .{});
+    const hip: usize = store.findNode(skeleton, "Hip").?;
+    const spine: usize = store.findNode(skeleton, "Spine").?;
+    var locals: [3]LocalTransform = undefined;
+
+    const retargeted =
+        try store.loadClipsFromGLB(&short_document, skeleton, .by_name_retargeted, scratch);
+    store.resetPose(skeleton, &locals);
+    store.sampleClip(store.findClip(retargeted, "Dip").?, 1.0, false, &locals);
+    try expectVec3ApproxEqual(Vec3.init(0.0, 80.0, 10.0), locals[hip].translation, 1e-4);
+    try expectVec3ApproxEqual(Vec3.init(0.0, 100.0, 0.0), locals[spine].translation, 1e-4);
+
+    // The Hermite weight of the first key's tangent is 0.125 halfway: 8 * 0.125 on the short body.
+    store.resetPose(skeleton, &locals);
+    store.sampleClip(store.findClip(retargeted, "Sway").?, 0.5, false, &locals);
+    try expectVec3ApproxEqual(Vec3.init(2.0, 100.0, 0.0), locals[hip].translation, 1e-4);
+
+    const copied = try store.loadClipsFromGLB(&short_document, skeleton, .by_name, scratch);
+    store.resetPose(skeleton, &locals);
+    store.sampleClip(store.findClip(copied, "Dip").?, 1.0, false, &locals);
+    try expectVec3ApproxEqual(Vec3.init(0.0, 40.0, 5.0), locals[hip].translation, 1e-4);
+    try expectVec3ApproxEqual(Vec3.init(0.0, 80.0, 0.0), locals[spine].translation, 1e-4);
+}
+
+test "TranslationRemap carries rest onto rest exactly at centimeter scale" {
+    var random_state = std.Random.DefaultPrng.init(7);
+    const random = random_state.random();
+    for (0..1000) |_| {
+        var values: [6]f32 = undefined;
+        for (&values) |*value| value.* = (random.float(f32) - 0.5) * 300.0;
+        const source_rest = Vec3.init(values[0], values[1], values[2]);
+        const target_rest = Vec3.init(values[3], values[4], values[5]);
+        const remap = TranslationRemap.between(source_rest, target_rest);
+        try std.testing.expectEqual(target_rest, remap.applyToPoint(source_rest));
+    }
+
+    const point = Vec3.init(12.5, -80.0, 3.25);
+    try std.testing.expectEqual(point, TranslationRemap.identity.applyToPoint(point));
+}
+
+// Goal: the idle clip, made on a shorter body, keeps the large character's feet on the ground.
+test "idle.glb plays on character-large.glb with planted feet and unchanged bones" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var scratch_arena = std.heap.ArenaAllocator.init(gpa);
+    defer scratch_arena.deinit();
+    const scratch = scratch_arena.allocator();
+    var store = try AnimationStore.init(gpa, .{});
+    defer store.deinit(gpa);
+
+    const body_file = try std.Io.Dir.cwd().openFile(io, "assets/mesh/character-large.glb", .{});
+    defer body_file.close(io);
+    const body_document = try glb.fromFile(body_file, io, scratch, null, .default);
+    const skeleton = try store.loadSkeletonFromGLB(&body_document, scratch, .{});
+    const clip_file = try std.Io.Dir.cwd().openFile(io, "assets/mesh/idle.glb", .{});
+    defer clip_file.close(io);
+    const clip_document = try glb.fromFile(clip_file, io, scratch, null, .default);
+    const clips =
+        try store.loadClipsFromGLB(&clip_document, skeleton, .by_name_retargeted, scratch);
+    const idle = store.findClip(clips, "Idle").?;
+
+    const node_count: usize = store.skeletonNodeCount(skeleton);
+    const rest = try scratch.alloc(LocalTransform, node_count);
+    const locals = try scratch.alloc(LocalTransform, node_count);
+    const globals = try scratch.alloc(Mat4, node_count);
+    const skin_matrices = try scratch.alloc(Mat4, store.skeletonJointCount(skeleton));
+    store.resetPose(skeleton, rest);
+    store.computeSkinMatrices(skeleton, rest, globals, skin_matrices);
+    const shin: usize = store.findNode(skeleton, "LeftLeg").?;
+    const toes = [_]usize{
+        store.findNode(skeleton, "LeftToes").?,
+        store.findNode(skeleton, "RightToes").?,
+    };
+    const rest_toe_height = globals[toes[0]].columns[3][1];
+
+    for ([_]f32{ 0.0, 0.3, 0.6, 0.9 }) |time_seconds| {
+        store.resetPose(skeleton, locals);
+        store.sampleClip(idle, time_seconds, true, locals);
+        try expectVec3ApproxEqual(rest[shin].translation, locals[shin].translation, 1e-4);
+        store.computeSkinMatrices(skeleton, locals, globals, skin_matrices);
+        // The body is about 3 units tall, so this is about 1% of its height.
+        for (toes) |toe| {
+            const toe_height = globals[toe].columns[3][1];
+            try std.testing.expectApproxEqAbs(rest_toe_height, toe_height, 0.04);
+        }
     }
 }

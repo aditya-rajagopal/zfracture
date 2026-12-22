@@ -27,8 +27,10 @@ const TextureTable = resources.TextureTable;
 const makeColorImageBarrier = resources.makeColorImageBarrier;
 const Scene3D = @import("vulkan/scene_3d.zig");
 const ShadowMap = @import("vulkan/shadow_map.zig");
+const CharacterMap = @import("vulkan/character_map.zig");
 const HiZPyramid = @import("vulkan/hiz.zig");
 const PointLights = @import("vulkan/point_lights.zig");
+const HeightMap = @import("height_map.zig");
 const RadianceCascades = @import("vulkan/radiance_cascades.zig");
 const PostProcess = @import("vulkan/post_process.zig");
 const gpu_timestamps = @import("vulkan/gpu_timestamps.zig");
@@ -233,11 +235,10 @@ pub fn init(self: *Self, gpa: std.mem.Allocator, config: Config) !void {
         {
             return error.InvalidScene3DConfig;
         }
-        const total_point_light_capacity = std.math.add(
-            u32,
-            scene_config.unshadowed_point_light_capacity,
-            scene_config.shadowed_point_light_capacity,
-        ) catch return error.InvalidScene3DConfig;
+        // Both capacities were just checked against small limits. The extra one is the character
+        // light.
+        const total_point_light_capacity = scene_config.unshadowed_point_light_capacity +
+            scene_config.shadowed_point_light_capacity + 1;
         var point_lights = try PointLights.init(
             &device,
             PostProcess.hdr_format,
@@ -543,6 +544,17 @@ pub fn replaceMesh(
 ) !void {
     const scene = self.requireScene3D();
     return scene.replaceMesh(&self.device, &self.transfer, mesh, vertices, indices);
+}
+
+/// Gives shadowed point lights the scenery that blocks them, replacing any earlier map.
+/// `height_map` may be freed afterwards. Stalls until the GPU is idle; call it when a level loads.
+pub fn setSceneryHeightMap(self: *Self, height_map: *const HeightMap) !void {
+    const pipeline_3d = self.requirePipeline3D();
+    return pipeline_3d.point_lights.setSceneryHeightMap(
+        &self.device,
+        &self.transfer,
+        height_map,
+    );
 }
 
 pub fn createSkinnedMesh(
@@ -2598,6 +2610,38 @@ const RecordedScene3DStats = struct {
     dropped_quad_count: u32 = 0,
 };
 
+/// Finds the lights that a submitted character can cast a shadow in.
+fn findNearbyCharacters(
+    scene: *const Scene3D,
+    commands: *const Renderer.CommandBuffer3D,
+) PointLights.NearbyCharacters {
+    const shadowed_lights = commands.shadowedPointLightSlice();
+    assert(shadowed_lights.len <= PointLights.shadowed_capacity_max);
+
+    var has_nearby_characters: PointLights.NearbyCharacters = .{};
+    for (shadowed_lights, 0..) |entry, index| {
+        const light = entry.light;
+        const reach_meters = PointLights.characterReach(light);
+        // A reach of 0 turns character shadows off, even for someone standing in the light.
+        if (reach_meters == 0.0) continue;
+        has_nearby_characters.shadowed_lights[index] = scene.skinnedDrawsReachSphere(
+            commands.skinnedDrawSlice(),
+            light.position,
+            reach_meters,
+        );
+    }
+    if (commands.character_light) |light| {
+        if (light.character_shadows) |shadows| {
+            has_nearby_characters.character_light = scene.skinnedDrawsReachSphere(
+                commands.skinnedDrawSlice(),
+                shadows.origin,
+                light.radius,
+            );
+        }
+    }
+    return has_nearby_characters;
+}
+
 fn recordScene3DCommands(
     device: *const Device,
     offscreen_command_buffer: vk.CommandBuffer,
@@ -2641,7 +2685,6 @@ fn recordScene3DCommands(
     const hiz_mip_count = pipeline_3d.hiz.chain.mip_count;
     assert(hiz_mip_count >= 1);
     const point_light_tile_mip = @min(PointLights.tile_hiz_mip_target, hiz_mip_count - 1);
-    const point_light_hiz_mip_max = @min(PointLights.shadow_hiz_mip_max, hiz_mip_count - 1);
     const point_light_tile_extent =
         pipeline_3d.hiz.chain.mip_extents[@as(usize, point_light_tile_mip)];
     // Known before recording so a frame without visible lights skips the pass and its timestamp.
@@ -2650,12 +2693,12 @@ fn recordScene3DCommands(
             .extent = render_extent,
             .tile_extent = point_light_tile_extent,
             .tile_hiz_mip = point_light_tile_mip,
-            .hiz_mip_max = point_light_hiz_mip_max,
             .frame_index = frame_index,
             .view = commands_3d.view,
-            .occluder_thickness_meters = environment.gi.occluder_thickness_meters,
             .unshadowed_lights = commands_3d.unshadowedPointLightSlice(),
             .shadowed_lights = commands_3d.shadowedPointLightSlice(),
+            .has_nearby_characters = findNearbyCharacters(&pipeline_3d.scene, commands_3d),
+            .character_light = commands_3d.character_light,
         })
     else
         PointLights.PreparedPass{};
@@ -2679,6 +2722,7 @@ fn recordScene3DCommands(
         device,
         quad_resources.textures,
         &pipeline_3d.shadow_map,
+        pipeline_3d.point_lights.characterMapTarget(prepared_point_lights),
         offscreen_command_buffer,
         hdr_image.image,
         hdr_image.view,
@@ -2748,6 +2792,8 @@ fn recordScene3DCommands(
             .timestamps = timestamps,
         });
         timestamps.write(vk_device, offscreen_command_buffer, .gi_upsample);
+    } else {
+        pipeline_3d.radiance_cascades.discardIrradianceHistory();
     }
 
     const bloom_enabled = pipeline_3d.post_process.recordOffscreenBloomPass(
@@ -3048,6 +3094,7 @@ test "resolveSwapchainRenderTarget applies supported scale during swapchain recr
 test {
     _ = resources;
     _ = ShadowMap;
+    _ = CharacterMap;
     _ = Scene3D;
     _ = PointLights;
     _ = RadianceCascades;

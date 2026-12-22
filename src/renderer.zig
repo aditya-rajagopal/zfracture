@@ -631,6 +631,10 @@ pub const Material = struct {
     // Parallax Occlusion Mapping on flat ARPG floors.
     /// When false, geometry using this material casts neither sun nor point-light shadows.
     cast_shadows: bool = true,
+    /// When false, global illumination ignores the light this surface gives off, though the surface
+    /// still blocks light. For small emitters with their own `PointLight3D`, whose exact light and
+    /// highlight would otherwise be doubled by GI's approximate ones.
+    lights_indirect: bool = true,
 };
 
 pub const ProjectionKind = enum(u32) {
@@ -649,6 +653,7 @@ pub const View3D = struct {
 };
 
 pub const Lighting3D = struct {
+    /// Unit vector towards the sun or moon. Needs a direction even while `light_color` is zero.
     to_light: Vec3,
     light_color: Vec3,
     sky_ambient: Vec3,
@@ -666,11 +671,24 @@ pub const PointLight3D = struct {
     /// Culling and smooth-falloff outer radius in meters; must be finite and `> 0.0`.
     radius: f32,
     mode: Mode = .physical,
-    /// Requests one of the screen-space shadow slots. Lights that lose their slot still render,
-    /// unshadowed, and leak through walls unless `room` stops them.
+    /// Requests one of the shadow slots. Scenery blocks the light through the height map given to
+    /// `setSceneryHeightMap`, and characters (skinned meshes) through a map of them drawn every
+    /// frame, on screen or not; other moving meshes do not. Lights that lose their slot still
+    /// render, unshadowed, and leak through walls unless `room` stops them.
     cast_shadows: bool = false,
-    /// Room the light belongs to: keeps it from leaking through walls while it has no shadow slot.
-    /// Ignored while it has one, so its light can spill through doorways. `null` never clips.
+    /// Radius of the glowing part in meters. Shadows blur over this width, more so the farther
+    /// they fall from whatever casts them. `0.0` casts sharp shadows.
+    source_radius_meters: f32 = 0.0,
+    /// Size of the light as smooth surfaces reflect it: a wider one spreads the same highlight over
+    /// more ground, so it gets dimmer. `0.0` leaves only the blur of the surface itself, which can
+    /// sparkle on very smooth ones.
+    highlight_radius_meters: f32 = 0.16,
+    /// How far from the light characters still cast shadows, fading out toward that distance.
+    /// Scenery blocks the light at any distance, so walls never leak. `null` means `radius`, and
+    /// `0.0` turns character shadows off.
+    character_shadow_distance_meters: ?f32 = null,
+    /// Room the light belongs to: keeps it from leaking through walls while no scenery blocks it,
+    /// because it has no shadow slot or there is no height map. `null` never clips.
     room: ?RoomBounds = null,
     /// Overrides distance when lights compete for a budget: higher tiers always beat lower ones,
     /// and within a tier the light closest to `Environment3D.point_light_focus` wins.
@@ -694,8 +712,49 @@ pub const PointLight3D = struct {
         /// Diffuse light plus a specular highlight, for lights the player can see the source of.
         physical,
         /// Diffuse light only, and it also lights metal, which would otherwise stay black without
-        /// a highlight. For lights without a visible source, such as the player's light radius.
+        /// a highlight. For lights without a visible source.
         fill,
+        /// The light of `fill` plus the highlight of `physical`. For small visible lights that
+        /// should also colour metal, such as fireflies.
+        fill_with_highlight,
+    };
+};
+
+/// The light radius the player carries, so the area around them stays readable in the dark.
+///
+/// Unlike a `PointLight3D` it falls off slowly near its center. It lights metal too, and smooth
+/// ground such as marble shows a broad sheen between the player and the camera; rough ground such
+/// as mud shows none. The scenery given to `setSceneryHeightMap` blocks it, and characters do if
+/// `character_shadows` is set. It has a shadow slot of its own, so it never competes with the
+/// lights from `pushPointLight`.
+pub const CharacterLight3D = struct {
+    /// World-space position in meters. A light below the top of the walls casts longer shadows.
+    position: Vec3,
+    /// Linear RGB color tint; each channel must be finite and `>= 0.0`.
+    color: Vec3,
+    /// Brightness at the center; must be finite and `>= 0.0`.
+    intensity: f32,
+    /// Distance in meters at which the light has faded out; must be finite and `> 0.0`.
+    radius: f32,
+    /// Shadows blur over this width, as for `PointLight3D.source_radius_meters`.
+    source_radius_meters: f32 = 0.5,
+    /// Width of the sheen, as for `PointLight3D.highlight_radius_meters`. There is no lamp to
+    /// reflect, so the default is wide enough to leave the ground visible: a small one burns a
+    /// white spot into it.
+    highlight_radius_meters: f32 = 1.0,
+    /// Shadows of characters (skinned meshes), the player's own included. `null` casts none.
+    character_shadows: ?CharacterShadows = null,
+
+    pub const CharacterShadows = struct {
+        /// Where the glow visibly comes from, such as a mask: shadows point away from it. Hold it
+        /// clear of the player's body, because whoever stands over it casts no shadow. It may
+        /// reach into a wall, unlike `position`, which would put the whole light out.
+        origin: Vec3,
+        /// Distance in meters behind a character at which their shadow has faded out. A light at
+        /// head height would otherwise cast shadows without end.
+        length_meters: f32 = 3.0,
+        /// Shadows blur over this width, as for `PointLight3D.source_radius_meters`.
+        source_radius_meters: f32 = 0.2,
     };
 };
 
@@ -952,6 +1011,11 @@ pub const GI3D = struct {
     /// Glossy specular GI from the cascades. When false, indirect specular falls back to the
     /// hemispheric ambient while diffuse GI stays active.
     specular_enabled: bool = true,
+    /// Surfaces lit only by the sky or by GI also bounce light, by reflecting the previous frame's
+    /// GI. Without it they count as black and shadowed areas read too dark. Later bounces trail a
+    /// moving light by one frame each and fade quickly; direct light and the first bounce never
+    /// lag.
+    multi_bounce_enabled: bool = false,
     probe_spacing: GIProbeSpacing = .auto,
     /// Multiplier applied to diffuse and specular GI radiance when compositing onto linear HDR.
     intensity: f32 = 1.0,
@@ -1021,6 +1085,7 @@ pub const Environment3D = struct {
         const gi = self.gi;
         const post_process = self.post_process;
         assertVec3Finite(lighting.to_light);
+        assert(@abs(lighting.to_light.lengthSquared() - 1.0) < 1e-3);
         assertVec3Finite(lighting.light_color);
         assertVec3Finite(lighting.sky_ambient);
         assertVec3Finite(lighting.ground_ambient);
@@ -1187,10 +1252,11 @@ pub const GPUTimingMode = enum {
 /// Per-pass hardware GPU execution breakdown for a 3D frame, in nanoseconds. Disabled passes
 /// report `0`. The sum of all fields approximates `FrameReport.gpu_work_ns`.
 pub const GPUPassTimings3D = struct {
+    /// The sun's shadow map and the top-down map of characters near flames.
     shadow_ns: u64 = 0,
     mesh_ns: u64 = 0,
     hiz_ns: u64 = 0,
-    /// Deferred analytical point lights (unshadowed and screen-space shadowed).
+    /// Deferred analytical point lights and their shadows.
     point_lights_ns: u64 = 0,
     /// Includes half-resolution downsample, cascade trace/merge, and Cascade 0 L2 SH projection.
     gi_trace_ns: u64 = 0,
@@ -1281,7 +1347,8 @@ pub const Scene3DConfig = struct {
     /// Maximum visible unshadowed point lights rendered per frame (at most 256). Excess lights are
     /// ranked by `priority`, then distance to `Environment3D.point_light_focus`; the last drop.
     unshadowed_point_light_capacity: u32 = 128,
-    /// Maximum visible screen-space-shadowed point lights rendered per frame (at most 4).
+    /// Maximum visible shadowed point lights rendered per frame (at most 4), not counting the
+    /// character light.
     /// The lights closest to `Environment3D.point_light_focus` win; the rest render unshadowed.
     shadowed_point_light_capacity: u32 = 4,
 };
@@ -1291,10 +1358,12 @@ pub const DrawCommand3D = union(enum) {
         mesh: MeshHandle,
         transform: Transform,
         material_index: u32,
+        is_hidden_from_camera: bool = false,
     },
     model: struct {
         model: ModelHandle,
         transform: Transform,
+        is_hidden_from_camera: bool = false,
     },
 };
 
@@ -1343,6 +1412,7 @@ pub const CommandBuffer3D = struct {
     shadowed_point_light_count: u32 = 0,
     downgraded_point_light_count: u32 = 0,
     dropped_point_light_count: u32 = 0,
+    character_light: ?CharacterLight3D = null,
     clear_color: Color = .black,
     view: View3D = undefined,
     view_frustum: Frustum = undefined,
@@ -1418,6 +1488,7 @@ pub const CommandBuffer3D = struct {
         self.shadowed_point_light_count = 0;
         self.downgraded_point_light_count = 0;
         self.dropped_point_light_count = 0;
+        self.character_light = null;
         self.clear_color = clear_color;
         self.view = view;
         self.view_frustum = Frustum.fromViewProjection(view.view_projection, true);
@@ -1535,20 +1606,55 @@ pub const CommandBuffer3D = struct {
         }
     }
 
+    /// Submits the player's light radius for the current frame, at most once per frame.
+    pub fn pushCharacterLight(self: *CommandBuffer3D, light: CharacterLight3D) void {
+        assert(self.width > 0);
+        assert(self.height > 0);
+        assert(self.character_light == null);
+        assertCharacterLightValid(light);
+
+        const color_max = @max(light.color.x, light.color.y, light.color.z);
+        if (light.intensity == 0.0 or color_max == 0.0) return;
+        if (!self.view_frustum.intersectsSphere(light.position, light.radius)) return;
+        self.character_light = light;
+    }
+
     pub fn pushMesh(
         self: *CommandBuffer3D,
         mesh: MeshHandle,
         transform: Transform,
         material: MaterialHandle,
     ) void {
-        assert(self.width > 0);
-        assert(self.height > 0);
         assert(self.material_count >= 1);
         assert(self.material_generation > 0);
-        assertTransformValid(transform);
+        self.appendMeshDraw(mesh, transform, self.resolveMaterialIndex(material), false);
+    }
 
-        const material_index = self.resolveMaterialIndex(material);
+    /// Submits a mesh that blocks sunlight but that the camera does not see, such as the roof over
+    /// the player. Light still enters through its openings.
+    pub fn pushMeshShadowOnly(
+        self: *CommandBuffer3D,
+        mesh: MeshHandle,
+        transform: Transform,
+    ) void {
+        assert(self.material_count >= 1);
+        assert(self.material_generation > 0);
+        const default_material_index = self.resolveMaterialIndex(.default);
+        assert(self.materials[@as(usize, default_material_index)].cast_shadows);
+        self.appendMeshDraw(mesh, transform, default_material_index, true);
+    }
+
+    fn appendMeshDraw(
+        self: *CommandBuffer3D,
+        mesh: MeshHandle,
+        transform: Transform,
+        material_index: u32,
+        is_hidden_from_camera: bool,
+    ) void {
+        assert(self.width > 0);
+        assert(self.height > 0);
         assert(material_index < self.material_count);
+        assertTransformValid(transform);
 
         if (self.instance_count >= self.instance_capacity) {
             if (builtin.mode == .debug) @panic("3D instance capacity exceeded");
@@ -1562,6 +1668,7 @@ pub const CommandBuffer3D = struct {
                 .mesh = mesh,
                 .transform = transform,
                 .material_index = material_index,
+                .is_hidden_from_camera = is_hidden_from_camera,
             },
         };
         self.draw_count += 1;
@@ -1572,6 +1679,24 @@ pub const CommandBuffer3D = struct {
         self: *CommandBuffer3D,
         model: ModelHandle,
         transform: Transform,
+    ) void {
+        self.appendModelDraw(model, transform, false);
+    }
+
+    /// `pushMeshShadowOnly` for the primitives of a model whose materials cast shadows.
+    pub fn pushModelShadowOnly(
+        self: *CommandBuffer3D,
+        model: ModelHandle,
+        transform: Transform,
+    ) void {
+        self.appendModelDraw(model, transform, true);
+    }
+
+    fn appendModelDraw(
+        self: *CommandBuffer3D,
+        model: ModelHandle,
+        transform: Transform,
+        is_hidden_from_camera: bool,
     ) void {
         assert(self.width > 0);
         assert(self.height > 0);
@@ -1591,6 +1716,7 @@ pub const CommandBuffer3D = struct {
             .model = .{
                 .model = model,
                 .transform = transform,
+                .is_hidden_from_camera = is_hidden_from_camera,
             },
         };
         self.draw_count += 1;
@@ -1812,6 +1938,9 @@ fn assertPointLightValid(light: PointLight3D) void {
     assert(light.color.z >= 0.0);
     assertFiniteNonNegative(light.intensity);
     assertFinitePositive(light.radius);
+    assertFiniteNonNegative(light.source_radius_meters);
+    assertFiniteNonNegative(light.highlight_radius_meters);
+    if (light.character_shadow_distance_meters) |distance| assertFiniteNonNegative(distance);
     if (light.room) |room| {
         assert(std.math.isFinite(room.min_x));
         assert(std.math.isFinite(room.min_z));
@@ -1819,6 +1948,23 @@ fn assertPointLightValid(light: PointLight3D) void {
         assert(std.math.isFinite(room.max_z));
         assert(room.min_x < room.max_x);
         assert(room.min_z < room.max_z);
+    }
+}
+
+fn assertCharacterLightValid(light: CharacterLight3D) void {
+    assertVec3Finite(light.position);
+    assertVec3Finite(light.color);
+    assert(light.color.x >= 0.0);
+    assert(light.color.y >= 0.0);
+    assert(light.color.z >= 0.0);
+    assertFiniteNonNegative(light.intensity);
+    assertFinitePositive(light.radius);
+    assertFiniteNonNegative(light.source_radius_meters);
+    assertFiniteNonNegative(light.highlight_radius_meters);
+    if (light.character_shadows) |shadows| {
+        assertVec3Finite(shadows.origin);
+        assertFinitePositive(shadows.length_meters);
+        assertFiniteNonNegative(shadows.source_radius_meters);
     }
 }
 

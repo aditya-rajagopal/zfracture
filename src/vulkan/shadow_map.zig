@@ -57,8 +57,17 @@ pub const DrawBatch = struct {
     commands: []const vk.DrawIndexedIndirectCommand,
 };
 
+/// Where a depth pass draws, and from which side.
+pub const DepthTarget = struct {
+    image: *const GPUImage,
+    view_projection: Mat4,
+    /// Stages that read `image` after the pass, in this frame and in the last one.
+    read_stage: vk.PipelineStageFlags2,
+    depth_bias_constant: f32 = 0.0,
+    depth_bias_slope: f32 = 0.0,
+};
+
 pub const PassInputs = struct {
-    uniform_buffer: *const HostBuffer,
     instance_buffer: *const HostBuffer,
     skinned_instance_buffer: *const HostBuffer,
     joint_buffer: *const HostBuffer,
@@ -157,18 +166,12 @@ const ShadowPipeline = struct {
             },
             .{
                 .binding = 1,
-                .descriptor_type = .uniform_buffer,
-                .descriptor_count = 1,
-                .stage_flags = .{ .vertex = true },
-            },
-            .{
-                .binding = 2,
                 .descriptor_type = .storage_buffer,
                 .descriptor_count = 1,
                 .stage_flags = .{ .vertex = true },
             },
             .{
-                .binding = 3,
+                .binding = 2,
                 .descriptor_type = .storage_buffer,
                 .descriptor_count = 1,
                 .stage_flags = .{ .vertex = true },
@@ -183,11 +186,16 @@ const ShadowPipeline = struct {
         assert(descriptor_set_layout != .null);
 
         const set_layouts = [_]vk.DescriptorSetLayout{descriptor_set_layout};
+        const push_constant_ranges = [_]vk.PushConstantRange{.{
+            .stage_flags = .{ .vertex = true },
+            .offset = 0,
+            .size = @sizeOf(Mat4),
+        }};
         const layout = try vk_device.createPipelineLayout(logical_device, &.{
             .set_layout_count = set_layouts.len,
             .p_set_layouts = &set_layouts,
-            .push_constant_range_count = 0,
-            .p_push_constant_ranges = null,
+            .push_constant_range_count = push_constant_ranges.len,
+            .p_push_constant_ranges = &push_constant_ranges,
         }, null);
         errdefer vk_device.destroyPipelineLayout(logical_device, layout, null);
         assert(layout != .null);
@@ -861,22 +869,13 @@ pub fn recordShadowPass(
     command_buffer: vk.CommandBuffer,
     inputs: PassInputs,
     shadow: Shadow3D,
+    view_projection: Mat4,
 ) u32 {
     assert(self.depth_image.image != .null);
     assert(self.depth_image.view != .null);
-    assert(self.pipeline.static_handle != .null);
-    assert(self.pipeline.skinned_handle != .null);
     assert(self.active_resolution > 0);
     assert(self.depth_image.width == self.active_resolution);
     assert(self.depth_image.height == self.active_resolution);
-    assert(inputs.uniform_buffer.handle != .null);
-    assert(inputs.instance_buffer.handle != .null);
-    assert(inputs.skinned_instance_buffer.handle != .null);
-    assert(inputs.joint_buffer.handle != .null);
-    assertBatchValid(inputs.static_batch);
-    assertBatchValid(inputs.skinned_batch);
-
-    const vk_device = device.vk_device;
 
     const can_render_shadows = shadow.enabled and self.matchesResolution(shadow.resolution);
     if (!can_render_shadows) {
@@ -895,7 +894,7 @@ pub fn recordShadowPass(
                 .new_layout = .shader_read_only_optimal,
             },
         )};
-        vk_device.cmdPipelineBarrier2(command_buffer, &.{
+        device.vk_device.cmdPipelineBarrier2(command_buffer, &.{
             .image_memory_barrier_count = skip_to_read.len,
             .p_image_memory_barriers = &skip_to_read,
         });
@@ -903,15 +902,43 @@ pub fn recordShadowPass(
     }
 
     assert(self.active_resolution == shadow.resolution.pixels());
-    assert(self.depth_image.width == self.active_resolution);
-    assert(self.depth_image.height == self.active_resolution);
+    return self.recordDepthPass(device, command_buffer, inputs, .{
+        .image = &self.depth_image,
+        .view_projection = view_projection,
+        .read_stage = .{ .fragment_shader = true },
+        .depth_bias_constant = shadow.bias.depth_constant,
+        .depth_bias_slope = shadow.bias.depth_slope,
+    });
+}
 
-    // Wait for the previous frame's fragment shader reads before overwriting the shared shadow map.
-    const pre_shadow_barriers = [_]vk.ImageMemoryBarrier2{makeImageBarrier(
-        self.depth_image.image,
+/// Draws the casters into `target.image` and leaves it in `.shader_read_only_optimal`. Returns the
+/// Vulkan draw calls issued.
+pub fn recordDepthPass(
+    self: *const Self,
+    device: *const Device,
+    command_buffer: vk.CommandBuffer,
+    inputs: PassInputs,
+    target: DepthTarget,
+) u32 {
+    assert(self.pipeline.static_handle != .null);
+    assert(self.pipeline.skinned_handle != .null);
+    assert(target.image.image != .null);
+    assert(target.image.view != .null);
+    assert(target.read_stage.toInt() != 0);
+    assert(inputs.instance_buffer.handle != .null);
+    assert(inputs.skinned_instance_buffer.handle != .null);
+    assert(inputs.joint_buffer.handle != .null);
+    assertBatchValid(inputs.static_batch);
+    assertBatchValid(inputs.skinned_batch);
+
+    const vk_device = device.vk_device;
+
+    // Wait for the previous frame's shader reads before overwriting the image both frames share.
+    const pre_depth_barriers = [_]vk.ImageMemoryBarrier2{makeImageBarrier(
+        target.image.image,
         .{ .aspect_mask = .{ .depth = true }, .base_mip_level = 0, .level_count = 1 },
         .{
-            .source_stage_mask = .{ .fragment_shader = true },
+            .source_stage_mask = target.read_stage,
             .source_access_mask = .{},
             .target_stage_mask = .{ .early_fragment_tests = true, .late_fragment_tests = true },
             .target_access_mask = .{
@@ -923,16 +950,16 @@ pub fn recordShadowPass(
         },
     )};
     vk_device.cmdPipelineBarrier2(command_buffer, &.{
-        .image_memory_barrier_count = pre_shadow_barriers.len,
-        .p_image_memory_barriers = &pre_shadow_barriers,
+        .image_memory_barrier_count = pre_depth_barriers.len,
+        .p_image_memory_barriers = &pre_depth_barriers,
     });
 
-    const shadow_extent: vk.Extent2D = .{
-        .width = self.active_resolution,
-        .height = self.active_resolution,
+    const extent: vk.Extent2D = .{
+        .width = target.image.width,
+        .height = target.image.height,
     };
     const depth_attachment = vk.RenderingAttachmentInfo{
-        .image_view = self.depth_image.view,
+        .image_view = target.image.view,
         .image_layout = .depth_stencil_attachment_optimal,
         .resolve_mode = .{},
         .resolve_image_view = .null,
@@ -944,7 +971,7 @@ pub fn recordShadowPass(
     vk_device.cmdBeginRendering(command_buffer, &.{
         .render_area = .{
             .offset = .{ .x = 0, .y = 0 },
-            .extent = shadow_extent,
+            .extent = extent,
         },
         .layer_count = 1,
         .view_mask = 0,
@@ -960,33 +987,28 @@ pub fn recordShadowPass(
         const viewport = vk.Viewport{
             .x = 0.0,
             .y = 0.0,
-            .width = @floatFromInt(shadow_extent.width),
-            .height = @floatFromInt(shadow_extent.height),
+            .width = @floatFromInt(extent.width),
+            .height = @floatFromInt(extent.height),
             .min_depth = 0.0,
             .max_depth = 1.0,
         };
         const scissor = vk.Rect2D{
             .offset = .{ .x = 0, .y = 0 },
-            .extent = shadow_extent,
+            .extent = extent,
         };
         vk_device.cmdSetViewport(command_buffer, 0, &.{viewport});
         vk_device.cmdSetScissor(command_buffer, 0, &.{scissor});
         vk_device.cmdSetDepthBias(
             command_buffer,
-            shadow.bias.depth_constant,
+            target.depth_bias_constant,
             0.0,
-            shadow.bias.depth_slope,
+            target.depth_bias_slope,
         );
 
         const instance_buffer_infos = [_]vk.DescriptorBufferInfo{.{
             .buffer = inputs.instance_buffer.handle,
             .offset = 0,
             .range = inputs.instance_buffer.size_bytes,
-        }};
-        const uniform_buffer_infos = [_]vk.DescriptorBufferInfo{.{
-            .buffer = inputs.uniform_buffer.handle,
-            .offset = 0,
-            .range = inputs.uniform_buffer.size_bytes,
         }};
         const skinned_instance_buffer_infos = [_]vk.DescriptorBufferInfo{.{
             .buffer = inputs.skinned_instance_buffer.handle,
@@ -1012,8 +1034,8 @@ pub fn recordShadowPass(
                 .dst_binding = 1,
                 .dst_array_element = 0,
                 .descriptor_count = 1,
-                .descriptor_type = .uniform_buffer,
-                .p_buffer_info = &uniform_buffer_infos,
+                .descriptor_type = .storage_buffer,
+                .p_buffer_info = &skinned_instance_buffer_infos,
             },
             .{
                 .dst_set = .null,
@@ -1021,17 +1043,18 @@ pub fn recordShadowPass(
                 .dst_array_element = 0,
                 .descriptor_count = 1,
                 .descriptor_type = .storage_buffer,
-                .p_buffer_info = &skinned_instance_buffer_infos,
-            },
-            .{
-                .dst_set = .null,
-                .dst_binding = 3,
-                .dst_array_element = 0,
-                .descriptor_count = 1,
-                .descriptor_type = .storage_buffer,
                 .p_buffer_info = &joint_buffer_infos,
             },
         });
+
+        vk_device.cmdPushConstants(
+            command_buffer,
+            self.pipeline.layout,
+            .{ .vertex = true },
+            0,
+            @sizeOf(Mat4),
+            std.mem.asBytes(&target.view_projection),
+        );
 
         if (inputs.static_batch.commands.len > 0) {
             draw_call_count += recordShadowBatch(
@@ -1053,22 +1076,22 @@ pub fn recordShadowPass(
 
     vk_device.cmdEndRendering(command_buffer);
 
-    // Flush shadow depth writes before the main pass samples the shadow map.
-    const post_shadow_barriers = [_]vk.ImageMemoryBarrier2{makeImageBarrier(
-        self.depth_image.image,
+    // Flush depth writes before shaders sample them.
+    const post_depth_barriers = [_]vk.ImageMemoryBarrier2{makeImageBarrier(
+        target.image.image,
         .{ .aspect_mask = .{ .depth = true }, .base_mip_level = 0, .level_count = 1 },
         .{
             .source_stage_mask = .{ .early_fragment_tests = true, .late_fragment_tests = true },
             .source_access_mask = .{ .depth_stencil_attachment_write = true },
-            .target_stage_mask = .{ .fragment_shader = true },
+            .target_stage_mask = target.read_stage,
             .target_access_mask = .{ .shader_sampled_read = true },
             .old_layout = .depth_stencil_attachment_optimal,
             .new_layout = .shader_read_only_optimal,
         },
     )};
     vk_device.cmdPipelineBarrier2(command_buffer, &.{
-        .image_memory_barrier_count = post_shadow_barriers.len,
-        .p_image_memory_barriers = &post_shadow_barriers,
+        .image_memory_barrier_count = post_depth_barriers.len,
+        .p_image_memory_barriers = &post_depth_barriers,
     });
 
     return draw_call_count;

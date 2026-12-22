@@ -28,8 +28,15 @@ struct GPUMaterial {
     uint orm_texture_index;
     uint normal_texture_index;
     uint emissive_texture_index;
-    uint cast_shadows;
+    uint flags; // `material_flag_*` bits.
 };
+
+static const uint material_flag_cast_shadows = 1u;
+static const uint material_flag_lights_indirect = 2u;
+
+// Added to the stored roughness of characters. Point lights read it back so that nobody is shadowed
+// by their own column in the character map.
+static const float character_roughness_offset = 2.0;
 
 struct FrameUniforms {
     column_major float4x4 view_projection;
@@ -114,6 +121,7 @@ struct VertexOutput {
     float4 world_tangent : TANGENT0;
     float2 uv : TEXCOORD0;
     nointerpolation uint material_index : TEXCOORD1;
+    nointerpolation uint is_character : TEXCOORD2;
 };
 
 float3 rotateByQuaternion(float4 rotation, float3 vector) {
@@ -304,7 +312,8 @@ VertexOutput buildVertexOutput(
     float3 local_position,
     float3 local_normal,
     float2 uv,
-    float4 local_tangent
+    float4 local_tangent,
+    bool is_character
 ) {
     float3 scaled_position = local_position * transform.scale;
     float3 world_position =
@@ -338,6 +347,7 @@ VertexOutput buildVertexOutput(
     output.world_tangent = float4(world_tangent, local_tangent.w);
     output.uv = uv;
     output.material_index = material_index;
+    output.is_character = is_character ? 1u : 0u;
     return output;
 }
 
@@ -352,7 +362,8 @@ VertexOutput vertexMainStatic(VertexInput input, uint instance_index : SV_Vulkan
         input.position,
         input.normal,
         input.uv,
-        input.tangent
+        input.tangent,
+        false
     );
 }
 
@@ -405,7 +416,8 @@ VertexOutput vertexMainSkinned(
         skinned_position,
         skinned_normal,
         input.uv,
-        float4(skinned_tangent, skinned_tangent_w)
+        float4(skinned_tangent, skinned_tangent_w),
+        true
     );
 }
 
@@ -415,7 +427,7 @@ struct FragmentOutput {
     float4 hdr : SV_Target0;
     float4 normal_roughness : SV_Target1;
     float4 albedo_ao : SV_Target2;
-    float metallic : SV_Target3;
+    float2 metallic_emission : SV_Target3;
 };
 
 // Specular anti-aliasing (Kaplanyan & Hoffman 2016, Tokuyoshi & Kaplanyan 2019; Filament's
@@ -459,7 +471,7 @@ FragmentOutput makeDebugOutput(float4 color) {
     output.hdr = color;
     output.normal_roughness = float4(0.0, 0.0, 0.0, 0.0);
     output.albedo_ao = float4(0.0, 0.0, 0.0, 1.0);
-    output.metallic = 0.0;
+    output.metallic_emission = float2(0.0, 0.0);
     return output;
 }
 
@@ -562,7 +574,7 @@ FragmentOutput fragmentMain(VertexOutput input) {
     float occlusion = lerp(1.0, orm_sample.r, material.occlusion_strength);
 
     float3 view_dir = normalize(frame.camera_position - input.world_position);
-    // `frame.to_light` is normalized once per frame on the CPU.
+    // `Environment3D.assertValid` makes sure that `frame.to_light` is a unit vector.
     float3 light_dir = frame.to_light;
     float n_dot_v = max(dot(normal, view_dir), 1e-4);
     float n_dot_l = max(dot(normal, light_dir), 0.0);
@@ -570,7 +582,10 @@ FragmentOutput fragmentMain(VertexOutput input) {
 
     float3 direct = float3(0.0, 0.0, 0.0);
     if (n_dot_l > 0.0) {
-        float3 half_vec = normalize(light_dir + view_dir);
+        // Looking straight into the light leaves no half vector, and a NaN would spread in bloom.
+        float3 half_sum = light_dir + view_dir;
+        float half_len_sq = dot(half_sum, half_sum);
+        float3 half_vec = half_len_sq > 1e-8 ? (half_sum * rsqrt(half_len_sq)) : normal;
         float n_dot_h = max(dot(normal, half_vec), 0.0);
         float h_dot_v = max(dot(half_vec, view_dir), 0.0);
 
@@ -640,19 +655,29 @@ FragmentOutput fragmentMain(VertexOutput input) {
     float3 emissive = material.emissive_factor * emissive_sample;
 
     // Output scene-referred linear HDR radiance into `r16g16b16a16_sfloat` for post-processing,
-    // alongside world-space `(normal.xyz, roughness)`, raw `(albedo.rgb, ao)`, and `metallic`.
+    // alongside world-space `(normal.xyz, roughness)`, raw `(albedo.rgb, ao)`, and
+    // `(metallic, emission share)`.
+    float3 radiance = direct + indirect + emissive;
     FragmentOutput output;
+    // Nothing blends or displays `hdr` alpha. GI scales the light it picks up from a pixel by it.
     output.hdr = float4(
-        direct + indirect + emissive,
-        material.base_color.a * base_color_sample.a
+        radiance,
+        (material.flags & material_flag_lights_indirect) != 0u ? 1.0 : 0.0
     );
-    // Screen-space point-light shadows only see depth, so a negative roughness (never produced
-    // otherwise: `roughness >= 0.04`) marks pixels that must not cast. Readers take `abs`.
+    // A negative roughness (never produced otherwise: `roughness >= 0.04`) marks pixels whose
+    // material casts no shadows. Readers use `decodeRoughness`.
+    float marked_roughness =
+        roughness + (input.is_character != 0u ? character_roughness_offset : 0.0);
     output.normal_roughness = float4(
         normal,
-        material.cast_shadows != 0u ? roughness : -roughness
+        (material.flags & material_flag_cast_shadows) != 0u ? marked_roughness : -marked_roughness
     );
     output.albedo_ao = float4(albedo, occlusion);
-    output.metallic = metallic;
+    // Emitters shine from every side, while a lit surface shows its light only to the side that is
+    // lit. GI needs to tell them apart when it reaches the side the camera cannot see.
+    static const float3 luminance_weights = float3(0.2126, 0.7152, 0.0722);
+    float radiance_luminance = max(dot(radiance, luminance_weights), 1e-6);
+    float emission_share = saturate(dot(emissive, luminance_weights) / radiance_luminance);
+    output.metallic_emission = float2(metallic, emission_share);
     return output;
 }

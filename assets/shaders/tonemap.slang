@@ -99,6 +99,13 @@ float3 agxEotf(float3 value) {
     return srgbToLinear(outset);
 }
 
+// Undoes the two marks `mesh.slang` stores with roughness: the sign for `cast_shadows == false`,
+// and an offset of 2 for characters.
+float decodeRoughness(float marked_roughness) {
+    float magnitude = abs(marked_roughness);
+    return magnitude >= 2.0 ? magnitude - 2.0 : magnitude;
+}
+
 float4 debugNormalRoughness(int2 pixel, float uv_x) {
     if (abs(uv_x - 0.5) < 0.001) {
         return float4(0.22, 0.22, 0.22, 1.0);
@@ -112,7 +119,7 @@ float4 debugNormalRoughness(int2 pixel, float uv_x) {
         float3 normal_rgb = saturate(nr.xyz * 0.5 + 0.5);
         return float4(normal_rgb * normal_rgb, 1.0);
     }
-    float roughness = saturate(abs(nr.w));
+    float roughness = saturate(decodeRoughness(nr.w));
     float linear_shade = roughness * roughness;
     return float4(linear_shade, linear_shade, linear_shade, 1.0);
 }

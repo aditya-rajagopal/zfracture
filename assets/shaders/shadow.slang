@@ -1,4 +1,4 @@
-// Vertex-only depth pass for the directional shadow map.
+// Vertex-only depth pass for the directional shadow map and the top-down character map.
 
 struct Transform {
     float3 position;
@@ -17,39 +17,20 @@ struct GPUSkinnedInstance {
     uint skin_offset;
 };
 
-struct FrameUniforms {
+struct ShadowPushConstants {
     column_major float4x4 view_projection;
-    float3 camera_position;
-    uint debug_view;
-    float3 to_light;
-    float _pad0;
-    float3 light_color;
-    float _pad1;
-    float3 sky_ambient;
-    float _pad2;
-    float3 ground_ambient;
-    float _pad3;
-    column_major float4x4 light_view_projection;
-    float shadow_texel_world_size;
-    float shadow_normal_bias_texels;
-    float shadow_resolution;
-    float shadow_inv_resolution;
-    float shadow_edge_fade_fraction;
-    uint shadow_filter_mode;
-    uint shadow_enabled;
-    uint gi_enabled;
 };
+
+[[vk::push_constant]]
+ConstantBuffer<ShadowPushConstants> push;
 
 [[vk::binding(0, 0)]]
 StructuredBuffer<GPUInstance> instances;
 
 [[vk::binding(1, 0)]]
-ConstantBuffer<FrameUniforms> frame;
-
-[[vk::binding(2, 0)]]
 StructuredBuffer<GPUSkinnedInstance> skinned_instances;
 
-[[vk::binding(3, 0)]]
+[[vk::binding(2, 0)]]
 StructuredBuffer<column_major float4x4> joint_matrices;
 
 struct ShadowVertexInput {
@@ -78,7 +59,7 @@ float4 vertexMainStatic(
     float3 world_position =
         rotateByQuaternion(instance.transform.rotation, scaled_position) +
         instance.transform.position;
-    return mul(frame.light_view_projection, float4(world_position, 1.0));
+    return mul(push.view_projection, float4(world_position, 1.0));
 }
 
 [shader("vertex")]
@@ -98,5 +79,5 @@ float4 vertexMainSkinned(
     float3 world_position =
         rotateByQuaternion(instance.transform.rotation, scaled_position) +
         instance.transform.position;
-    return mul(frame.light_view_projection, float4(world_position, 1.0));
+    return mul(push.view_projection, float4(world_position, 1.0));
 }

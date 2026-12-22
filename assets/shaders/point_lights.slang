@@ -1,43 +1,76 @@
-// Hi-Z tiled deferred analytical point lights (unshadowed and screen-space shadowed), additively
-// blended onto `hdr_image` after Hi-Z and before Radiance Cascades GI.
+// Hi-Z tiled deferred analytical point lights, additively blended onto `hdr_image` after Hi-Z and
+// before Radiance Cascades GI.
 //
 // 1. `cullTilesMain` (compute, 1 thread per Hi-Z mip-3 8x8 tile): reads the tile's conservative
 //    `(min_z, max_z)` depth bounds in one load, builds the view-space tile AABB, and writes a
-//    bitmask of intersecting unshadowed (<= 256) and shadowed (<= 4) lights.
-// 2. `traceShadowsMain` (compute, half-res `rgba8_unorm` mask, one channel per shadowed light):
-//    marches the conservative Hi-Z pyramid with mip-0 contact precision and a mip-1 far tail to
-//    cut ray count 4x while staying crisp on walls, pillars, and character limbs.
-// 3. `shadeVertexMain` + `shadeFragmentMain` (one fullscreen triangle, additive RGB blend):
-//    evaluates all unshadowed lights plus the shadowed lights using a depth-and-normal bilateral
-//    upsample of the half-res shadow mask, keeping the hot shading pass pure ALU.
+//    bitmask of intersecting unshadowed (<= 256) and shadowed (<= 4 + character light) lights.
+// 2. `reduceCharacterMapMain` (compute, one thread per 8x8 block): finds the tallest point of every
+//    block of the characters' top-down map.
+// 3. `traceShadowsMain` (compute, half-res, one mask channel per shadowed light): sends one ray
+//    per light to a point on its glowing surface. Scenery and characters block it in two top-down
+//    height maps, one baked and one drawn this frame.
+// 4. `softenShadowsHorizontalMain` + `softenShadowsVerticalMain` (compute, half-res): blur the 4x4
+//    pattern of rays into penumbras.
+// 5. `shadeVertexMain` + `shadeFragmentMain` (one fullscreen triangle, additive RGB blend):
+//    evaluates all lights, with a depth-and-normal bilateral upsample of the shadow masks, keeping
+//    the hot shading pass pure ALU.
+
+// Bit of the character light in `PointLightTileMask.shadowed`, after the four shadowed lights.
+static const uint character_light_slot = 4u;
+static const uint shadow_slot_count = 5u;
+
+struct ShadowSettings {
+    float source_radius;
+    // How far from the light characters still cast shadows. 0 if they never do.
+    float character_shadow_distance;
+};
 
 struct PointLightFrameUniforms {
     column_major float4x4 view_matrix;
     column_major float4x4 inverse_view_matrix;
     column_major float4x4 projection_matrix;
     float3 camera_position;
-    float occluder_thickness;
+    uint has_character_light;
     uint2 screen_extent;
     uint2 tile_extent;
     uint2 shadow_mask_extent;
     uint unshadowed_count;
     uint shadowed_count;
     uint tile_hiz_mip;
-    uint hiz_mip_max;
     uint is_orthographic;
-    uint _pad0;
+    // The height map of the scenery. Level N texels are `2^N` level 0 texels wide.
+    uint scenery_level_count;
+    float2 scenery_origin_xz;
+    float2 scenery_extent; // In level 0 texels.
+    float scenery_texel_size;
+    // The map of the characters covers the ground around the lights they cast shadows in.
+    float character_map_texel_size;
+    float2 character_map_origin_xz;
+    float character_map_top; // World height of depth 0, in meters.
+    float character_map_height_range; // From there down to depth 1.
+    ShadowSettings shadow_settings[shadow_slot_count];
+    // `CharacterLight3D.CharacterShadows`.
+    float3 character_shadow_origin;
+    float character_shadow_length;
+    float character_shadow_source_radius;
 };
+
+// `PointLight3D.Mode`: `physical` is diffuse plus a highlight, `fill` is diffuse only and also
+// lights metal, and `fill_with_highlight` is `fill` plus the highlight. `character` is
+// `fill_with_highlight` with a slower falloff and a broader highlight, on smooth surfaces only.
+static const uint point_light_mode_fill = 1u;
+static const uint point_light_mode_fill_with_highlight = 2u;
+static const uint point_light_mode_character = 3u;
 
 struct GPUPointLight {
     float3 position;
-    // 1 for `PointLight3D.Mode.fill`: diffuse only, and it also lights metal.
-    uint is_fill;
+    uint mode; // `point_light_mode_*`, or 0 for `physical`.
     // Linear RGB pre-multiplied by `intensity` on the CPU.
     float3 radiance;
     float inv_radius_sq;
     // Pre-transformed into camera view space on the CPU for 3-op sphere-vs-AABB tile culling.
     float3 view_position;
-    float radius_sq;
+    float highlight_radius; // Size of the light in reflections, in meters.
     // World-space ground rectangle the light is clipped to; huge when it is not clipped.
     float2 room_min_xz;
     float2 room_max_xz;
@@ -67,7 +100,7 @@ RWStructuredBuffer<PointLightTileMask> tile_masks_write;
 [[vk::binding(4, 0)]]
 StructuredBuffer<PointLightTileMask> tile_masks_read;
 
-// `.w` is roughness; `mesh.slang` negates it on materials with `cast_shadows == false`.
+// `.w` is roughness with two marks: see `decodeRoughness` and `isShadowCastingCharacter`.
 [[vk::binding(5, 0)]]
 Texture2D<float4> normal_roughness_texture;
 
@@ -83,6 +116,29 @@ RWTexture2D<float4> shadow_mask_write;
 
 [[vk::binding(9, 0)]]
 Texture2D<float4> shadow_mask_read;
+
+[[vk::binding(10, 0)]]
+[[vk::image_format("r8")]]
+RWTexture2D<float> character_mask_write;
+
+[[vk::binding(11, 0)]]
+Texture2D<float> character_mask_read;
+
+// Height in meters of the tallest scenery over every spot of the ground, with maximum mips.
+[[vk::binding(12, 0)]]
+Texture2D<float> scenery_height_texture;
+
+// Characters from above: depth 0 at `character_map_top`, and 1 where nobody stands.
+[[vk::binding(13, 0)]]
+Texture2D<float> character_depth_texture;
+
+// The smallest depth, which is the tallest point, of every block of `character_depth_texture`.
+[[vk::binding(14, 0)]]
+[[vk::image_format("r32f")]]
+RWTexture2D<float> character_block_write;
+
+[[vk::binding(15, 0)]]
+Texture2D<float> character_block_read;
 
 struct FullscreenVertexOutput {
     float4 position : SV_Position;
@@ -107,22 +163,27 @@ static const float specular_highlight_max = 16384.0;
 // Softens the `1 / d^2` singularity near `d = 0` so wall-mounted torches and fireflies do not blow
 // out adjacent brick faces while still reaching across rooms to cast readable shadows.
 static const float attenuation_softness_sq = 1.0;
-// Small physical emitter radius (meters) used for energy-conserving sphere-light roughness
-// widening so wet floors and marble get stable glossy highlights instead of 1-pixel specular
-// sparkles that alias and strobe Radiance Cascades during camera motion.
-static const float specular_source_radius_meters = 0.16;
-// Skip screen-space shadow raymarching when a light's unshadowed peak radiance (without `n_dot_l`,
-// so normal-mapped bumps and grazing specular on near-edge-on faces still trace) is already below
-// ~1/255 in post-exposure diffuse sRGB.
+// The character light is about seeing around the player, not about a flame: a wide core keeps the
+// ground at its edge readable without burning out the ground at the player's feet.
+static const float character_attenuation_softness_sq = 16.0;
+// Only smooth ground shows the sheen of the character light: marble, polished wood, puddles. On mud
+// or dry stone it would be a haze around the player, so it fades out between these two roughness
+// values.
+static const float character_specular_roughness_full = 0.25;
+static const float character_specular_roughness_none = 0.40;
+// Skip tracing when a light's unshadowed peak radiance (without `n_dot_l`, so normal-mapped bumps
+// and grazing specular on near-edge-on faces still trace) is already below ~1/255 in post-exposure
+// diffuse sRGB.
 static const float shadow_ray_irradiance_threshold = 0.002;
-// Hard iteration bound for hierarchical Hi-Z DDA traversal (typical rays finish in 10-16 taps).
-static const uint shadow_dda_iterations_max = 36u;
-// Keep full-res mip-0 silhouette precision within 48 px of the receiver for crisp contacts, then
-// stop descending at mip 1 (2x2) further along long rays to trim worst-case SIMD warp tail cost.
-static const float shadow_far_mip1_pixels = 48.0;
-// Ignore occluder depth samples within 0.38 m of the light origin (its own flame cube and sconce
-// bracket) so mounted torches never cast screen-space self-shadows onto nearby walls behind them.
-static const float shadow_self_occluder_radius_sq = 0.38 * 0.38;
+// Both match `character_map.zig`.
+static const uint character_block_size = 8u;
+static const uint character_block_extent = 64u;
+// Hard iteration bound for the character map. Three meters of open ground take about 10 steps, and
+// a ray that grazes somebody about 10 more.
+static const uint character_steps_max = 64u;
+// Hard iteration bound for the height map traversal. Rays leave the ground quickly and then skip
+// blocks of up to 3.2 m, so typical rays need about 10.
+static const uint scenery_steps_max = 64u;
 
 // Matches `PointLight3D.RoomBounds.fade_meters`.
 static const float room_fade_meters = 0.5;
@@ -139,57 +200,16 @@ float3 reconstructViewPosition(float2 uv, float linear_z) {
     return float3(vx, vy, -linear_z);
 }
 
-bool isLightSelfOccluder(float2 uv, float depth, float3 light_view_position) {
-    float3 occluder_view = reconstructViewPosition(uv, depth);
-    float3 delta = occluder_view - light_view_position;
-    return dot(delta, delta) < shadow_self_occluder_radius_sq;
+// True for pixels of characters whose material casts shadows, who also stand in the character map.
+bool isShadowCastingCharacter(float marked_roughness) {
+    return marked_roughness >= 2.0;
 }
 
-bool pixelCastsShadow(int2 pixel) {
-    // Sky pixels clear to 0.0 and `mesh.slang` clamps roughness to `>= 0.04`, so strictly `> 0.0`
-    // excludes both sky and `cast_shadows == false` (stored negative).
-    return normal_roughness_texture.Load(int3(pixel, 0)).w > 0.0;
-}
-
-// Nearest shadow-casting depth inside a mip 0 or mip 1 cell with Hi-Z bounds `depth_range`.
-// Those bounds also include geometry with `cast_shadows == false` (e.g. fireflies). In a cell of
-// nearly uniform depth one casting pixel speaks for all of them, which keeps the common case at
-// one extra load. A cell with a depth edge may be casting floor behind the rim of a firefly, so
-// its pixels are read one by one. Returns a depth behind everything if nothing casts.
-float shadowCasterMinDepth(int2 cell, uint mip, float2 inv_mip_size, float2 depth_range) {
-    static const float depth_none = 1e30;
-    static const float uniform_depth_span_max = 0.05;
-    if (mip == 0u) {
-        return pixelCastsShadow(cell) ? depth_range.x : depth_none;
-    }
-
-    int2 pixel_max = int2(frame.screen_extent) - 1;
-    bool uniform_depth = depth_range.y - depth_range.x < uniform_depth_span_max;
-    if (uniform_depth) {
-        int2 pixel_center = clamp(
-            int2((float2(cell) + 0.5) * inv_mip_size * float2(frame.screen_extent)),
-            int2(0, 0),
-            pixel_max
-        );
-        if (pixelCastsShadow(pixel_center)) {
-            return depth_range.x;
-        }
-    }
-
-    // Match `hiz.slang`'s `downsampleMain` footprint: odd axes reduce 3 source texels per cell.
-    int2 base = cell * 2;
-    int span_x = ((frame.screen_extent.x & 1u) != 0u && frame.screen_extent.x > 1u) ? 3 : 2;
-    int span_y = ((frame.screen_extent.y & 1u) != 0u && frame.screen_extent.y > 1u) ? 3 : 2;
-    float caster_depth_min = depth_none;
-    for (int dy = 0; dy < span_y; ++dy) {
-        for (int dx = 0; dx < span_x; ++dx) {
-            int2 pixel = min(base + int2(dx, dy), pixel_max);
-            if (pixelCastsShadow(pixel)) {
-                caster_depth_min = min(caster_depth_min, hiz_texture.Load(int3(pixel, 0)).x);
-            }
-        }
-    }
-    return caster_depth_min;
+// Undoes the two marks `mesh.slang` stores with roughness: the sign for `cast_shadows == false`,
+// and an offset of 2 for characters.
+float decodeRoughness(float marked_roughness) {
+    float magnitude = abs(marked_roughness);
+    return magnitude >= 2.0 ? magnitude - 2.0 : magnitude;
 }
 
 float loadValidDepth(int2 pixel, int2 pixel_max) {
@@ -241,10 +261,21 @@ float3 faceNormalFromDepth(int2 pixel, float2 uv, float linear_z, float3 fallbac
     return mul(frame.inverse_view_matrix, float4(normal, 0.0)).xyz;
 }
 
-bool sphereIntersectsAABB(float3 center, float radius_sq, float3 aabb_min, float3 aabb_max) {
+// The character light is stored right after however many shadowed lights there are this frame.
+uint shadowedLightIndex(uint slot) {
+    uint offset = slot == character_light_slot ? frame.shadowed_count : slot;
+    return frame.unshadowed_count + offset;
+}
+
+bool sphereIntersectsAABB(
+    float3 center,
+    float inv_radius_sq,
+    float3 aabb_min,
+    float3 aabb_max
+) {
     float3 clamped = clamp(center, aabb_min, aabb_max);
     float3 delta = center - clamped;
-    return dot(delta, delta) <= radius_sq;
+    return dot(delta, delta) * inv_radius_sq <= 1.0;
 }
 
 // One thread per Hi-Z mip-3 (8x8) tile. Follows `hiz.slang`'s UV-indexing contract: texel
@@ -315,7 +346,7 @@ void cullTilesMain(uint3 thread_id : SV_DispatchThreadID) {
     uint4 hi = uint4(0u, 0u, 0u, 0u);
     for (uint index = 0u; index < frame.unshadowed_count; ++index) {
         GPUPointLight light = lights[index];
-        if (sphereIntersectsAABB(light.view_position, light.radius_sq, aabb_min, aabb_max)) {
+        if (sphereIntersectsAABB(light.view_position, light.inv_radius_sq, aabb_min, aabb_max)) {
             uint bit = 1u << (index & 31u);
             uint word = index >> 5u;
             if (word < 4u) {
@@ -340,8 +371,15 @@ void cullTilesMain(uint3 thread_id : SV_DispatchThreadID) {
     uint shadow_base = frame.unshadowed_count;
     for (uint index = 0u; index < frame.shadowed_count; ++index) {
         GPUPointLight light = lights[shadow_base + index];
-        if (sphereIntersectsAABB(light.view_position, light.radius_sq, aabb_min, aabb_max)) {
+        if (sphereIntersectsAABB(light.view_position, light.inv_radius_sq, aabb_min, aabb_max)) {
             shadow_bits |= (1u << index);
+        }
+    }
+
+    if (frame.has_character_light != 0u) {
+        GPUPointLight light = lights[shadowedLightIndex(character_light_slot)];
+        if (sphereIntersectsAABB(light.view_position, light.inv_radius_sq, aabb_min, aabb_max)) {
+            shadow_bits |= 1u << character_light_slot;
         }
     }
 
@@ -351,257 +389,287 @@ void cullTilesMain(uint3 thread_id : SV_DispatchThreadID) {
     tile_masks_write[tile_index] = mask;
 }
 
-// Hierarchical Hi-Z `(min_z, max_z)` 2D DDA from the shaded point toward the light.
-// Open-floor spans skip 8x8..32x32 blocks in one tap, solid walls terminate immediately at coarse
-// mips, contact edges descend to mip 0 within `shadow_far_mip1_pixels`, and far shadow edges stop
-// at mip 1 (2x2) to trim worst-case SIMD warp tail latency.
-float traceScreenSpaceShadow(
-    float linear_z,
-    float3 world_position,
-    float3 world_normal,
-    float3 light_dir,
-    float light_distance,
-    float3 light_view_position
-) {
-    float end_margin = min(0.40, light_distance * 0.30);
-    float march_distance = light_distance - end_margin;
-    if (march_distance <= 0.03) {
-        return 1.0;
+// True if scenery stands between two world positions. Walks the height map from block to block:
+// a block whose tallest texel lies below the ray is skipped in one step, any other is searched at
+// the next finer level.
+bool sceneryBlocksRay(float3 ray_start, float3 ray_end) {
+    if (frame.scenery_level_count == 0u) {
+        return false;
+    }
+    float2 start = (ray_start.xz - frame.scenery_origin_xz) / frame.scenery_texel_size;
+    float2 end = (ray_end.xz - frame.scenery_origin_xz) / frame.scenery_texel_size;
+    float2 delta = end - start;
+    float length_texels = length(delta);
+    if (length_texels < 1.0) {
+        return false;
     }
 
-    float normal_bias = clamp(0.035 + 0.004 * linear_z, 0.035, 0.14);
-    float3 ray_start_world = world_position + world_normal * normal_bias;
-    float3 ray_end_world = ray_start_world + light_dir * march_distance;
+    bool has_dx = abs(delta.x) > 1e-4;
+    bool has_dy = abs(delta.y) > 1e-4;
+    float2 inv_delta = float2(has_dx ? 1.0 / delta.x : 0.0, has_dy ? 1.0 / delta.y : 0.0);
+    float2 step_forward = float2(delta.x > 0.0 ? 1.0 : 0.0, delta.y > 0.0 ? 1.0 : 0.0);
+    float climb = ray_end.y - ray_start.y;
+    // Moves the ray past the edge it just reached, by a hundredth of a texel.
+    float nudge = 0.01 / length_texels;
+    int level_max = int(frame.scenery_level_count) - 1;
+    int level = 2;
 
-    float3 ray_start_view = mul(frame.view_matrix, float4(ray_start_world, 1.0)).xyz;
-    float3 ray_end_view = mul(frame.view_matrix, float4(ray_end_world, 1.0)).xyz;
+    // Leaves out the first texel: ground at the foot of a wall can share one with the wall.
+    float t = 1.0 / length_texels;
+    for (uint step = 0u; step < scenery_steps_max && t < 1.0; ++step) {
+        float2 position = start + delta * t;
+        float cell_size = float(1u << uint(level));
+        float2 cell = floor(position / cell_size);
+        float2 edge = ((cell + step_forward) * cell_size - start) * inv_delta;
+        float t_exit = min(min(has_dx ? edge.x : 1.0, has_dy ? edge.y : 1.0), 1.0);
+        t_exit = max(t_exit, t);
 
-    // Keep perspective rays strictly in front of the camera so `clip.w` never flips sign.
-    if (frame.is_orthographic == 0u) {
-        if (ray_start_view.z > -0.05) {
-            return 1.0;
-        }
-        if (ray_end_view.z > -0.05) {
-            float clip_t = (-0.05 - ray_start_view.z) / (ray_end_view.z - ray_start_view.z);
-            ray_end_view = lerp(ray_start_view, ray_end_view, saturate(clip_t));
-        }
-    }
-
-    float4 start_clip = mul(frame.projection_matrix, float4(ray_start_view, 1.0));
-    float4 end_clip = mul(frame.projection_matrix, float4(ray_end_view, 1.0));
-    float2 start_uv = (start_clip.xy / start_clip.w) * 0.5 + 0.5;
-    float2 end_uv = (end_clip.xy / end_clip.w) * 0.5 + 0.5;
-    if (any(start_uv < 0.0) || any(start_uv >= 1.0)) {
-        return 1.0;
-    }
-
-    // Rational depth interpolation `z(s) = lerp(zq0, zq1, s) / lerp(q0, q1, s)` is exact in screen
-    // space for both perspective (`clip.w = linear_z`) and orthographic (`clip.w = 1`) projections.
-    float start_q = 1.0 / start_clip.w;
-    float end_q = 1.0 / end_clip.w;
-    float start_zq = (-ray_start_view.z) * start_q;
-    float end_zq = (-ray_end_view.z) * end_q;
-
-    // Clip the 2D screen ray to `[1e-5, 1 - 1e-5]^2` before entering the DDA loop so off-screen
-    // lights keep accurate pixel lengths and need no bounds checks inside the loop.
-    float2 delta_uv = end_uv - start_uv;
-    bool has_dx = abs(delta_uv.x) > 1e-7;
-    bool has_dy = abs(delta_uv.y) > 1e-7;
-    float s_clip = 1.0;
-    if (has_dx) {
-        float limit_x = delta_uv.x > 0.0 ? (1.0 - 1e-5) : 1e-5;
-        s_clip = min(s_clip, (limit_x - start_uv.x) / delta_uv.x);
-    }
-    if (has_dy) {
-        float limit_y = delta_uv.y > 0.0 ? (1.0 - 1e-5) : 1e-5;
-        s_clip = min(s_clip, (limit_y - start_uv.y) / delta_uv.y);
-    }
-    if (s_clip <= 0.0) {
-        return 1.0;
-    }
-    delta_uv *= s_clip;
-    end_q = lerp(start_q, end_q, s_clip);
-    end_zq = lerp(start_zq, end_zq, s_clip);
-
-    float screen_ray_pixels = length(delta_uv * float2(frame.screen_extent));
-    if (screen_ray_pixels < 2.0) {
-        return 1.0;
-    }
-
-    has_dx = abs(delta_uv.x) > 1e-7;
-    has_dy = abs(delta_uv.y) > 1e-7;
-    float inv_du = has_dx ? (1.0 / delta_uv.x) : 0.0;
-    float inv_dv = has_dy ? (1.0 / delta_uv.y) : 0.0;
-    float step_x = delta_uv.x >= 0.0 ? 1.0 : 0.0;
-    float step_y = delta_uv.y >= 0.0 ? 1.0 : 0.0;
-
-    // Top-down isometric walls (~2.6-3.1 m tall at ~50 deg pitch) sit up to ~4.0 m closer to the
-    // camera than a floor ray passing behind their base.
-    float thickness = max(frame.occluder_thickness * 5.2, 4.0);
-    float solid_thickness = thickness * 0.88;
-    uint far_min_mip = min(1u, frame.hiz_mip_max);
-
-    float s = min(2.0 / screen_ray_pixels, 1.0);
-    uint mip = min(2u, frame.hiz_mip_max);
-    uint clear_streak = 0u;
-    float occlusion = 0.0;
-
-    for (uint iter = 0u; iter < shadow_dda_iterations_max && s < 1.0; ++iter) {
-        uint min_mip = (s * screen_ray_pixels > shadow_far_mip1_pixels) ? far_min_mip : 0u;
-        mip = max(mip, min_mip);
-
-        float2 sample_uv = start_uv + delta_uv * s;
-        uint2 mip_extent = max(uint2(1u, 1u), frame.screen_extent >> mip);
-        float2 mip_size = float2(mip_extent);
-        float2 inv_mip_size = 1.0 / mip_size;
-        int2 cell = clamp(int2(sample_uv * mip_size), int2(0, 0), int2(mip_extent) - 1);
-
-        float sx_next = has_dx
-            ? ((float(cell.x) + step_x) * inv_mip_size.x - start_uv.x) * inv_du
-            : 2.0;
-        float sy_next = has_dy
-            ? ((float(cell.y) + step_y) * inv_mip_size.y - start_uv.y) * inv_dv
-            : 2.0;
-        float s_exit = max(min(min(sx_next, sy_next), 1.0), s + 1e-4);
-
-        float z_enter = lerp(start_zq, end_zq, s) / lerp(start_q, end_q, s);
-        float z_exit = lerp(start_zq, end_zq, s_exit) / lerp(start_q, end_q, s_exit);
-        float ray_min_z = min(z_enter, z_exit);
-        float ray_max_z = max(z_enter, z_exit);
-
-        float2 depth_range = hiz_texture.Load(int3(cell, int(mip)));
-        float min_gap = 0.05 + 0.004 * max(ray_max_z, 0.0);
-
-        if (depth_range.x > depth_range.y ||
-            ray_max_z <= depth_range.x + min_gap ||
-            ray_min_z >= depth_range.y + thickness)
-        {
-            s = s_exit + 1e-5;
-            clear_streak += 1u;
-            if (clear_streak >= 2u && mip < frame.hiz_mip_max) {
-                mip += 1u;
-                clear_streak = 0u;
+        bool inside = all(position >= 0.0) && all(position < frame.scenery_extent);
+        float ray_height_min = ray_start.y + climb * (climb > 0.0 ? t : t_exit);
+        float scenery_height = inside
+            ? scenery_height_texture.Load(int3(int2(cell), level))
+            : -1000.0;
+        if (scenery_height <= ray_height_min) {
+            t = t_exit + nudge;
+            // The next coarser block was too tall if it brought the ray down here, so look at
+            // coarser blocks again only after leaving it.
+            float coarser_size = 2.0 * cell_size;
+            float2 coarser_cell = floor(position / coarser_size);
+            float2 coarser_cell_next = floor((start + delta * t) / coarser_size);
+            if (any(coarser_cell != coarser_cell_next)) {
+                level = min(level + 1, level_max);
             }
-        } else if (mip == min_mip) {
-            // Do not early-out to full shadow on coarse mips (`mip > min_mip`): sky collapses to
-            // the `(min, max)` identity in Hi-Z, and non-casters or light self-occluders can share
-            // a coarse cell with a casting pixel at the centre. Descend to `min_mip` first.
-            float ray_z = 0.5 * (z_enter + z_exit);
-            float occluder_z = depth_range.x;
-            // Test `depth_range.y < thickness` so a close non-casting foreground pixel cannot mask
-            // a real shadow-casting wall deeper in the same mip-1 cell.
-            if (ray_z - occluder_z > min_gap && ray_z - depth_range.y < thickness) {
-                occluder_z = shadowCasterMinDepth(cell, mip, inv_mip_size, depth_range);
-            }
-            float delta = ray_z - occluder_z;
-            if (delta > min_gap && delta < thickness &&
-                !isLightSelfOccluder((float2(cell) + 0.5) * inv_mip_size, occluder_z,
-                    light_view_position))
-            {
-                float entry = smoothstep(min_gap, min_gap + 0.04, delta);
-                float exit_fade = 1.0 - smoothstep(solid_thickness, thickness, delta);
-                occlusion = max(occlusion, entry * exit_fade);
-                if (occlusion >= 0.99) {
-                    return 0.0;
-                }
-            }
-            s = s_exit + 1e-5;
-            clear_streak += 1u;
-            if (clear_streak >= 2u && mip < frame.hiz_mip_max) {
-                mip += 1u;
-                clear_streak = 0u;
-            }
+        } else if (level == 0) {
+            return true;
         } else {
-            mip -= 1u;
-            clear_streak = 0u;
+            level -= 1;
         }
     }
+    return false;
+}
 
-    // If a grazing ray across a sloped wall face exhausts the DDA budget before reaching the
-    // light, sweep the remaining `[s, 1.0]` span on mip 1 so rays never fail open through walls.
-    if (s < 1.0) {
-        uint fallback_mip = min(1u, frame.hiz_mip_max);
-        uint2 fallback_extent = max(uint2(1u, 1u), frame.screen_extent >> fallback_mip);
-        float2 fallback_size = float2(fallback_extent);
-        float2 inv_fallback_size = 1.0 / fallback_size;
-        int2 fallback_max = int2(fallback_extent) - 1;
-        float remaining = 1.0 - s;
-        for (uint step = 1u; step <= 8u; ++step) {
-            float sk = s + remaining * (float(step) * 0.125);
-            float2 sample_uv = start_uv + delta_uv * sk;
-            int2 cell = clamp(int2(sample_uv * fallback_size), int2(0, 0), fallback_max);
-            float2 depth_range = hiz_texture.Load(int3(cell, int(fallback_mip)));
-            if (depth_range.x > depth_range.y) {
-                continue;
-            }
-            float rz = lerp(start_zq, end_zq, sk) / lerp(start_q, end_q, sk);
-            float min_gap = 0.05 + 0.004 * max(rz, 0.0);
-            float occluder_z = depth_range.x;
-            if (rz - occluder_z > min_gap) {
-                occluder_z = shadowCasterMinDepth(
-                    cell,
-                    fallback_mip,
-                    inv_fallback_size,
-                    depth_range
-                );
-            }
-            float delta = rz - occluder_z;
-            if (delta > min_gap && delta < thickness &&
-                !isLightSelfOccluder((float2(cell) + 0.5) * inv_fallback_size, occluder_z,
-                    light_view_position))
-            {
-                return 0.0;
-            }
-        }
+// How much of the light characters block on the way from `light_position` to `surface_position`.
+// Walks the character map from the light outward. Empty ground passes a block of texels at a time.
+//
+// Shadows fade with the distance from the light to the character (`shadow_distance`), so the first
+// character on the way casts the darkest one. With a `shadow_length` they also fade with the
+// distance from the character to the surface, so it can be any of them.
+//
+// Two characters never count: whoever stands over the light, so people can carry one, and whoever
+// the ray ends on, because the map cannot tell their chin from their chest.
+float traceCharacterShadow(
+    float3 light_position,
+    float3 surface_position,
+    float shadow_distance,
+    float shadow_length,
+    bool is_surface_on_character
+) {
+    float2 start =
+        (light_position.xz - frame.character_map_origin_xz) / frame.character_map_texel_size;
+    float2 end =
+        (surface_position.xz - frame.character_map_origin_xz) / frame.character_map_texel_size;
+    float2 delta = end - start;
+    float length_texels = length(delta);
+    if (length_texels < 1.0) {
+        return 0.0;
     }
 
-    return 1.0 - occlusion;
+    float start_depth =
+        (frame.character_map_top - light_position.y) / frame.character_map_height_range;
+    float end_depth =
+        (frame.character_map_top - surface_position.y) / frame.character_map_height_range;
+    float descent = end_depth - start_depth;
+    bool has_dx = abs(delta.x) > 1e-4;
+    bool has_dy = abs(delta.y) > 1e-4;
+    float2 inv_delta = float2(has_dx ? 1.0 / delta.x : 0.0, has_dy ? 1.0 / delta.y : 0.0);
+    float2 step_forward = float2(delta.x > 0.0 ? 1.0 : 0.0, delta.y > 0.0 ? 1.0 : 0.0);
+    // Moves the ray past the edge it just reached, by a hundredth of a texel.
+    float nudge = 0.01 / length_texels;
+
+    float ray_length = distance(light_position, surface_position);
+    float t_end = min(shadow_distance / ray_length, 1.0);
+    // Whoever stands farther than `shadow_length` from the surface casts nothing on it.
+    float t = shadow_length > 0.0 ? max(1.0 - shadow_length / ray_length, 0.0) : 0.0;
+    bool is_in_tall_block = false;
+    bool has_left_light = t > 0.0;
+    float occlusion = 0.0;
+    float occlusion_of_current = 0.0;
+    for (uint step = 0u; step < character_steps_max && t < t_end; ++step) {
+        float2 position = start + delta * t;
+        float cell_size = is_in_tall_block ? 1.0 : float(character_block_size);
+        float2 cell = floor(position / cell_size);
+        float2 edge = ((cell + step_forward) * cell_size - start) * inv_delta;
+        // Not past `t_end`: the map may end below it, and empty ground there would look solid.
+        float t_exit = min(min(has_dx ? edge.x : 1.0, has_dy ? edge.y : 1.0), t_end);
+        t_exit = max(t_exit, t);
+
+        float character_depth = is_in_tall_block
+            ? character_depth_texture.Load(int3(int2(cell), 0))
+            : character_block_read.Load(int3(int2(cell), 0));
+        float ray_depth_max = start_depth + descent * (descent > 0.0 ? t_exit : t);
+        bool is_blocked = character_depth < ray_depth_max;
+        if (is_blocked && !is_in_tall_block) {
+            is_in_tall_block = true;
+            continue;
+        }
+
+        if (!is_blocked) {
+            occlusion = max(occlusion, occlusion_of_current);
+            occlusion_of_current = 0.0;
+            has_left_light = true;
+        } else if (has_left_light) {
+            float strength =
+                1.0 - smoothstep(0.6 * shadow_distance, shadow_distance, t * ray_length);
+            if (shadow_length > 0.0) {
+                float distance_behind = (1.0 - t_exit) * ray_length;
+                strength *=
+                    1.0 - smoothstep(0.25 * shadow_length, shadow_length, distance_behind);
+            }
+            // Only a character has to see the far side of the blocker, to know it is not their own.
+            if (is_surface_on_character) {
+                occlusion_of_current = max(occlusion_of_current, strength);
+            } else {
+                occlusion = max(occlusion, strength);
+            }
+        }
+        if (occlusion > 0.0 && shadow_length <= 0.0) {
+            return occlusion;
+        }
+
+        t = t_exit + nudge;
+        float2 block = floor(position / float(character_block_size));
+        float2 next_block = floor((start + delta * t) / float(character_block_size));
+        is_in_tall_block = is_in_tall_block && all(block == next_block);
+    }
+    return occlusion;
+}
+
+// Smooth Frostbite/UE4 windowed inverse-square falloff hitting exact 0 at `light.radius`.
+float evaluateAttenuation(GPUPointLight light, float dist_sq) {
+    float ratio_sq = dist_sq * light.inv_radius_sq;
+    float window = saturate(1.0 - ratio_sq * ratio_sq);
+    if (light.mode == point_light_mode_character) {
+        // 1 at the center, so `CharacterLight3D.intensity` is the brightness there.
+        return window * window * character_attenuation_softness_sq /
+            (dist_sq + character_attenuation_softness_sq);
+    }
+    return window * window / (dist_sq + attenuation_softness_sq);
+}
+
+// 4x4 Bayer order, so neighboring rays aim at points of the light that are far apart.
+static const uint bayer_4x4[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
+
+// Point of a unit disc for this pixel. The 16 pixels of every 4x4 block cover the disc evenly, on
+// a golden-angle spiral.
+float2 sourceDiscSample(uint2 half_pixel) {
+    uint index = bayer_4x4[(half_pixel.y & 3u) * 4u + (half_pixel.x & 3u)];
+    float angle = float(index) * 2.39996323;
+    return sqrt((float(index) + 0.5) / 16.0) * float2(cos(angle), sin(angle));
+}
+
+// Offset from the center of a light 1 m in radius to the point this pixel sends its ray to.
+float3 sourceOffset(float3 light_dir, uint2 half_pixel) {
+    float3 helper = abs(light_dir.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+    float3 tangent = normalize(cross(helper, light_dir));
+    float3 bitangent = cross(light_dir, tangent);
+    float2 offset = sourceDiscSample(half_pixel);
+    return tangent * offset.x + bitangent * offset.y;
 }
 
 float evaluateLightVisibility(
     GPUPointLight light,
+    ShadowSettings settings,
+    uint2 half_pixel,
     float3 world_position,
     float3 normal,
-    float linear_z
+    bool is_surface_on_character
 ) {
     float3 to_light = light.position - world_position;
     float dist_sq = dot(to_light, to_light);
-    if (dist_sq >= light.radius_sq || dist_sq <= 1e-8) {
+    if (dist_sq * light.inv_radius_sq >= 1.0 || dist_sq <= 1e-8) {
         return 1.0;
     }
 
-    float inv_dist = rsqrt(dist_sq);
-    float3 light_dir = to_light * inv_dist;
-    float n_dot_l = dot(normal, light_dir);
-    if (n_dot_l <= 0.0) {
+    float light_distance = sqrt(dist_sq);
+    float3 light_dir = to_light / light_distance;
+    if (dot(normal, light_dir) <= 0.0) {
         // Back-facing pixels receive zero direct light; storing 0 prevents bright bleeding into
         // adjacent floor shadows at wall corners before normal-weighted bilateral rejection.
         return 0.0;
     }
 
-    float ratio_sq = dist_sq * light.inv_radius_sq;
-    float window = saturate(1.0 - ratio_sq * ratio_sq);
-    float attenuation = (window * window) / (dist_sq + attenuation_softness_sq);
     float peak_radiance = max(light.radiance.r, max(light.radiance.g, light.radiance.b));
     // Omit `n_dot_l` here: `normal` is the flat geometric face normal, so near-edge-on walls would
     // skip tracing and leak unshadowed light onto normal-mapped bumps and grazing specular.
-    if (peak_radiance * attenuation < shadow_ray_irradiance_threshold) {
+    if (peak_radiance * evaluateAttenuation(light, dist_sq) < shadow_ray_irradiance_threshold) {
         return 1.0;
     }
 
-    return traceScreenSpaceShadow(
-        linear_z,
-        world_position,
-        normal,
-        light_dir,
-        dist_sq * inv_dist,
-        light.view_position
+    if (settings.source_radius > 0.0) {
+        to_light += sourceOffset(light_dir, half_pixel) * settings.source_radius;
+        light_distance = length(to_light);
+        light_dir = to_light / light_distance;
+        if (dot(normal, light_dir) <= 0.0) {
+            return 0.0;
+        }
+    }
+
+    // Clear of the texels that the surface itself covers.
+    float scenery_bias = 1.5 * frame.scenery_texel_size;
+    float3 light_position = world_position + to_light;
+    if (sceneryBlocksRay(world_position + normal * scenery_bias, light_position)) {
+        return 0.0;
+    }
+    if (settings.character_shadow_distance <= 0.0) {
+        return 1.0;
+    }
+
+    float shadow_length = 0.0;
+    if (light.mode == point_light_mode_character) {
+        float3 to_origin = frame.character_shadow_origin - world_position;
+        float3 origin_dir = to_origin / max(length(to_origin), 1e-4);
+        light_position = frame.character_shadow_origin +
+            sourceOffset(origin_dir, half_pixel) * frame.character_shadow_source_radius;
+        shadow_length = frame.character_shadow_length;
+    }
+    return 1.0 - traceCharacterShadow(
+        light_position,
+        world_position + normal * (1.5 * frame.character_map_texel_size),
+        settings.character_shadow_distance,
+        shadow_length,
+        is_surface_on_character
     );
 }
 
-// Half-resolution 4-channel shadow mask (`rgba8_unorm`), one channel per shadowed light. Each
-// half-res `(hx, hy)` traces from full-res pixel `min(2 * (hx, hy), screen_extent - 1)` so the
-// bilateral upsampler can reuse full-res Hi-Z depth and G-Buffer normals without extra buffers.
+// One thread per 8x8 block of the character map.
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void reduceCharacterMapMain(uint3 thread_id : SV_DispatchThreadID) {
+    if (any(thread_id.xy >= character_block_extent)) {
+        return;
+    }
+    int2 corner = int2(thread_id.xy * character_block_size);
+    float depth_min = 1.0;
+    for (int y = 0; y < int(character_block_size); ++y) {
+        for (int x = 0; x < int(character_block_size); ++x) {
+            depth_min = min(
+                depth_min,
+                character_depth_texture.Load(int3(corner + int2(x, y), 0))
+            );
+        }
+    }
+    character_block_write[thread_id.xy] = depth_min;
+}
+
+uint loadShadowBits(float2 uv) {
+    uint2 tile = min(uint2(uv * float2(frame.tile_extent)), frame.tile_extent - 1u);
+    return tile_masks_read[tile.y * frame.tile_extent.x + tile.x].shadowed;
+}
+
+// Half-resolution shadow masks: `rgba8_unorm` with one channel per shadowed light, and `r8_unorm`
+// for the character light. Each half-res `(hx, hy)` traces from full-res pixel
+// `min(2 * (hx, hy), screen_extent - 1)` so the bilateral upsampler can reuse full-res Hi-Z depth
+// and G-Buffer normals without extra buffers.
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void traceShadowsMain(uint3 thread_id : SV_DispatchThreadID) {
@@ -614,55 +682,130 @@ void traceShadowsMain(uint3 thread_id : SV_DispatchThreadID) {
 
     int2 full_pixel = min(int2(half_pixel * 2u), int2(frame.screen_extent) - 1);
     float2 uv = (float2(full_pixel) + 0.5) / float2(frame.screen_extent);
-    uint2 tile = min(uint2(uv * float2(frame.tile_extent)), frame.tile_extent - 1u);
-    uint shadow_bits = tile_masks_read[tile.y * frame.tile_extent.x + tile.x].shadowed;
-    if (shadow_bits == 0u) {
-        shadow_mask_write[half_pixel] = float4(1.0, 1.0, 1.0, 1.0);
-        return;
-    }
-
+    uint shadow_bits = loadShadowBits(uv);
     float2 depth_range = hiz_texture.Load(int3(full_pixel, 0));
-    if (depth_range.x > depth_range.y) {
-        shadow_mask_write[half_pixel] = float4(1.0, 1.0, 1.0, 1.0);
-        return;
-    }
-
     float4 normal_roughness = normal_roughness_texture.Load(int3(full_pixel, 0));
     float normal_length_sq = dot(normal_roughness.xyz, normal_roughness.xyz);
-    if (normal_length_sq < 1e-4) {
-        shadow_mask_write[half_pixel] = float4(1.0, 1.0, 1.0, 1.0);
-        return;
-    }
-
-    float linear_z = depth_range.x;
-    float3 mapped_normal = normal_roughness.xyz * rsqrt(normal_length_sq);
-    float3 normal = faceNormalFromDepth(full_pixel, uv, linear_z, mapped_normal);
-    float3 view_position = reconstructViewPosition(uv, linear_z);
-    float3 world_position = mul(frame.inverse_view_matrix, float4(view_position, 1.0)).xyz;
+    bool is_sky = depth_range.x > depth_range.y || normal_length_sq < 1e-4;
 
     float4 visibility = float4(1.0, 1.0, 1.0, 1.0);
-    uint shadow_base = frame.unshadowed_count;
-    while (shadow_bits != 0u) {
-        uint bit = firstbitlow(shadow_bits);
-        shadow_bits &= shadow_bits - 1u;
-        float v = evaluateLightVisibility(
-            lights[shadow_base + bit],
-            world_position,
-            normal,
-            linear_z
-        );
-        if (bit == 0u) {
-            visibility.x = v;
-        } else if (bit == 1u) {
-            visibility.y = v;
-        } else if (bit == 2u) {
-            visibility.z = v;
-        } else {
-            visibility.w = v;
+    float character_visibility = 1.0;
+    if (shadow_bits != 0u && !is_sky) {
+        float linear_z = depth_range.x;
+        float3 mapped_normal = normal_roughness.xyz * rsqrt(normal_length_sq);
+        float3 normal = faceNormalFromDepth(full_pixel, uv, linear_z, mapped_normal);
+        float3 view_position = reconstructViewPosition(uv, linear_z);
+        float3 world_position = mul(frame.inverse_view_matrix, float4(view_position, 1.0)).xyz;
+        bool is_character = isShadowCastingCharacter(normal_roughness.w);
+        while (shadow_bits != 0u) {
+            uint slot = firstbitlow(shadow_bits);
+            shadow_bits &= shadow_bits - 1u;
+            float slot_visibility = evaluateLightVisibility(
+                lights[shadowedLightIndex(slot)],
+                frame.shadow_settings[slot],
+                half_pixel,
+                world_position,
+                normal,
+                is_character
+            );
+            if (slot == character_light_slot) {
+                character_visibility = slot_visibility;
+            } else {
+                visibility[slot] = slot_visibility;
+            }
         }
     }
 
     shadow_mask_write[half_pixel] = visibility;
+    character_mask_write[half_pixel] = character_visibility;
+}
+
+// One direction of a 7x7 tent (1, 2, 3, 4, 3, 2, 1) over the traced rays. The tent interpolates
+// linearly between repeats of the 4x4 ray pattern and counts all 16 rays equally, so penumbras are
+// smooth and free of noise; a narrower one leaves steps the size of the pattern. Taps off the
+// surface's own plane are left out, so shadows do not smear across edges.
+void softenShadows(int2 half_pixel, int2 axis) {
+    int2 half_max = int2(frame.shadow_mask_extent) - 1;
+    if (any(half_pixel > half_max)) {
+        return;
+    }
+
+    int2 screen_max = int2(frame.screen_extent) - 1;
+    int2 full_pixel = min(half_pixel * 2, screen_max);
+    float2 uv = (float2(full_pixel) + 0.5) / float2(frame.screen_extent);
+    uint shadow_bits = loadShadowBits(uv);
+    float4 visibility = shadow_mask_read.Load(int3(half_pixel, 0));
+    float character_visibility = character_mask_read.Load(int3(half_pixel, 0));
+    float2 depth_range = hiz_texture.Load(int3(full_pixel, 0));
+    if (shadow_bits == 0u || depth_range.x > depth_range.y) {
+        shadow_mask_write[half_pixel] = visibility;
+        character_mask_write[half_pixel] = character_visibility;
+        return;
+    }
+
+    // Along a line on screen, `1 / z` of a plane is linear. Follow the straighter side of the
+    // pixel, so pixels next to an edge or a crease keep to their own surface.
+    float inverse_z[7];
+    inverse_z[3] = 1.0 / depth_range.x;
+    [unroll]
+    for (int index = 0; index < 7; ++index) {
+        if (index != 3) {
+            int2 tap = clamp(half_pixel + axis * (index - 3), int2(0, 0), half_max);
+            inverse_z[index] =
+                1.0 / hiz_texture.Load(int3(min(tap * 2, screen_max), 0)).x;
+        }
+    }
+    float step_before = inverse_z[3] - inverse_z[2];
+    float step_after = inverse_z[4] - inverse_z[3];
+    float bend_before = abs(step_before - (inverse_z[2] - inverse_z[1]));
+    float bend_after = abs((inverse_z[5] - inverse_z[4]) - step_after);
+    float inverse_z_step = bend_before < bend_after ? step_before : step_after;
+    float tolerance = (0.03 + 0.002 * depth_range.x) * inverse_z[3] * inverse_z[3];
+
+    float4 visibility_sum = visibility * 4.0;
+    float character_visibility_sum = character_visibility * 4.0;
+    float weight_sum = 4.0;
+    [unroll]
+    for (int offset = -3; offset <= 3; ++offset) {
+        if (offset == 0) {
+            continue;
+        }
+        int2 tap = clamp(half_pixel + axis * offset, int2(0, 0), half_max);
+        float expected = inverse_z[3] + inverse_z_step * float(offset);
+        float weight = abs(inverse_z[offset + 3] - expected) <= tolerance
+            ? float(4 - abs(offset))
+            : 0.0;
+        visibility_sum += shadow_mask_read.Load(int3(tap, 0)) * weight;
+        character_visibility_sum += character_mask_read.Load(int3(tap, 0)) * weight;
+        weight_sum += weight;
+    }
+
+    // Lights without a size keep their sharp shadows.
+    for (uint slot = 0u; slot < character_light_slot; ++slot) {
+        if (frame.shadow_settings[slot].source_radius > 0.0) {
+            visibility[slot] = visibility_sum[slot] / weight_sum;
+        }
+    }
+    if (max(
+        frame.shadow_settings[character_light_slot].source_radius,
+        frame.character_shadow_source_radius
+    ) > 0.0) {
+        character_visibility = character_visibility_sum / weight_sum;
+    }
+    shadow_mask_write[half_pixel] = visibility;
+    character_mask_write[half_pixel] = character_visibility;
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void softenShadowsHorizontalMain(uint3 thread_id : SV_DispatchThreadID) {
+    softenShadows(int2(thread_id.xy), int2(1, 0));
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void softenShadowsVerticalMain(uint3 thread_id : SV_DispatchThreadID) {
+    softenShadows(int2(thread_id.xy), int2(0, 1));
 }
 
 [shader("vertex")]
@@ -704,7 +847,7 @@ bool loadSurface(int2 pixel, float2 uv, out SurfaceSample surface) {
 
     float3 normal = normal_roughness.xyz * rsqrt(normal_length_sq);
     float3 view_dir = view_offset * rsqrt(view_length_sq);
-    float roughness = clamp(abs(normal_roughness.w), 0.04, 1.0);
+    float roughness = clamp(decodeRoughness(normal_roughness.w), 0.04, 1.0);
     float4 albedo_ao = albedo_ao_texture.Load(int3(pixel, 0));
     float3 albedo = albedo_ao.rgb;
     float metallic = metallic_texture.Load(int3(pixel, 0));
@@ -713,8 +856,8 @@ bool loadSurface(int2 pixel, float2 uv, out SurfaceSample surface) {
     surface.normal = normal;
     surface.view_dir = view_dir;
     surface.diffuse_albedo_over_pi = (1.0 - metallic) * albedo / pi;
-    // Fill lights have no highlight, so metal keeps half its diffuse albedo for them. Otherwise
-    // armor and metal walls would stay black.
+    // Metal keeps half its diffuse albedo for fill lights. Otherwise armor and metal walls would
+    // stay black outside a highlight.
     surface.fill_albedo_over_pi = (1.0 - 0.5 * metallic) * albedo / pi;
     surface.f0 = lerp(float3(0.04, 0.04, 0.04), albedo, metallic);
     surface.alpha = roughness * roughness;
@@ -724,7 +867,12 @@ bool loadSurface(int2 pixel, float2 uv, out SurfaceSample surface) {
     return true;
 }
 
-float4 sampleBilateralShadowMask(int2 pixel, float linear_z, float3 normal) {
+struct ShadowVisibility {
+    float4 lights;
+    float character_light;
+};
+
+ShadowVisibility sampleBilateralShadowMask(int2 pixel, float linear_z, float3 normal) {
     int2 h00 = pixel >> 1;
     int2 half_max = int2(frame.shadow_mask_extent) - 1;
     int2 screen_max = int2(frame.screen_extent) - 1;
@@ -732,10 +880,14 @@ float4 sampleBilateralShadowMask(int2 pixel, float linear_z, float3 normal) {
     float fy = ((pixel.y & 1) != 0) ? 0.5 : 0.0;
 
     float inv_sigma = 1.0 / (0.015 * max(linear_z, 1.0));
-    float4 vis_sum = float4(0.0, 0.0, 0.0, 0.0);
+    ShadowVisibility vis_sum;
+    vis_sum.lights = float4(0.0, 0.0, 0.0, 0.0);
+    vis_sum.character_light = 0.0;
     float weight_sum = 0.0;
     float best_dz = 1e30;
-    float4 best_vis = float4(1.0, 1.0, 1.0, 1.0);
+    ShadowVisibility best_vis;
+    best_vis.lights = float4(1.0, 1.0, 1.0, 1.0);
+    best_vis.character_light = 1.0;
 
     [unroll]
     for (int oy = 0; oy <= 1; ++oy) {
@@ -755,7 +907,9 @@ float4 sampleBilateralShadowMask(int2 pixel, float linear_z, float3 normal) {
                 continue;
             }
 
-            float4 tap_vis = shadow_mask_read.Load(int3(half_coord, 0));
+            ShadowVisibility tap_vis;
+            tap_vis.lights = shadow_mask_read.Load(int3(half_coord, 0));
+            tap_vis.character_light = character_mask_read.Load(int3(half_coord, 0));
             float dz = abs(tap_depth.x - linear_z);
             if (dz < best_dz) {
                 best_dz = dz;
@@ -769,12 +923,18 @@ float4 sampleBilateralShadowMask(int2 pixel, float linear_z, float3 normal) {
                 : 0.0;
             float scaled_dz = dz * inv_sigma;
             float weight = spatial * exp(-(scaled_dz * scaled_dz)) * (n_dot * n_dot);
-            vis_sum += tap_vis * weight;
+            vis_sum.lights += tap_vis.lights * weight;
+            vis_sum.character_light += tap_vis.character_light * weight;
             weight_sum += weight;
         }
     }
 
-    return (weight_sum > 1e-4) ? (vis_sum / weight_sum) : best_vis;
+    if (weight_sum <= 1e-4) {
+        return best_vis;
+    }
+    vis_sum.lights /= weight_sum;
+    vis_sum.character_light /= weight_sum;
+    return vis_sum;
 }
 
 // Self-shadowing of normal-map detail too small for the shadow trace (Chan 2018, "Material
@@ -799,7 +959,7 @@ float3 evaluatePointLightBRDF(GPUPointLight light, SurfaceSample surface, float 
 
     float3 to_light = light.position - surface.world_position;
     float dist_sq = dot(to_light, to_light);
-    if (dist_sq >= light.radius_sq || dist_sq <= 1e-8) {
+    if (dist_sq * light.inv_radius_sq >= 1.0 || dist_sq <= 1e-8) {
         return float3(0.0, 0.0, 0.0);
     }
 
@@ -815,14 +975,19 @@ float3 evaluatePointLightBRDF(GPUPointLight light, SurfaceSample surface, float 
         return float3(0.0, 0.0, 0.0);
     }
 
-    // Smooth Frostbite/UE4 windowed inverse-square falloff hitting exact 0 at `light.radius`.
-    float ratio_sq = dist_sq * light.inv_radius_sq;
-    float window = saturate(1.0 - ratio_sq * ratio_sq);
-    float attenuation = room_fade * (window * window) / (dist_sq + attenuation_softness_sq);
+    float attenuation = room_fade * evaluateAttenuation(light, dist_sq);
 
     float micro_shadow = evaluateMicroShadow(n_dot_l, surface.occlusion);
     float3 light_scale = light.radiance * (attenuation * n_dot_l * visibility * micro_shadow);
-    if (light.is_fill != 0) {
+    bool is_character_light = light.mode == point_light_mode_character;
+    float highlight_strength = is_character_light
+        ? 1.0 - smoothstep(
+            character_specular_roughness_full,
+            character_specular_roughness_none,
+            sqrt(surface.alpha)
+        )
+        : 1.0;
+    if (light.mode == point_light_mode_fill || highlight_strength <= 0.0) {
         return surface.fill_albedo_over_pi * light_scale;
     }
 
@@ -836,7 +1001,7 @@ float3 evaluatePointLightBRDF(GPUPointLight light, SurfaceSample surface, float 
     // Direct GGX + Lambertian BRDF matching `mesh.slang`, with sphere-light roughness widening
     // (`alpha -> alpha_prime`, conserving NDF energy) to suppress sub-pixel specular aliasing.
     float alpha_prime = min(
-        surface.alpha + specular_source_radius_meters / (2.0 * max(dist, 0.25)),
+        surface.alpha + light.highlight_radius / (2.0 * max(dist, 0.25)),
         1.0
     );
     float alpha_sq = alpha_prime * alpha_prime;
@@ -852,9 +1017,11 @@ float3 evaluatePointLightBRDF(GPUPointLight light, SurfaceSample surface, float 
     float3 fresnel = fresnelSchlick(h_dot_v, surface.f0);
     float3 specular = (distribution * geometry * fresnel) /
         (4.0 * surface.n_dot_v * n_dot_l + 1e-4);
-    float3 diffuse = (1.0 - fresnel) * surface.diffuse_albedo_over_pi;
+    float3 diffuse = (light.mode == point_light_mode_fill_with_highlight || is_character_light)
+        ? surface.fill_albedo_over_pi
+        : (1.0 - fresnel) * surface.diffuse_albedo_over_pi;
 
-    float3 specular_radiance = specular * light_scale;
+    float3 specular_radiance = specular * light_scale * highlight_strength;
     float specular_peak = max(specular_radiance.r, max(specular_radiance.g, specular_radiance.b));
     if (specular_peak > specular_highlight_max) {
         specular_radiance *= specular_highlight_max / specular_peak;
@@ -864,7 +1031,7 @@ float3 evaluatePointLightBRDF(GPUPointLight light, SurfaceSample surface, float 
 }
 
 // Single pure-ALU shading draw covering all unshadowed lights plus the shadowed lights via the
-// half-resolution bilateral shadow mask. Contains zero raymarching code or shadow DDA registers.
+// half-resolution bilateral shadow masks. Contains zero raymarching code or shadow DDA registers.
 [shader("fragment")]
 float4 shadeFragmentMain(FullscreenVertexOutput input) : SV_Target0 {
     int2 pixel = int2(input.position.xy);
@@ -885,7 +1052,7 @@ float4 shadeFragmentMain(FullscreenVertexOutput input) : SV_Target0 {
     uint4 hi = (total_words > 4u)
         ? tile_masks_read[tile_index].unshadowed_hi
         : uint4(0u, 0u, 0u, 0u);
-    uint shadow_bits = (frame.shadowed_count > 0u)
+    uint shadow_bits = (frame.shadowed_count + frame.has_character_light > 0u)
         ? tile_masks_read[tile_index].shadowed
         : 0u;
     uint any_bits = lo.x | lo.y | lo.z | lo.w | hi.x | hi.y | hi.z | hi.w | shadow_bits;
@@ -914,15 +1081,16 @@ float4 shadeFragmentMain(FullscreenVertexOutput input) : SV_Target0 {
     }
 
     if (shadow_bits != 0u) {
-        float4 shadow_vis = sampleBilateralShadowMask(pixel, surface.linear_z, surface.normal);
-        uint shadow_base = frame.unshadowed_count;
+        ShadowVisibility shadow_vis =
+            sampleBilateralShadowMask(pixel, surface.linear_z, surface.normal);
         while (shadow_bits != 0u) {
-            uint bit = firstbitlow(shadow_bits);
+            uint slot = firstbitlow(shadow_bits);
             shadow_bits &= shadow_bits - 1u;
-            float vis = (bit == 0u)
-                ? shadow_vis.x
-                : ((bit == 1u) ? shadow_vis.y : ((bit == 2u) ? shadow_vis.z : shadow_vis.w));
-            total_radiance += evaluatePointLightBRDF(lights[shadow_base + bit], surface, vis);
+            float vis = (slot == character_light_slot)
+                ? shadow_vis.character_light
+                : shadow_vis.lights[slot];
+            total_radiance +=
+                evaluatePointLightBRDF(lights[shadowedLightIndex(slot)], surface, vis);
         }
     }
 

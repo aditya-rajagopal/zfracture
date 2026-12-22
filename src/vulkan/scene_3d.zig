@@ -58,7 +58,8 @@ pub const builtin_texture_count: u32 = 3;
 pub const depth_format: vk.Format = .d32_sfloat;
 pub const normal_roughness_format: vk.Format = .r16g16b16a16_sfloat;
 pub const albedo_ao_format: vk.Format = .r8g8b8a8_srgb;
-pub const metallic_format: vk.Format = .r8_unorm;
+/// `(metallic, emission share)`: the share of the pixel's radiance its material emits itself.
+pub const metallic_format: vk.Format = .r8g8_unorm;
 
 const mesh_shader_bytes align(@alignOf(u32)) = @embedFile("mesh_shader").*;
 const glb_texture_dedup_max: u32 = 64;
@@ -89,7 +90,13 @@ const GPUMaterial = extern struct {
     orm_texture_index: u32,
     normal_texture_index: u32,
     emissive_texture_index: u32,
-    cast_shadows: u32,
+    flags: Flags,
+
+    const Flags = bitpack struct(u32) {
+        cast_shadows: bool,
+        lights_indirect: bool,
+        reserved: u30 = 0,
+    };
 };
 
 // 16-byte-aligned scalar-layout match for `struct FrameUniforms` in `mesh.slang` & `shadow.slang`.
@@ -151,6 +158,13 @@ const InstanceVisibility = enum(u8) {
     shadow_only = 1,
     both = 2,
     camera_only = 3,
+
+    fn hiddenFromCamera(self: InstanceVisibility) InstanceVisibility {
+        return switch (self) {
+            .culled, .camera_only => .culled,
+            .shadow_only, .both => .shadow_only,
+        };
+    }
 };
 
 const FrustumPlane = math.FrustumPlane;
@@ -811,7 +825,7 @@ comptime {
     assert(@offsetOf(GPUMaterial, "orm_texture_index") == 48);
     assert(@offsetOf(GPUMaterial, "normal_texture_index") == 52);
     assert(@offsetOf(GPUMaterial, "emissive_texture_index") == 56);
-    assert(@offsetOf(GPUMaterial, "cast_shadows") == 60);
+    assert(@offsetOf(GPUMaterial, "flags") == 60);
     assert(@sizeOf(vk.DrawIndexedIndirectCommand) == 20);
     assert(@sizeOf(FrameUniforms) == 240);
     assert(@offsetOf(FrameUniforms, "view_projection") == 0);
@@ -2551,6 +2565,69 @@ pub fn skinnedModelBounds(self: *const Self, model: SkinnedModelHandle) AABB3 {
     return self.skinned_models[@as(usize, model_index)].bounds;
 }
 
+/// True if any of `draws` may touch the sphere, going by the same bounds as frustum culling.
+pub fn skinnedDrawsReachSphere(
+    self: *const Self,
+    draws: []const Renderer.SkinnedDrawCommand3D,
+    sphere_center: Vec3,
+    sphere_radius: f32,
+) bool {
+    assert(std.math.isFinite(sphere_radius));
+    assert(sphere_radius > 0.0);
+    for (draws) |draw| {
+        switch (draw) {
+            .mesh => |entry| {
+                const bounds = self.skinned_meshes[@as(usize, @backingInt(entry.mesh))].bounds;
+                if (boundsReachSphere(entry.transform, bounds, sphere_center, sphere_radius)) {
+                    return true;
+                }
+            },
+            .model => |entry| {
+                const model_index: usize = @backingInt(entry.model);
+                const primitive_start: usize = self.skinned_models[model_index].first_primitive;
+                const primitive_count: usize = self.skinned_model_primitive_counts[model_index];
+                const primitives =
+                    self.skinned_model_primitives[primitive_start..][0..primitive_count];
+                for (primitives) |primitive| {
+                    const mesh_index: usize = @backingInt(primitive.mesh);
+                    const bounds = self.skinned_meshes[mesh_index].bounds;
+                    if (boundsReachSphere(entry.transform, bounds, sphere_center, sphere_radius)) {
+                        return true;
+                    }
+                }
+            },
+        }
+    }
+    return false;
+}
+
+fn boundsReachSphere(
+    transform: Transform,
+    bounds: LocalBounds,
+    sphere_center: Vec3,
+    sphere_radius: f32,
+) bool {
+    const basis = ScaledBasis.fromTransform(transform);
+    const world_center = transform.position
+        .add(basis.axis_x.scale(bounds.center.x))
+        .add(basis.axis_y.scale(bounds.center.y))
+        .add(basis.axis_z.scale(bounds.center.z));
+    const scale_max = @max(
+        @abs(transform.scale.x),
+        @abs(transform.scale.y),
+        @abs(transform.scale.z),
+    );
+    const half_extent_max = @max(
+        bounds.half_extents.x,
+        bounds.half_extents.y,
+        bounds.half_extents.z,
+    );
+    // Skinned bounds are cubes around a sphere that already allows for animation, so the largest
+    // half extent is that sphere's radius.
+    const reach = sphere_radius + half_extent_max * scale_max;
+    return world_center.sub(sphere_center).lengthSquared() <= reach * reach;
+}
+
 pub fn skinnedModelPrimitiveCount(self: *const Self, model: SkinnedModelHandle) u32 {
     const model_index: u32 = @backingInt(model);
     assert(model_index < self.skinned_model_count);
@@ -2566,9 +2643,10 @@ pub fn skinnedModelJointCount(self: *const Self, model: SkinnedModelHandle) u32 
 }
 
 /// Uploads per-frame uniforms & batched instances into `frame_index`'s host buffers, runs the
-/// directional depth-only shadow pass via `shadow_map`, and records the 3D MRT HDR Dynamic
-/// Rendering pass (`load_op = .clear`, `store_op = .store` on HDR color, G-Buffer targets, and
-/// depth). Leaves `color_image` in `.color_attachment_optimal`, `depth_image` in
+/// directional depth-only shadow pass via `shadow_map`, draws the characters into
+/// `character_map_target` if there is one, and records the 3D MRT HDR Dynamic Rendering pass
+/// (`load_op = .clear`, `store_op = .store` on HDR color, G-Buffer targets, and depth). Leaves
+/// `color_image` in `.color_attachment_optimal`, `depth_image` in
 /// `.depth_stencil_attachment_optimal`, and transitions `normal_roughness_image`,
 /// `albedo_ao_image`, and `metallic_image` to `.shader_read_only_optimal` for
 /// `gbuffer_read_stage`.
@@ -2577,6 +2655,7 @@ pub fn recordMeshPass(
     device: *const Device,
     textures: *const TextureTable,
     shadow_map: *const ShadowMap,
+    character_map_target: ?ShadowMap.DepthTarget,
     command_buffer: vk.CommandBuffer,
     color_image: vk.Image,
     color_view: vk.ImageView,
@@ -2695,15 +2774,21 @@ pub fn recordMeshPass(
 
     const user_materials = commands.materialSlice();
     const camera_frustum = Frustum.fromViewProjection(view.view_projection, true);
-    const shadow_frustum: ?Frustum = if (effective_shadow.enabled)
-        // Skip the light near plane when depth clamping is active so tall casters closer to the
-        // sun than `caster_depth_padding_meters` keep casting shadows into the box.
-        Frustum.fromViewProjection(
-            light_frustum.view_projection,
-            !device.selected_device.supports_depth_clamp,
-        )
-    else
-        null;
+    // Skip the near plane of shadow views when depth clamping is active so tall casters closer to
+    // the sun than `caster_depth_padding_meters` keep casting shadows into the box.
+    const has_shadow_near_plane = !device.selected_device.supports_depth_clamp;
+    // The sun's view comes first, because static meshes take part in no other.
+    var shadow_frustum_buffer: [2]Frustum = undefined;
+    var shadow_frustums: std.ArrayList(Frustum) = .initBuffer(&shadow_frustum_buffer);
+    if (effective_shadow.enabled) shadow_frustums.appendAssumeCapacity(
+        .fromViewProjection(light_frustum.view_projection, has_shadow_near_plane),
+    );
+    const static_shadow_frustums = shadow_frustums.items;
+    // Both passes draw every character that either one sees. That costs a few vertices, and saves
+    // a second list of draws.
+    if (character_map_target) |target| shadow_frustums.appendAssumeCapacity(
+        .fromViewProjection(target.view_projection, has_shadow_near_plane),
+    );
     const batch_result = buildIndirectBatches(
         .{
             .meshes = self.meshes[0..@as(usize, self.mesh_count)],
@@ -2713,7 +2798,7 @@ pub fn recordMeshPass(
             .user_materials = user_materials,
             .draws = commands.drawSlice(),
             .camera_frustum = camera_frustum,
-            .shadow_frustum = shadow_frustum,
+            .shadow_frustums = static_shadow_frustums,
         },
         .{
             .mesh_shadow_only_counts = self.mesh_shadow_only_counts[0..@as(usize, self.mesh_count)],
@@ -2762,7 +2847,7 @@ pub fn recordMeshPass(
             .draws = commands.skinnedDrawSlice(),
             .initial_material_slot = batch_result.gpu_material_count,
             .camera_frustum = camera_frustum,
-            .shadow_frustum = shadow_frustum,
+            .shadow_frustums = shadow_frustums.items,
         },
         .{
             .mesh_shadow_only_counts = self.skinned_mesh_shadow_only_counts[0..@as(
@@ -2838,34 +2923,41 @@ pub fn recordMeshPass(
     const skinned_shadow_commands =
         skinned_shadow_indirect_storage[0..@as(usize, skinned_batch_result.shadow_command_count)];
 
-    const shadow_draw_call_count = shadow_map.recordShadowPass(
+    const depth_pass_inputs: ShadowMap.PassInputs = .{
+        .instance_buffer = &frame.instance_buffer,
+        .skinned_instance_buffer = &frame.skinned_instance_buffer,
+        .joint_buffer = &frame.joint_buffer,
+        .static_batch = .{
+            .vertex_buffer = &self.vertex_buffer,
+            .index_buffer = &self.index_buffer,
+            .indirect_buffer = &frame.indirect_buffer,
+            .indirect_offset_bytes = shadow_indirect_offset_bytes,
+            .commands = shadow_commands,
+        },
+        .skinned_batch = .{
+            .vertex_buffer = &self.skinned_vertex_buffer,
+            .index_buffer = &self.skinned_index_buffer,
+            .indirect_buffer = &frame.skinned_indirect_buffer,
+            .indirect_offset_bytes = skinned_shadow_indirect_offset_bytes,
+            .commands = skinned_shadow_commands,
+        },
+    };
+    var shadow_draw_call_count = shadow_map.recordShadowPass(
         device,
         command_buffer,
-        .{
-            .uniform_buffer = &frame.uniform_buffer,
-            .instance_buffer = &frame.instance_buffer,
-            .skinned_instance_buffer = &frame.skinned_instance_buffer,
-            .joint_buffer = &frame.joint_buffer,
-            .static_batch = .{
-                .vertex_buffer = &self.vertex_buffer,
-                .index_buffer = &self.index_buffer,
-                .indirect_buffer = &frame.indirect_buffer,
-                .indirect_offset_bytes = shadow_indirect_offset_bytes,
-                .commands = shadow_commands,
-            },
-            .skinned_batch = .{
-                .vertex_buffer = &self.skinned_vertex_buffer,
-                .index_buffer = &self.skinned_index_buffer,
-                .indirect_buffer = &frame.skinned_indirect_buffer,
-                .indirect_offset_bytes = skinned_shadow_indirect_offset_bytes,
-                .commands = skinned_shadow_commands,
-            },
-        },
+        depth_pass_inputs,
         effective_shadow,
+        light_frustum.view_projection,
     );
+    if (character_map_target) |target| {
+        var character_inputs = depth_pass_inputs;
+        character_inputs.static_batch.commands = &.{};
+        shadow_draw_call_count +=
+            shadow_map.recordDepthPass(device, command_buffer, character_inputs, target);
+    }
 
     const vk_device = device.vk_device;
-    if (effective_shadow.enabled and shadow_map.matchesResolution(effective_shadow.resolution)) {
+    if (effective_shadow.enabled or character_map_target != null) {
         timestamps.write(vk_device, command_buffer, .shadow);
     }
 
@@ -2894,7 +2986,7 @@ pub fn recordMeshPass(
             .new_layout = .color_attachment_optimal,
         }),
         makeColorImageBarrier(self.albedo_ao_image.image, .{
-            .source_stage_mask = .{ .fragment_shader = true },
+            .source_stage_mask = gbuffer_read_stage,
             .source_access_mask = .{},
             .target_stage_mask = .{ .color_attachment_output = true },
             .target_access_mask = .{ .color_attachment_write = true },
@@ -2902,7 +2994,7 @@ pub fn recordMeshPass(
             .new_layout = .color_attachment_optimal,
         }),
         makeColorImageBarrier(self.metallic_image.image, .{
-            .source_stage_mask = .{ .fragment_shader = true },
+            .source_stage_mask = gbuffer_read_stage,
             .source_access_mask = .{},
             .target_stage_mask = .{ .color_attachment_output = true },
             .target_access_mask = .{ .color_attachment_write = true },
@@ -3203,7 +3295,7 @@ pub fn recordMeshPass(
         makeColorImageBarrier(self.albedo_ao_image.image, .{
             .source_stage_mask = .{ .color_attachment_output = true },
             .source_access_mask = .{ .color_attachment_write = true },
-            .target_stage_mask = .{ .fragment_shader = true },
+            .target_stage_mask = gbuffer_read_stage,
             .target_access_mask = .{ .shader_sampled_read = true },
             .old_layout = .color_attachment_optimal,
             .new_layout = .shader_read_only_optimal,
@@ -3211,7 +3303,7 @@ pub fn recordMeshPass(
         makeColorImageBarrier(self.metallic_image.image, .{
             .source_stage_mask = .{ .color_attachment_output = true },
             .source_access_mask = .{ .color_attachment_write = true },
-            .target_stage_mask = .{ .fragment_shader = true },
+            .target_stage_mask = gbuffer_read_stage,
             .target_access_mask = .{ .shader_sampled_read = true },
             .old_layout = .color_attachment_optimal,
             .new_layout = .shader_read_only_optimal,
@@ -3222,10 +3314,14 @@ pub fn recordMeshPass(
         .p_image_memory_barriers = &post_gbuffer_barriers,
     });
 
-    const total_shadow_batches: u32 = if (effective_shadow.enabled)
-        batch_result.shadow_command_count + skinned_batch_result.shadow_command_count
-    else
-        0;
+    var total_shadow_batches: u32 = 0;
+    if (effective_shadow.enabled) {
+        total_shadow_batches +=
+            batch_result.shadow_command_count + skinned_batch_result.shadow_command_count;
+    }
+    if (character_map_target != null) {
+        total_shadow_batches += skinned_batch_result.shadow_command_count;
+    }
     return .{
         .instance_count = batch_result.camera_instance_count,
         .skinned_instance_count = skinned_batch_result.camera_instance_count,
@@ -3302,7 +3398,8 @@ const IndirectBatchInput = struct {
     user_materials: []const Material,
     draws: []const DrawCommand3D,
     camera_frustum: Frustum,
-    shadow_frustum: ?Frustum,
+    /// One per depth pass that draws these casters. Empty when none does.
+    shadow_frustums: []const Frustum,
 };
 
 const IndirectBatchScratch = struct {
@@ -3362,7 +3459,7 @@ fn classifyInstanceVisibility(
     bounds: LocalBounds,
     cast_shadows: bool,
     camera_frustum: *const Frustum,
-    shadow_frustum: ?*const Frustum,
+    shadow_frustums: []const Frustum,
 ) InstanceVisibility {
     const world_center = transform.position
         .add(basis.axis_x.scale(bounds.center.x))
@@ -3373,13 +3470,9 @@ fn classifyInstanceVisibility(
     const axis_z = basis.axis_z.scale(bounds.half_extents.z);
 
     const in_camera = camera_frustum.intersectsOrientedBox(world_center, axis_x, axis_y, axis_z);
-    const in_shadow = if (cast_shadows)
-        if (shadow_frustum) |frustum|
-            frustum.intersectsOrientedBox(world_center, axis_x, axis_y, axis_z)
-        else
-            false
-    else
-        false;
+    const in_shadow = cast_shadows and for (shadow_frustums) |*frustum| {
+        if (frustum.intersectsOrientedBox(world_center, axis_x, axis_y, axis_z)) break true;
+    } else false;
 
     if (in_camera and in_shadow) return .both;
     if (in_camera) return .camera_only;
@@ -3415,11 +3508,6 @@ fn buildIndirectBatches(
     @memset(scratch.mesh_camera_only_counts, 0);
     @memset(scratch.model_primitive_material_slots, unassigned_material_slot);
 
-    const shadow_frustum_ptr: ?*const Frustum = if (input.shadow_frustum) |*frustum|
-        frustum
-    else
-        null;
-
     var expanded_index: usize = 0;
     var emitted_instance_count: u32 = 0;
     var camera_instance_count: u32 = 0;
@@ -3437,14 +3525,18 @@ fn buildIndirectBatches(
                 assert(expanded_index < scratch.instance_visibility.len);
 
                 const basis = ScaledBasis.fromTransform(entry.transform);
-                const visibility = classifyInstanceVisibility(
+                const frustum_visibility = classifyInstanceVisibility(
                     entry.transform,
                     basis,
                     input.meshes[mesh_usize].bounds,
                     input.user_materials[material_usize].cast_shadows,
                     &input.camera_frustum,
-                    shadow_frustum_ptr,
+                    input.shadow_frustums,
                 );
+                const visibility = if (entry.is_hidden_from_camera)
+                    frustum_visibility.hiddenFromCamera()
+                else
+                    frustum_visibility;
                 scratch.instance_visibility[expanded_index] = visibility;
                 expanded_index += 1;
 
@@ -3483,14 +3575,18 @@ fn buildIndirectBatches(
                     assert(mesh_usize < mesh_count);
                     assert(expanded_index < scratch.instance_visibility.len);
 
-                    const visibility = classifyInstanceVisibility(
+                    const frustum_visibility = classifyInstanceVisibility(
                         entry.transform,
                         basis,
                         input.meshes[mesh_usize].bounds,
                         primitive.material.cast_shadows,
                         &input.camera_frustum,
-                        shadow_frustum_ptr,
+                        input.shadow_frustums,
                     );
+                    const visibility = if (entry.is_hidden_from_camera)
+                        frustum_visibility.hiddenFromCamera()
+                    else
+                        frustum_visibility;
                     scratch.instance_visibility[expanded_index] = visibility;
                     expanded_index += 1;
 
@@ -3661,7 +3757,8 @@ const SkinnedIndirectBatchInput = struct {
     draws: []const SkinnedDrawCommand3D,
     initial_material_slot: u32,
     camera_frustum: Frustum,
-    shadow_frustum: ?Frustum,
+    /// One per depth pass that draws these casters. Empty when none does.
+    shadow_frustums: []const Frustum,
 };
 
 const SkinnedIndirectBatchOutput = struct {
@@ -3721,11 +3818,6 @@ fn buildSkinnedIndirectBatches(
     @memset(scratch.mesh_camera_only_counts, 0);
     @memset(scratch.model_primitive_material_slots, unassigned_material_slot);
 
-    const shadow_frustum_ptr: ?*const Frustum = if (input.shadow_frustum) |*frustum|
-        frustum
-    else
-        null;
-
     var expanded_index: usize = 0;
     var emitted_instance_count: u32 = 0;
     var camera_instance_count: u32 = 0;
@@ -3748,7 +3840,7 @@ fn buildSkinnedIndirectBatches(
                     input.meshes[mesh_usize].bounds,
                     input.user_materials[material_usize].cast_shadows,
                     &input.camera_frustum,
-                    shadow_frustum_ptr,
+                    input.shadow_frustums,
                 );
                 scratch.instance_visibility[expanded_index] = visibility;
                 expanded_index += 1;
@@ -3795,7 +3887,7 @@ fn buildSkinnedIndirectBatches(
                         input.meshes[mesh_usize].bounds,
                         primitive.material.cast_shadows,
                         &input.camera_frustum,
-                        shadow_frustum_ptr,
+                        input.shadow_frustums,
                     );
                     scratch.instance_visibility[expanded_index] = visibility;
                     expanded_index += 1;
@@ -4006,7 +4098,10 @@ fn packGPUMaterial(
         .orm_texture_index = orm_slot,
         .normal_texture_index = normal_slot,
         .emissive_texture_index = emissive_slot,
-        .cast_shadows = @intFromBool(material.cast_shadows),
+        .flags = .{
+            .cast_shadows = material.cast_shadows,
+            .lights_indirect = material.lights_indirect,
+        },
     };
 }
 
@@ -5137,33 +5232,32 @@ test "buildIndirectBatches groups by mesh, prefixes shadows, and deduplicates mo
     var main_commands: [3]vk.DrawIndexedIndirectCommand = undefined;
     var shadow_commands: [3]vk.DrawIndexedIndirectCommand = undefined;
 
-    const result = buildIndirectBatches(
-        .{
-            .meshes = &meshes,
-            .models = &models,
-            .model_primitive_counts = &model_primitive_counts,
-            .model_primitives = &model_primitives,
-            .user_materials = &user_materials,
-            .draws = &draws,
-            .camera_frustum = wide_frustum,
-            .shadow_frustum = wide_frustum,
-        },
-        .{
-            .mesh_shadow_only_counts = &mesh_shadow_only_counts,
-            .mesh_both_counts = &mesh_both_counts,
-            .mesh_camera_only_counts = &mesh_camera_only_counts,
-            .mesh_shadow_only_cursors = &mesh_shadow_only_cursors,
-            .mesh_both_cursors = &mesh_both_cursors,
-            .mesh_camera_only_cursors = &mesh_camera_only_cursors,
-            .instance_visibility = &instance_visibility,
-            .model_primitive_material_slots = &model_primitive_material_slots,
-        },
-        .{
-            .frame_instances = &frame_instances,
-            .main_commands = &main_commands,
-            .shadow_commands = &shadow_commands,
-        },
-    );
+    var input: IndirectBatchInput = .{
+        .meshes = &meshes,
+        .models = &models,
+        .model_primitive_counts = &model_primitive_counts,
+        .model_primitives = &model_primitives,
+        .user_materials = &user_materials,
+        .draws = &draws,
+        .camera_frustum = wide_frustum,
+        .shadow_frustums = &.{wide_frustum},
+    };
+    const scratch: IndirectBatchScratch = .{
+        .mesh_shadow_only_counts = &mesh_shadow_only_counts,
+        .mesh_both_counts = &mesh_both_counts,
+        .mesh_camera_only_counts = &mesh_camera_only_counts,
+        .mesh_shadow_only_cursors = &mesh_shadow_only_cursors,
+        .mesh_both_cursors = &mesh_both_cursors,
+        .mesh_camera_only_cursors = &mesh_camera_only_cursors,
+        .instance_visibility = &instance_visibility,
+        .model_primitive_material_slots = &model_primitive_material_slots,
+    };
+    const output: IndirectBatchOutput = .{
+        .frame_instances = &frame_instances,
+        .main_commands = &main_commands,
+        .shadow_commands = &shadow_commands,
+    };
+    const result = buildIndirectBatches(input, scratch, output);
 
     try std.testing.expectEqual(@as(u32, 8), result.emitted_instance_count);
     try std.testing.expectEqual(@as(u32, 8), result.camera_instance_count);
@@ -5194,6 +5288,22 @@ test "buildIndirectBatches groups by mesh, prefixes shadows, and deduplicates mo
     try std.testing.expectEqual(@as(u32, 1), frame_instances[5].material_index);
     try std.testing.expectEqual(@as(u32, 4), frame_instances[6].material_index);
     try std.testing.expectEqual(@as(u32, 4), frame_instances[7].material_index);
+
+    // Hidden from the camera, meshes and models keep their shadows and nothing else.
+    var hidden_draws = draws;
+    for (&hidden_draws) |*draw| {
+        switch (draw.*) {
+            inline else => |*entry| entry.is_hidden_from_camera = true,
+        }
+    }
+    input.draws = &hidden_draws;
+    const hidden_result = buildIndirectBatches(input, scratch, output);
+    try std.testing.expectEqual(@as(u32, 4), hidden_result.emitted_instance_count);
+    try std.testing.expectEqual(@as(u32, 0), hidden_result.camera_instance_count);
+    try std.testing.expectEqual(@as(u32, 0), hidden_result.main_command_count);
+    try std.testing.expectEqual(@as(u32, 2), hidden_result.shadow_command_count);
+    try std.testing.expectEqual(@as(u32, 3), shadow_commands[0].instance_count);
+    try std.testing.expectEqual(@as(u32, 1), shadow_commands[1].instance_count);
 }
 
 test "buildIndirectBatches 3-way frustum culling splits shadow_only, both, and camera_only" {
@@ -5256,7 +5366,7 @@ test "buildIndirectBatches 3-way frustum culling splits shadow_only, both, and c
             bounds,
             true,
             &camera_frustum,
-            &shadow_frustum_clamped,
+            &.{shadow_frustum_clamped},
         ),
     );
     try std.testing.expectEqual(
@@ -5267,7 +5377,19 @@ test "buildIndirectBatches 3-way frustum culling splits shadow_only, both, and c
             bounds,
             true,
             &camera_frustum,
-            &shadow_frustum_strict,
+            &.{shadow_frustum_strict},
+        ),
+    );
+    // One shadow view that sees the caster is enough.
+    try std.testing.expectEqual(
+        InstanceVisibility.shadow_only,
+        classifyInstanceVisibility(
+            behind_near_transform,
+            behind_near_basis,
+            bounds,
+            true,
+            &camera_frustum,
+            &.{ shadow_frustum_strict, shadow_frustum_clamped },
         ),
     );
 
@@ -5345,7 +5467,7 @@ test "buildIndirectBatches 3-way frustum culling splits shadow_only, both, and c
             .user_materials = &user_materials,
             .draws = &draws,
             .camera_frustum = camera_frustum,
-            .shadow_frustum = shadow_frustum_clamped,
+            .shadow_frustums = &.{shadow_frustum_clamped},
         },
         .{
             .mesh_shadow_only_counts = &mesh_shadow_only_counts,
@@ -5649,7 +5771,7 @@ test "buildSkinnedIndirectBatches propagates skin offsets, 3-way culls, and chai
             .draws = &draws,
             .initial_material_slot = 5,
             .camera_frustum = camera_frustum,
-            .shadow_frustum = shadow_frustum,
+            .shadow_frustums = &.{shadow_frustum},
         },
         .{
             .mesh_shadow_only_counts = &shadow_only_counts,

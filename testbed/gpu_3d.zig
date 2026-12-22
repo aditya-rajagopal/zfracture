@@ -15,7 +15,6 @@ const Vertex3D = Renderer.Vertex3D;
 const DebugView = Renderer.DebugView;
 const MeshHandle = Renderer.MeshHandle;
 const ModelHandle = Renderer.ModelHandle;
-const SkinnedModelHandle = Renderer.SkinnedModelHandle;
 const SkinHandle = Renderer.SkinHandle;
 const Lighting3D = Renderer.Lighting3D;
 const Shadow3D = Renderer.Shadow3D;
@@ -29,6 +28,8 @@ const CommandBuffer3D = Renderer.CommandBuffer3D;
 const DrawStats3D = Renderer.DrawStats3D;
 
 const dungeon = @import("dungeon_scene.zig");
+const idle_people = @import("idle_people.zig");
+const roaming_fox = @import("roaming_fox.zig");
 const DungeonAssets = dungeon.DungeonAssets;
 const SceneCamera = dungeon.SceneCamera;
 const WorkTimingSummary = dungeon.WorkTimingSummary;
@@ -37,25 +38,18 @@ const background_clear_srgb = dungeon.background_clear_srgb;
 const buildSceneLighting = dungeon.buildSceneLighting;
 const ticksToNs = dungeon.ticksToNs;
 const paceMinimizedFrame = dungeon.paceMinimizedFrame;
-
-const FoxLayer = enum {
-    locomotion,
-    look_around,
-};
-
-const roaming_fox_count: u32 = 3;
-const fox_model_scale: f32 = 0.015;
+const FoxAssets = roaming_fox.FoxAssets;
+const FoxLayer = roaming_fox.FoxLayer;
+const fox_model_scale = roaming_fox.fox_model_scale;
+const roaming_fox_count = roaming_fox.roaming_fox_count;
 
 const SceneAssets = struct {
     dungeon: DungeonAssets,
     pyramid: MeshHandle,
     avocado: ModelHandle,
     water_bottle: ModelHandle,
-    fox_model: SkinnedModelHandle,
-    fox_skeleton: animation.SkeletonHandle,
-    fox_clips: [3]animation.ClipHandle,
-    fox_neck_head_mask: animation.MaskHandle,
-    fox_head_node: ?u16,
+    fox: FoxAssets,
+    person: idle_people.PersonAssets,
 };
 
 const RoamingFoxRender = struct {
@@ -69,6 +63,7 @@ const SkinnedSceneFrame = struct {
     fox_skin: SkinHandle,
     fox_head_model_matrix: ?Mat4,
     roaming_foxes: [roaming_fox_count]RoamingFoxRender,
+    person_skin: SkinHandle,
 };
 
 const LaunchOptions = struct {
@@ -77,6 +72,7 @@ const LaunchOptions = struct {
     sun_enabled: bool = true,
     gi_enabled: bool = true,
     specular_enabled: bool = true,
+    multi_bounce_enabled: bool = (GI3D{}).multi_bounce_enabled,
     debug_view: DebugView = .lit,
     bloom_enabled: bool = true,
     hud_visible: bool = true,
@@ -159,6 +155,9 @@ const LaunchOptions = struct {
             } else if (std.mem.eql(u8, argument, "--spec")) {
                 const value = iterator.next() orelse continue;
                 options.specular_enabled = !std.mem.eql(u8, value, "off");
+            } else if (std.mem.eql(u8, argument, "--bounce")) {
+                const value = iterator.next() orelse continue;
+                options.multi_bounce_enabled = std.mem.eql(u8, value, "on");
             } else if (std.mem.eql(u8, argument, "--view")) {
                 const value = iterator.next() orelse continue;
                 if (std.mem.eql(u8, value, "lit")) {
@@ -260,9 +259,9 @@ pub fn main(init: std.process.Init) !void {
     defer animation_store.deinit(gpa);
 
     const assets = try loadSceneAssets(io, gpa, &renderer, &animation_store);
-    const fox_node_count = animation_store.skeletonNodeCount(assets.fox_skeleton);
-    const fox_joint_count = animation_store.skeletonJointCount(assets.fox_skeleton);
-    assert(fox_joint_count == renderer.skinnedModelJointCount(assets.fox_model));
+    const fox_node_count = animation_store.skeletonNodeCount(assets.fox.skeleton);
+    const fox_joint_count = animation_store.skeletonJointCount(assets.fox.skeleton);
+    assert(fox_joint_count == renderer.skinnedModelJointCount(assets.fox.model));
 
     var pose_storage = try animation.PoseStorage.init(
         gpa,
@@ -274,24 +273,22 @@ pub fn main(init: std.process.Init) !void {
     var pose_workspace = try animation.PoseWorkspace.init(gpa, fox_node_count);
     defer pose_workspace.deinit(gpa);
 
-    var fox_animator = animation.Animator(FoxLayer).init(assets.fox_skeleton);
+    var fox_animator = animation.Animator(FoxLayer).init(assets.fox.skeleton);
     var active_fox_clip_index: u32 = 1; // Start on `Walk`.
-    fox_animator.play(.locomotion, assets.fox_clips[active_fox_clip_index], .{
+    fox_animator.play(.locomotion, assets.fox.clips[active_fox_clip_index], .{
         .loop = true,
         .transition_seconds = 0.0,
     });
-    var roaming_foxes = initRoamingFoxes(
-        assets.fox_skeleton,
-        assets.fox_neck_head_mask,
-        assets.fox_clips,
-    );
+    var roaming_foxes = roaming_fox.initRoamingFoxes(assets.fox, &.{});
+    var people = try idle_people.IdlePeople.init(gpa, &animation_store, assets.person, 1);
+    defer people.deinit(gpa);
     var fox_skin_matrices: [Renderer.skin_joint_count_max]Mat4 = undefined;
 
     std.log.info(
         "Controls: ESDF ground pan, Scroll zoom, C ARPG/Orbit (Orbit: LMB orbit, RMB pan), " ++
             "R reset camera, 1/2/3 Fox clip (Survey/Walk/Run), N sun on/off, L sun orbit, " ++
             "V debug view, ,/. Hi-Z mip, G GI on/off, X specular GI on/off, " ++
-            "P GI probe spacing, U render scale, J GI march step, " ++
+            "Y GI multi-bounce, P GI probe spacing, U render scale, J GI march step, " ++
             "O GI distance scale, I GI directions, H shadows, T AgX look, B bloom, " ++
             "[/] exposure EV, K hot-swap floor texture, M GPU timestamps, Tab HUD on/off, " ++
             "Space pause, Alt+Enter fullscreen, Esc quit",
@@ -335,6 +332,7 @@ pub fn main(init: std.process.Init) !void {
     var shadow_quality: ShadowQuality = .high;
     var gi_enabled = launch.gi_enabled;
     var gi_specular_enabled = launch.specular_enabled;
+    var gi_multi_bounce_enabled = launch.multi_bounce_enabled;
     var gi_probe_spacing: GIProbeSpacing = launch.probe_spacing;
     var render_scale_index: u32 = 0;
     var render_scale_override: ?f32 = launch.render_scale_override;
@@ -445,6 +443,10 @@ pub fn main(init: std.process.Init) !void {
             gi_specular_enabled = !gi_specular_enabled;
             std.log.info("Specular GI: {s}", .{if (gi_specular_enabled) "on" else "off"});
         }
+        if (action.toggle_gi_multi_bounce) {
+            gi_multi_bounce_enabled = !gi_multi_bounce_enabled;
+            std.log.info("GI multi-bounce: {s}", .{if (gi_multi_bounce_enabled) "on" else "off"});
+        }
         if (action.cycle_direction_multiplier) {
             direction_multiplier = if (direction_multiplier >= GI3D.direction_multiplier_max)
                 1
@@ -535,7 +537,7 @@ pub fn main(init: std.process.Init) !void {
         }
         if (action.select_fox_clip) |clip_index| {
             active_fox_clip_index = clip_index;
-            const clip = assets.fox_clips[@as(usize, clip_index)];
+            const clip = assets.fox.clips[@as(usize, clip_index)];
             fox_animator.play(.locomotion, clip, .{
                 .loop = true,
                 .transition_seconds = 0.25,
@@ -546,8 +548,9 @@ pub fn main(init: std.process.Init) !void {
         if (!animation_paused) {
             elapsed_seconds += delta_time_seconds;
             _ = fox_animator.update(&animation_store, delta_time_seconds);
+            people.update(&animation_store, delta_time_seconds);
             for (&roaming_foxes) |*fox| {
-                fox.update(&animation_store, assets.fox_clips, delta_time_seconds);
+                fox.update(&animation_store, assets.fox.clips, &.{}, delta_time_seconds);
             }
         }
         if (light_orbit_enabled) {
@@ -609,6 +612,7 @@ pub fn main(init: std.process.Init) !void {
         const gi: GI3D = .{
             .enabled = gi_enabled,
             .specular_enabled = gi_specular_enabled,
+            .multi_bounce_enabled = gi_multi_bounce_enabled,
             .probe_spacing = gi_probe_spacing,
             .march_step_pixels_max = march_step_pixels_steps[march_step_index],
             .cascade_zero_distance_scale = distance_scale_steps[distance_scale_index],
@@ -639,7 +643,7 @@ pub fn main(init: std.process.Init) !void {
             fox_matrices_slice,
         );
         const showcase_fox_skin = command_buffer.pushSkinPose(fox_matrices_slice);
-        const showcase_fox_head: ?Mat4 = if (assets.fox_head_node) |head_node|
+        const showcase_fox_head: ?Mat4 = if (assets.fox.head_node) |head_node|
             pose_workspace.globalMatrix(head_node)
         else
             null;
@@ -655,7 +659,7 @@ pub fn main(init: std.process.Init) !void {
             roaming_fox_renders[fox_index] = .{
                 .transform = fox.transform(),
                 .skin = command_buffer.pushSkinPose(fox_matrices_slice),
-                .head_model_matrix = if (assets.fox_head_node) |head_node|
+                .head_model_matrix = if (assets.fox.head_node) |head_node|
                     pose_workspace.globalMatrix(head_node)
                 else
                     null,
@@ -667,6 +671,7 @@ pub fn main(init: std.process.Init) !void {
             .fox_skin = showcase_fox_skin,
             .fox_head_model_matrix = showcase_fox_head,
             .roaming_foxes = roaming_fox_renders,
+            .person_skin = people.pushSkinPose(&animation_store, command_buffer, 0),
         };
         recordDungeonScene(command_buffer, elapsed_seconds, assets, skinned_frame);
         if (hud_visible) {
@@ -681,6 +686,7 @@ pub fn main(init: std.process.Init) !void {
                 shadow_quality,
                 gi_enabled,
                 gi_specular_enabled,
+                gi_multi_bounce_enabled,
                 gi_probe_spacing,
                 march_step_pixels_steps[march_step_index],
                 distance_scale_steps[distance_scale_index],
@@ -691,7 +697,7 @@ pub fn main(init: std.process.Init) !void {
                 gpu_passes_enabled,
                 exposure_ev,
                 animation_paused,
-                animation_store.clipName(assets.fox_clips[@as(usize, active_fox_clip_index)]),
+                animation_store.clipName(assets.fox.clips[@as(usize, active_fox_clip_index)]),
                 sun_enabled,
                 light_orbit_enabled,
                 work_timings.summary(),
@@ -875,70 +881,16 @@ fn loadSceneAssets(
         .{ .normalize_to_unit_extent = true },
     );
 
-    // Parse `Fox.glb` once and feed the exact same `glb.Document` to both `AnimationStore` and
-    // `VulkanRenderer`, sharing rest-pose skin matrices for conservative OBB culling bounds.
-    const fox_path = "assets/mesh/Fox.glb";
-    const fox_file = try std.Io.Dir.cwd().openFile(io, fox_path, .{});
-    defer fox_file.close(io);
-
-    var glb_scratch_arena = std.heap.ArenaAllocator.init(gpa);
-    defer glb_scratch_arena.deinit();
-    const glb_scratch = glb_scratch_arena.allocator();
-
-    var diagnostic: ?[]const u8 = null;
-    errdefer if (diagnostic) |message| {
-        std.log.err("Failed to parse GLB {s}: {s}", .{ fox_path, message });
-    };
-    const fox_document = try fr.glb.fromFile(fox_file, io, glb_scratch, &diagnostic, .default);
-    const fox_anim = try animation_store.loadFromGLB(&fox_document, glb_scratch, .{
-        .skin_index = 0,
-        .match_mode = .by_node_index,
-    });
-    assert(fox_anim.clips.count >= 3);
-
-    const fox_node_count = animation_store.skeletonNodeCount(fox_anim.skeleton);
-    const fox_joint_count = animation_store.skeletonJointCount(fox_anim.skeleton);
-    const rest_locals = try glb_scratch.alloc(
-        animation.LocalTransform,
-        @as(usize, fox_node_count),
-    );
-    const rest_globals = try glb_scratch.alloc(Mat4, @as(usize, fox_node_count));
-    const rest_skins = try glb_scratch.alloc(Mat4, @as(usize, fox_joint_count));
-    animation_store.resetPose(fox_anim.skeleton, rest_locals);
-    animation_store.computeSkinMatrices(
-        fox_anim.skeleton,
-        rest_locals,
-        rest_globals,
-        rest_skins,
-    );
-    const fox_model = try renderer.loadSkinnedGLBDocument(gpa, &fox_document, fox_path, .{
-        .skin_index = 0,
-        .rest_skin_matrices = rest_skins,
-    });
-    const fox_clips = [3]animation.ClipHandle{
-        animation_store.findClip(fox_anim.clips, "Survey") orelse
-            animation_store.clipAt(fox_anim.clips, 0),
-        animation_store.findClip(fox_anim.clips, "Walk") orelse
-            animation_store.clipAt(fox_anim.clips, 1),
-        animation_store.findClip(fox_anim.clips, "Run") orelse
-            animation_store.clipAt(fox_anim.clips, 2),
-    };
-    const fox_neck_head_mask = try animation_store.createSubtreeMask(
-        fox_anim.skeleton,
-        "b_Neck_04",
-    );
-    const fox_head_node = animation_store.findNode(fox_anim.skeleton, "b_Head_05");
+    const fox = try roaming_fox.loadFoxAssets(io, gpa, renderer, animation_store);
+    const person = try idle_people.loadPersonAssets(io, gpa, renderer, animation_store);
 
     return .{
         .dungeon = dungeon_assets,
         .pyramid = pyramid,
         .avocado = avocado,
         .water_bottle = water_bottle,
-        .fox_model = fox_model,
-        .fox_skeleton = fox_anim.skeleton,
-        .fox_clips = fox_clips,
-        .fox_neck_head_mask = fox_neck_head_mask,
-        .fox_head_node = fox_head_node,
+        .fox = fox,
+        .person = person,
     };
 }
 
@@ -1148,13 +1100,13 @@ fn recordDungeonScene(
     command_buffer.pushModel(assets.avocado, avocado_transform);
     command_buffer.pushModel(assets.water_bottle, water_bottle_transform);
 
-    // --- 6. Skinned showcase (courtyard Fox + bind-pose character + South Fox Garden) ---
+    // --- 6. Skinned showcase (courtyard Fox + idle character + South Fox Garden) ---
     const fox_transform = Transform.init(
         Vec3.init(3.0, 0.0, 2.0),
         Quaternion.rotateY(-0.55),
         Vec3.splat(fox_model_scale),
     );
-    command_buffer.pushSkinnedModel(assets.fox_model, fox_transform, skinned_frame.fox_skin);
+    command_buffer.pushSkinnedModel(assets.fox.model, fox_transform, skinned_frame.fox_skin);
 
     if (skinned_frame.fox_head_model_matrix) |head_model_matrix| {
         const socket_transform = composeSocketTransform(
@@ -1176,12 +1128,12 @@ fn recordDungeonScene(
     const character_transform = Transform.init(
         Vec3.init(3.3, 0.0, -2.1),
         Quaternion.rotateY(-0.75),
-        Vec3.splat(0.65),
+        Vec3.splat(idle_people.person_model_scale),
     );
     command_buffer.pushSkinnedModel(
-        assets.dungeon.character_large,
+        assets.person.model,
         character_transform,
-        .bind_pose,
+        skinned_frame.person_skin,
     );
 
     // South Fox Garden free-floating emitter: no fox body to occlude it, so any flicker in its
@@ -1199,18 +1151,18 @@ fn recordDungeonScene(
         wandering_emitter_material,
     );
 
-    for (skinned_frame.roaming_foxes) |roaming_fox| {
-        command_buffer.pushSkinnedModel(assets.fox_model, roaming_fox.transform, roaming_fox.skin);
-        if (roaming_fox.head_model_matrix) |head_model_matrix| {
+    for (skinned_frame.roaming_foxes) |fox| {
+        command_buffer.pushSkinnedModel(assets.fox.model, fox.transform, fox.skin);
+        if (fox.head_model_matrix) |head_model_matrix| {
             const socket_transform = composeSocketTransform(
-                roaming_fox.transform,
+                fox.transform,
                 head_model_matrix,
                 Vec3.init(0.0, 0.24, 0.0),
                 Vec3.splat(0.20),
             );
             const emitter_material = command_buffer.pushMaterial(.{
                 .base_color = .{ 0.10, 0.10, 0.10, 1.0 },
-                .emissive_factor = roaming_fox.emissive_color,
+                .emissive_factor = fox.emissive_color,
                 .roughness = 0.25,
                 .metallic = 0.0,
                 .cast_shadows = false,
@@ -1243,390 +1195,6 @@ fn wanderingEmitterTransform(elapsed_seconds: f32) Transform {
         Quaternion.rotateY(elapsed_seconds * spin_angular_speed_rad_per_s),
         Vec3.splat(0.20),
     );
-}
-
-/// Autonomous roaming fox in the South Fox Garden (`x in [-5.4, 5.4], z in [7.6, 13.4]`).
-/// Calibrates linear speed directly to `Fox.glb`'s 4-paw stance sweep (`~110 u/s` walk,
-/// `~200 u/s` run at `1.0x`) and locks `.locomotion` playback speed during ramps and turns so paws
-/// stay planted without slipping, while layering masked `b_Neck_04` `Survey` over `Walk`.
-const RoamingFox = struct {
-    animator: animation.Animator(FoxLayer),
-    pose_slot: u32,
-    position_x: f32,
-    position_z: f32,
-    yaw_radians: f32,
-    target_yaw_radians: f32,
-    current_speed_mps: f32,
-    state: State,
-    state_timer_seconds: f32,
-    look_around_timer_seconds: f32,
-    look_around_active: bool,
-    emissive_color: [3]f32,
-    prng: std.Random.DefaultPrng,
-
-    const State = enum {
-        surveying,
-        walking,
-        running,
-    };
-
-    const pen_min_x: f32 = -5.4;
-    const pen_max_x: f32 = 5.4;
-    const pen_min_z: f32 = 7.6;
-    const pen_max_z: f32 = 13.4;
-    const wall_lookahead_meters: f32 = 0.50;
-
-    // Ground speeds calibrated from `Fox.glb` paw stance velocity multiplied by `fox_model_scale`.
-    const walk_authored_speed_mps: f32 = 1.65;
-    const run_authored_speed_mps: f32 = 3.00;
-    const run_target_speed_mps: f32 = 4.35;
-    const acceleration_mps2: f32 = 5.5;
-    const walk_turn_rate_rad_per_s: f32 = 4.2;
-    const run_turn_rate_rad_per_s: f32 = 3.6;
-
-    fn transform(self: *const RoamingFox) Transform {
-        return Transform.init(
-            Vec3.init(self.position_x, 0.0, self.position_z),
-            Quaternion.rotateY(self.yaw_radians),
-            Vec3.splat(fox_model_scale),
-        );
-    }
-
-    fn update(
-        self: *RoamingFox,
-        store: *const animation.AnimationStore,
-        clips: [3]animation.ClipHandle,
-        delta_seconds: f32,
-    ) void {
-        assert(std.math.isFinite(delta_seconds));
-        assert(delta_seconds >= 0.0);
-
-        const survey_clip = clips[0];
-        const walk_clip = clips[1];
-        const run_clip = clips[2];
-
-        self.state_timer_seconds -= delta_seconds;
-
-        switch (self.state) {
-            .surveying => {
-                self.current_speed_mps = moveToward(
-                    self.current_speed_mps,
-                    0.0,
-                    acceleration_mps2 * delta_seconds,
-                );
-                self.animator.setLayerSpeed(.locomotion, 1.0);
-                if (self.state_timer_seconds <= 0.0) {
-                    self.pickInwardHeading();
-                    if (self.randomFloat() < 0.70) {
-                        self.enterWalk(walk_clip, 0.25, .zero);
-                    } else {
-                        self.enterRun(run_clip, 0.25, .zero);
-                    }
-                }
-            },
-            .walking, .running => {
-                const is_running = self.state == .running;
-                const yaw_delta = wrapAngleRadians(self.target_yaw_radians - self.yaw_radians);
-                const abs_yaw_delta = @abs(yaw_delta);
-                const turn_rate = if (abs_yaw_delta > 0.8)
-                    5.5
-                else if (is_running)
-                    run_turn_rate_rad_per_s
-                else
-                    walk_turn_rate_rad_per_s;
-                const max_turn = turn_rate * delta_seconds;
-                self.yaw_radians = wrapAngleRadians(
-                    self.yaw_radians + std.math.clamp(yaw_delta, -max_turn, max_turn),
-                );
-
-                // Slow during sharp turns so paws pivot cleanly without grinding into walls.
-                const turn_speed_factor: f32 = if (abs_yaw_delta > 0.8)
-                    0.30
-                else if (abs_yaw_delta > 0.35)
-                    0.60
-                else
-                    1.0;
-                const desired_speed = (if (is_running)
-                    run_target_speed_mps
-                else
-                    walk_authored_speed_mps) * turn_speed_factor;
-                self.current_speed_mps = moveToward(
-                    self.current_speed_mps,
-                    desired_speed,
-                    acceleration_mps2 * delta_seconds,
-                );
-
-                const authored_speed = if (is_running)
-                    run_authored_speed_mps
-                else
-                    walk_authored_speed_mps;
-                const playback_speed = std.math.clamp(
-                    self.current_speed_mps / authored_speed,
-                    0.55,
-                    1.65,
-                );
-                self.animator.setLayerSpeed(.locomotion, playback_speed);
-
-                // `Fox.glb` faces `+Z` in model space, so `rotateY(yaw)` maps forward to
-                // `(sin(yaw), cos(yaw))`.
-                const forward_x = @sin(self.yaw_radians);
-                const forward_z = @cos(self.yaw_radians);
-                self.position_x = std.math.clamp(
-                    self.position_x + forward_x * self.current_speed_mps * delta_seconds,
-                    pen_min_x,
-                    pen_max_x,
-                );
-                self.position_z = std.math.clamp(
-                    self.position_z + forward_z * self.current_speed_mps * delta_seconds,
-                    pen_min_z,
-                    pen_max_z,
-                );
-
-                // Only trigger wall stops once aligned with the chosen heading so a fox pivoting
-                // away from a wall after surveying does not immediately re-trigger `Survey`.
-                const probe_x = self.position_x + forward_x * wall_lookahead_meters;
-                const probe_z = self.position_z + forward_z * wall_lookahead_meters;
-                const nearing_wall = abs_yaw_delta < 0.35 and
-                    ((probe_x < pen_min_x and forward_x < -0.05) or
-                        (probe_x > pen_max_x and forward_x > 0.05) or
-                        (probe_z < pen_min_z and forward_z < -0.05) or
-                        (probe_z > pen_max_z and forward_z > 0.05));
-
-                if (nearing_wall) {
-                    self.enterSurvey(survey_clip);
-                } else if (self.state_timer_seconds <= 0.0) {
-                    const roll = self.randomFloat();
-                    if (!is_running) {
-                        if (roll < 0.45) {
-                            self.enterRun(run_clip, 0.25, .match_layer);
-                        } else if (roll < 0.80) {
-                            self.pickInwardHeading();
-                            self.state_timer_seconds = self.randomRange(2.0, 4.2);
-                        } else {
-                            self.enterSurvey(survey_clip);
-                        }
-                    } else {
-                        if (roll < 0.65) {
-                            self.enterWalk(walk_clip, 0.30, .match_layer);
-                        } else {
-                            self.pickInwardHeading();
-                            self.state_timer_seconds = self.randomRange(1.4, 2.8);
-                        }
-                    }
-                }
-
-                // Occasionally layer masked `b_Neck_04` `Survey` on top of `Walk` so the fox
-                // glances side-to-side (swinging its emissive head cube) without breaking stride.
-                if (self.state == .walking) {
-                    self.look_around_timer_seconds -= delta_seconds;
-                    if (self.look_around_timer_seconds <= 0.0) {
-                        if (self.look_around_active) {
-                            self.animator.stopLayer(.look_around, 0.28);
-                            self.look_around_active = false;
-                            self.look_around_timer_seconds = self.randomRange(1.4, 2.8);
-                        } else {
-                            self.animator.play(.look_around, survey_clip, .{
-                                .loop = true,
-                                .transition_seconds = 0.28,
-                            });
-                            self.look_around_active = true;
-                            self.look_around_timer_seconds = self.randomRange(2.2, 3.6);
-                        }
-                    }
-                }
-            },
-        }
-
-        _ = self.animator.update(store, delta_seconds);
-    }
-
-    fn enterSurvey(self: *RoamingFox, survey_clip: animation.ClipHandle) void {
-        if (self.look_around_active) {
-            self.animator.stopLayer(.look_around, 0.22);
-            self.look_around_active = false;
-        }
-        self.state = .surveying;
-        self.state_timer_seconds = self.randomRange(1.8, 3.2);
-        self.animator.setLayerSpeed(.locomotion, 1.0);
-        self.animator.play(.locomotion, survey_clip, .{
-            .loop = true,
-            .transition_seconds = 0.30,
-        });
-    }
-
-    fn enterWalk(
-        self: *RoamingFox,
-        walk_clip: animation.ClipHandle,
-        transition_seconds: f32,
-        start_phase: animation.StartPhase,
-    ) void {
-        self.state = .walking;
-        self.state_timer_seconds = self.randomRange(2.4, 4.8);
-        self.look_around_timer_seconds = self.randomRange(0.7, 2.0);
-        self.animator.play(.locomotion, walk_clip, .{
-            .loop = true,
-            .transition_seconds = transition_seconds,
-            .start_phase = start_phase,
-        });
-    }
-
-    fn enterRun(
-        self: *RoamingFox,
-        run_clip: animation.ClipHandle,
-        transition_seconds: f32,
-        start_phase: animation.StartPhase,
-    ) void {
-        if (self.look_around_active) {
-            self.animator.stopLayer(.look_around, 0.22);
-            self.look_around_active = false;
-        }
-        self.state = .running;
-        self.state_timer_seconds = self.randomRange(1.5, 3.2);
-        self.animator.play(.locomotion, run_clip, .{
-            .loop = true,
-            .transition_seconds = transition_seconds,
-            .start_phase = start_phase,
-        });
-    }
-
-    fn pickInwardHeading(self: *RoamingFox) void {
-        var target_x: f32 = 0.0;
-        var target_z: f32 = 10.5;
-        var attempt: u32 = 0;
-        while (attempt < 8) : (attempt += 1) {
-            const candidate_x = self.randomRange(pen_min_x + 0.9, pen_max_x - 0.9);
-            const candidate_z = self.randomRange(pen_min_z + 0.7, pen_max_z - 0.7);
-            const dx = candidate_x - self.position_x;
-            const dz = candidate_z - self.position_z;
-            if (dx * dx + dz * dz >= 9.0) {
-                target_x = candidate_x;
-                target_z = candidate_z;
-                break;
-            }
-        }
-        self.target_yaw_radians = std.math.atan2(
-            target_x - self.position_x,
-            target_z - self.position_z,
-        );
-    }
-
-    fn randomFloat(self: *RoamingFox) f32 {
-        return self.prng.random().float(f32);
-    }
-
-    fn randomRange(self: *RoamingFox, min_value: f32, max_value: f32) f32 {
-        assert(max_value >= min_value);
-        return min_value + (max_value - min_value) * self.randomFloat();
-    }
-};
-
-fn initRoamingFoxes(
-    fox_skeleton: animation.SkeletonHandle,
-    neck_head_mask: animation.MaskHandle,
-    clips: [3]animation.ClipHandle,
-) [roaming_fox_count]RoamingFox {
-    const InitialSpec = struct {
-        pose_slot: u32,
-        x: f32,
-        z: f32,
-        yaw_radians: f32,
-        state: RoamingFox.State,
-        state_timer_seconds: f32,
-        start_look_around: bool,
-        emissive_color: [3]f32,
-        seed: u64,
-    };
-    const specs = [roaming_fox_count]InitialSpec{
-        .{
-            .pose_slot = 1,
-            .x = -3.0,
-            .z = 9.2,
-            .yaw_radians = 0.85,
-            .state = .walking,
-            .state_timer_seconds = 3.4,
-            .start_look_around = true,
-            .emissive_color = .{ 0.6, 7.2, 10.5 }, // Electric cyan
-            .seed = 0x5F0C_1001,
-        },
-        .{
-            .pose_slot = 2,
-            .x = 0.5,
-            .z = 11.4,
-            .yaw_radians = -1.15,
-            .state = .running,
-            .state_timer_seconds = 2.0,
-            .start_look_around = false,
-            .emissive_color = .{ 10.5, 5.2, 0.5 }, // Warm amber gold
-            .seed = 0x5F0C_2002,
-        },
-        .{
-            .pose_slot = 3,
-            .x = 3.2,
-            .z = 9.5,
-            .yaw_radians = -2.20,
-            .state = .surveying,
-            .state_timer_seconds = 1.6,
-            .start_look_around = false,
-            .emissive_color = .{ 10.0, 1.0, 7.5 }, // Vivid magenta
-            .seed = 0x5F0C_3003,
-        },
-    };
-
-    var foxes: [roaming_fox_count]RoamingFox = undefined;
-    for (specs, 0..) |spec, index| {
-        var animator = animation.Animator(FoxLayer).init(fox_skeleton);
-        animator.configureLayer(.look_around, .{
-            .mask = neck_head_mask,
-            .blend_mode = .override,
-        });
-        const initial_clip = switch (spec.state) {
-            .surveying => clips[0],
-            .walking => clips[1],
-            .running => clips[2],
-        };
-        animator.play(.locomotion, initial_clip, .{
-            .loop = true,
-            .transition_seconds = 0.0,
-        });
-        if (spec.start_look_around) {
-            animator.play(.look_around, clips[0], .{
-                .loop = true,
-                .transition_seconds = 0.0,
-            });
-        }
-        const initial_speed: f32 = switch (spec.state) {
-            .surveying => 0.0,
-            .walking => RoamingFox.walk_authored_speed_mps,
-            .running => RoamingFox.run_target_speed_mps,
-        };
-        foxes[index] = .{
-            .animator = animator,
-            .pose_slot = spec.pose_slot,
-            .position_x = spec.x,
-            .position_z = spec.z,
-            .yaw_radians = spec.yaw_radians,
-            .target_yaw_radians = spec.yaw_radians,
-            .current_speed_mps = initial_speed,
-            .state = spec.state,
-            .state_timer_seconds = spec.state_timer_seconds,
-            .look_around_timer_seconds = if (spec.start_look_around) 2.8 else 1.4,
-            .look_around_active = spec.start_look_around,
-            .emissive_color = spec.emissive_color,
-            .prng = std.Random.DefaultPrng.init(spec.seed),
-        };
-    }
-    return foxes;
-}
-
-fn wrapAngleRadians(angle_radians: f32) f32 {
-    return std.math.atan2(@sin(angle_radians), @cos(angle_radians));
-}
-
-fn moveToward(current: f32, target: f32, max_delta: f32) f32 {
-    assert(max_delta >= 0.0);
-    const diff = target - current;
-    if (@abs(diff) <= max_delta) return target;
-    return current + std.math.copysign(max_delta, diff);
 }
 
 fn composeSocketTransform(
@@ -1697,6 +1265,7 @@ fn recordHudOverlay(
     shadow_quality: ShadowQuality,
     gi_enabled: bool,
     gi_specular_enabled: bool,
+    gi_multi_bounce_enabled: bool,
     gi_probe_spacing: GIProbeSpacing,
     march_step_pixels_max: u32,
     cascade_zero_distance_scale: f32,
@@ -1769,7 +1338,7 @@ fn recordHudOverlay(
             "Cam[C]: {s} | View[V]: {s}{s}\n" ++
             "Sun[N]: {s} | Orbit[L]: {s} | Shadow[H]: {s}\n" ++
             "GI[G]: {s} | Spec[X]: {s} | Probe[P]: {s} | Step[J]: {d}px | HUD[Tab]\n" ++
-            "GI Dist[O]: {d:.1} | Dirs[I]: {d}x | Scale[U]: {d:.2} ({d}x{d})\n" ++
+            "GI Dist[O]: {d:.1} | Dirs[I]: {d}x | Bounce[Y]: {s} | Scale[U]: {d:.2} ({d}x{d})\n" ++
             "Look[T]: {s} | Bloom[B]: {s} | EV[[/]]: {s}{d:.2} | Anim[Spc]: {s}\n" ++
             "Fox[1/2/3]: {s} | 3D: {d}+{d}skin / {d} draws ({d} batches) | shadow: {d} ({d})",
         .{
@@ -1786,6 +1355,7 @@ fn recordHudOverlay(
             march_step_pixels_max,
             cascade_zero_distance_scale,
             direction_multiplier,
+            if (gi_multi_bounce_enabled) "multi" else "one",
             render_scale,
             render_extent.width,
             render_extent.height,
@@ -1969,6 +1539,7 @@ const SceneInput = struct {
         cycle_shadow_quality: bool = false,
         toggle_gi: bool = false,
         toggle_gi_specular: bool = false,
+        toggle_gi_multi_bounce: bool = false,
         cycle_gi_probe_spacing: bool = false,
         cycle_render_scale: bool = false,
         cycle_march_step: bool = false,
@@ -2043,6 +1614,9 @@ const SceneInput = struct {
                         },
                         .x => {
                             if (event == .key_pressed) action.toggle_gi_specular = true;
+                        },
+                        .y => {
+                            if (event == .key_pressed) action.toggle_gi_multi_bounce = true;
                         },
                         .p => {
                             if (event == .key_pressed) action.cycle_gi_probe_spacing = true;

@@ -2,10 +2,14 @@
 //!
 //! 1. `cullTilesMain` (compute, 1 thread per Hi-Z mip-3 8x8 tile) intersects every visible light's
 //!    view-space sphere against the tile's conservative Hi-Z AABB and writes a 48-byte bitmask
-//!    supporting up to 256 unshadowed and 4 screen-space-shadowed lights without overflow.
-//! 2. `traceShadowsMain` (compute, half-res `r8g8b8a8_unorm` mask, one channel per light) runs
-//!    hierarchical Hi-Z DDA at 1/4 the ray count, keeping mip-0 contact precision near receivers.
-//! 3. `shadeVertexMain` + `shadeFragmentMain` (one fullscreen triangle, additive RGB blend onto
+//!    supporting up to 256 unshadowed lights, 4 shadowed ones and the character light.
+//! 2. `reduceCharacterMapMain` (compute) finds the tallest point of every block of the characters'
+//!    top-down map, which the mesh pass has just drawn.
+//! 3. `traceShadowsMain` (compute, half-res masks) sends one ray per shadowed light through two
+//!    top-down height maps: the baked scenery, and the characters.
+//! 4. `softenShadowsHorizontalMain` + `softenShadowsVerticalMain` (compute, half-res) blur those
+//!    rays into penumbras.
+//! 5. `shadeVertexMain` + `shadeFragmentMain` (one fullscreen triangle, additive RGB blend onto
 //!    `hdr_image`) evaluates all unshadowed lights and bilateral-upsampled shadowed lights in one
 //!    pure-ALU draw.
 
@@ -19,7 +23,11 @@ const Renderer = @import("../renderer.zig");
 const PointLightEntry = Renderer.PointLightEntry;
 const View3D = Renderer.View3D;
 
+const CharacterMap = @import("character_map.zig");
 const Device = @import("device.zig");
+const HeightMap = @import("../height_map.zig");
+const SceneryHeights = @import("scenery_heights.zig");
+const ShadowMap = @import("shadow_map.zig");
 const resources = @import("resources.zig");
 const DeviceBuffer = resources.DeviceBuffer;
 const GPUImage = resources.GPUImage;
@@ -36,17 +44,23 @@ pipelines: PointLightPipelines,
 uniform_buffers: [frames_in_flight_max]HostBuffer,
 light_buffers: [frames_in_flight_max]HostBuffer,
 tile_mask_buffer: DeviceBuffer,
-shadow_mask_image: GPUImage,
+/// Traced, then blurred through `scratch_shadow_masks` and back if any light has a size.
+shadow_masks: ShadowMasks,
+scratch_shadow_masks: ShadowMasks,
+scenery_heights: ?SceneryHeights,
+character_map: CharacterMap,
 tile_capacity: u32,
 light_capacity: u32,
 
 pub const frames_in_flight_max: u32 = 2;
 pub const unshadowed_capacity_max: u32 = 256;
-/// One `shadow_mask_format` channel per light: raising this needs a second mask image.
+/// One `shadow_mask_format` channel per light: raising this needs another mask image.
 pub const shadowed_capacity_max: u32 = 4;
+/// The shadowed lights plus the character light, which has a mask image to itself.
+pub const shadow_slot_count: u32 = shadowed_capacity_max + 1;
 pub const shadow_mask_format: vk.Format = .r8g8b8a8_unorm;
+pub const character_mask_format: vk.Format = .r8_unorm;
 pub const tile_hiz_mip_target: u32 = 3;
-pub const shadow_hiz_mip_max: u32 = 5;
 pub const cull_workgroup_size: u32 = 8;
 pub const shadow_workgroup_size: u32 = 8;
 pub const gbuffer_read_stage: vk.PipelineStageFlags2 = .{
@@ -64,17 +78,20 @@ pub const InitError =
     DeviceBuffer.InitError ||
     GPUImage.InitError;
 pub const SwapchainError = DeviceBuffer.InitError || GPUImage.InitError;
+pub const SceneryError = SceneryHeights.InitError || vk.DeviceWrapper.DeviceWaitIdleError;
 
 pub const PrepareInputs = struct {
     extent: vk.Extent2D,
     tile_extent: vk.Extent2D,
     tile_hiz_mip: u32,
-    hiz_mip_max: u32,
     frame_index: u32,
     view: View3D,
-    occluder_thickness_meters: f32,
     unshadowed_lights: []const PointLightEntry,
     shadowed_lights: []const PointLightEntry,
+    /// Per shadowed light: whether a character is close enough to cast a shadow in it. The other
+    /// lights only trace scenery, and without any the characters' map is not drawn.
+    has_nearby_characters: NearbyCharacters,
+    character_light: ?Renderer.CharacterLight3D,
 };
 
 pub const RecordInputs = struct {
@@ -88,17 +105,74 @@ pub const RecordInputs = struct {
     frame_index: u32,
 };
 
+/// Whether a submitted character can cast a shadow in each light.
+pub const NearbyCharacters = struct {
+    shadowed_lights: [shadowed_capacity_max]bool = @splat(false),
+    character_light: bool = false,
+};
+
 pub const PreparedPass = struct {
     unshadowed_count: u32 = 0,
     shadowed_count: u32 = 0,
+    has_character_light: bool = false,
+    has_soft_shadows: bool = false,
+    /// `null` when no character stands near a shadowed light.
+    character_map: ?CharacterMap.Placement = null,
 
     pub fn totalCount(self: PreparedPass) u32 {
-        return self.unshadowed_count + self.shadowed_count;
+        return self.unshadowed_count + self.shadowed_count +
+            @intFromBool(self.has_character_light);
+    }
+
+    fn hasShadows(self: PreparedPass) bool {
+        return self.shadowed_count > 0 or self.has_character_light;
     }
 };
 
 const shader_bytes align(@alignOf(u32)) = @embedFile("point_lights_shader").*;
 const fullscreen_triangle_vertex_count: u32 = 3;
+
+/// Half-resolution visibility of every shadowed light, one 8-bit channel each.
+const ShadowMasks = struct {
+    lights: GPUImage,
+    character_light: GPUImage,
+
+    fn init(device: *const Device, extent: vk.Extent2D) GPUImage.InitError!ShadowMasks {
+        var lights = try createMaskImage(device, extent, shadow_mask_format);
+        errdefer lights.deinit(device);
+        const character_light = try createMaskImage(device, extent, character_mask_format);
+
+        return .{ .lights = lights, .character_light = character_light };
+    }
+
+    fn deinit(self: *ShadowMasks, device: *const Device) void {
+        self.character_light.deinit(device);
+        self.lights.deinit(device);
+        self.* = undefined;
+    }
+
+    fn matchesExtent(self: *const ShadowMasks, extent: vk.Extent2D) bool {
+        assert(self.lights.width == self.character_light.width);
+        assert(self.lights.height == self.character_light.height);
+        return self.lights.width == extent.width and self.lights.height == extent.height;
+    }
+
+    fn barriers(
+        self: *const ShadowMasks,
+        transition: resources.ImageBarrierTransition,
+    ) [2]vk.ImageMemoryBarrier2 {
+        return .{
+            makeColorImageBarrier(self.lights.image, transition),
+            makeColorImageBarrier(self.character_light.image, transition),
+        };
+    }
+};
+
+// Scalar-layout match for `struct ShadowSettings` in `point_lights.slang`.
+const ShadowSettings = extern struct {
+    source_radius: f32 = 0.0,
+    character_shadow_distance: f32 = 0.0,
+};
 
 // Scalar-layout match for `struct PointLightFrameUniforms` in `point_lights.slang`.
 const PointLightFrameUniforms = extern struct {
@@ -106,28 +180,46 @@ const PointLightFrameUniforms = extern struct {
     inverse_view_matrix: Mat4,
     projection_matrix: Mat4,
     camera_position: [3]f32,
-    occluder_thickness: f32,
+    has_character_light: u32,
     screen_extent: [2]u32,
     tile_extent: [2]u32,
     shadow_mask_extent: [2]u32,
     unshadowed_count: u32,
     shadowed_count: u32,
     tile_hiz_mip: u32,
-    hiz_mip_max: u32,
     is_orthographic: u32,
-    _pad0: u32 = 0,
+    scenery_level_count: u32,
+    scenery_origin_xz: [2]f32,
+    scenery_extent: [2]f32,
+    scenery_texel_size: f32,
+    character_map_texel_size: f32,
+    character_map_origin_xz: [2]f32,
+    character_map_top: f32,
+    character_map_height_range: f32,
+    shadow_settings: [shadow_slot_count]ShadowSettings,
+    character_shadow_origin: [3]f32,
+    character_shadow_length: f32,
+    character_shadow_source_radius: f32,
 };
 
 // Scalar-layout match for `struct GPUPointLight` in `point_lights.slang`.
 const GPUPointLight = extern struct {
     position: [3]f32,
-    is_fill: u32,
+    mode: Mode,
     radiance: [3]f32,
     inv_radius_sq: f32,
     view_position: [3]f32,
-    radius_sq: f32,
+    highlight_radius: f32,
     room_min_xz: [2]f32,
     room_max_xz: [2]f32,
+
+    // Values match the `point_light_mode_*` constants in `point_lights.slang`.
+    const Mode = enum(u32) {
+        physical = 0,
+        fill = 1,
+        fill_with_highlight = 2,
+        character = 3,
+    };
 };
 
 // Scalar-layout match for `struct PointLightTileMask` in `point_lights.slang`.
@@ -145,29 +237,40 @@ comptime {
     assert(shader_bytes.len % @sizeOf(u32) == 0);
     assert(unshadowed_capacity_max == 8 * 32);
     assert(shadowed_capacity_max == 4);
-    assert(@sizeOf(PointLightFrameUniforms) == 256);
+    assert(@sizeOf(PointLightFrameUniforms) == 352);
     assert(@offsetOf(PointLightFrameUniforms, "view_matrix") == 0);
     assert(@offsetOf(PointLightFrameUniforms, "inverse_view_matrix") == 64);
     assert(@offsetOf(PointLightFrameUniforms, "projection_matrix") == 128);
     assert(@offsetOf(PointLightFrameUniforms, "camera_position") == 192);
-    assert(@offsetOf(PointLightFrameUniforms, "occluder_thickness") == 204);
+    assert(@offsetOf(PointLightFrameUniforms, "has_character_light") == 204);
     assert(@offsetOf(PointLightFrameUniforms, "screen_extent") == 208);
     assert(@offsetOf(PointLightFrameUniforms, "tile_extent") == 216);
     assert(@offsetOf(PointLightFrameUniforms, "shadow_mask_extent") == 224);
     assert(@offsetOf(PointLightFrameUniforms, "unshadowed_count") == 232);
     assert(@offsetOf(PointLightFrameUniforms, "shadowed_count") == 236);
     assert(@offsetOf(PointLightFrameUniforms, "tile_hiz_mip") == 240);
-    assert(@offsetOf(PointLightFrameUniforms, "hiz_mip_max") == 244);
-    assert(@offsetOf(PointLightFrameUniforms, "is_orthographic") == 248);
+    assert(@offsetOf(PointLightFrameUniforms, "is_orthographic") == 244);
+    assert(@offsetOf(PointLightFrameUniforms, "scenery_level_count") == 248);
+    assert(@offsetOf(PointLightFrameUniforms, "scenery_origin_xz") == 252);
+    assert(@offsetOf(PointLightFrameUniforms, "scenery_extent") == 260);
+    assert(@offsetOf(PointLightFrameUniforms, "scenery_texel_size") == 268);
+    assert(@offsetOf(PointLightFrameUniforms, "character_map_texel_size") == 272);
+    assert(@offsetOf(PointLightFrameUniforms, "character_map_origin_xz") == 276);
+    assert(@offsetOf(PointLightFrameUniforms, "character_map_top") == 284);
+    assert(@offsetOf(PointLightFrameUniforms, "character_map_height_range") == 288);
+    assert(@offsetOf(PointLightFrameUniforms, "shadow_settings") == 292);
+    assert(@offsetOf(PointLightFrameUniforms, "character_shadow_origin") == 332);
+    assert(@offsetOf(PointLightFrameUniforms, "character_shadow_length") == 344);
+    assert(@offsetOf(PointLightFrameUniforms, "character_shadow_source_radius") == 348);
     assert(@sizeOf(GPUPointLight) == 64);
     assert(@offsetOf(GPUPointLight, "position") == 0);
-    assert(@offsetOf(GPUPointLight, "is_fill") == 12);
+    assert(@offsetOf(GPUPointLight, "mode") == 12);
     assert(@offsetOf(GPUPointLight, "radiance") == 16);
     assert(@offsetOf(GPUPointLight, "inv_radius_sq") == 28);
     assert(@offsetOf(GPUPointLight, "view_position") == 32);
     assert(@offsetOf(GPUPointLight, "room_min_xz") == 48);
     assert(@offsetOf(GPUPointLight, "room_max_xz") == 56);
-    assert(@offsetOf(GPUPointLight, "radius_sq") == 44);
+    assert(@offsetOf(GPUPointLight, "highlight_radius") == 44);
     assert(@sizeOf(PointLightTileMask) == 48);
     assert(@offsetOf(PointLightTileMask, "unshadowed_lo") == 0);
     assert(@offsetOf(PointLightTileMask, "unshadowed_hi") == 16);
@@ -239,19 +342,27 @@ pub fn init(
     errdefer tile_mask_buffer.deinit(device);
 
     const shadow_extent = shadowMaskExtentForScreen(extent);
-    var shadow_mask_image = try createShadowMaskImage(device, shadow_extent);
-    errdefer shadow_mask_image.deinit(device);
+    var shadow_masks = try ShadowMasks.init(device, shadow_extent);
+    errdefer shadow_masks.deinit(device);
+
+    var scratch_shadow_masks = try ShadowMasks.init(device, shadow_extent);
+    errdefer scratch_shadow_masks.deinit(device);
+
+    const character_map = try CharacterMap.init(device);
 
     light_buffers[0].logSummary("Per-frame 3D point light SSBO");
     tile_mask_buffer.logSummary("3D point light Hi-Z tile mask SSBO");
-    shadow_mask_image.logSummary("3D point light half-res shadow mask");
+    shadow_masks.lights.logSummary("3D point light half-res shadow mask");
 
     return .{
         .pipelines = pipelines,
         .uniform_buffers = uniform_buffers,
         .light_buffers = light_buffers,
         .tile_mask_buffer = tile_mask_buffer,
-        .shadow_mask_image = shadow_mask_image,
+        .shadow_masks = shadow_masks,
+        .scratch_shadow_masks = scratch_shadow_masks,
+        .scenery_heights = null,
+        .character_map = character_map,
         .tile_capacity = tile_capacity,
         .light_capacity = effective_capacity,
     };
@@ -262,9 +373,11 @@ pub fn deinit(self: *Self, device: *const Device) void {
     assert(self.pipelines.trace_shadows_handle != .null);
     assert(self.pipelines.shade_handle != .null);
     assert(self.tile_mask_buffer.handle != .null);
-    assert(self.shadow_mask_image.image != .null);
 
-    self.shadow_mask_image.deinit(device);
+    self.character_map.deinit(device);
+    if (self.scenery_heights) |*scenery_heights| scenery_heights.deinit(device);
+    self.scratch_shadow_masks.deinit(device);
+    self.shadow_masks.deinit(device);
     self.tile_mask_buffer.deinit(device);
     var index: u32 = frames_in_flight_max;
     while (index > 0) {
@@ -276,7 +389,26 @@ pub fn deinit(self: *Self, device: *const Device) void {
     self.* = undefined;
 }
 
-/// Resizes the half-resolution shadow mask and grows the tile-mask SSBO when the 3D render target
+/// Replaces the scenery that blocks shadowed lights. Stalls until the GPU is idle, so call it when
+/// a level loads, never per frame. Keeps the previous scenery on failure.
+pub fn setSceneryHeightMap(
+    self: *Self,
+    device: *const Device,
+    transfer: *resources.TransferContext,
+    height_map: *const HeightMap,
+) SceneryError!void {
+    const replacement = try SceneryHeights.init(device, transfer, height_map);
+    errdefer {
+        var unused = replacement;
+        unused.deinit(device);
+    }
+    try device.vk_device.deviceWaitIdle(device.logical_device);
+
+    if (self.scenery_heights) |*previous| previous.deinit(device);
+    self.scenery_heights = replacement;
+}
+
+/// Resizes the half-resolution shadow masks and grows the tile-mask SSBO when the 3D render target
 /// changes. Allocates all replacements before releasing old resources so OOM preserves prior state.
 pub fn onSwapchainRecreated(
     self: *Self,
@@ -290,9 +422,8 @@ pub fn onSwapchainRecreated(
     const required_tiles = tileCountForScreen(extent);
     const needs_tile_buffer = required_tiles > self.tile_capacity;
     const required_shadow_extent = shadowMaskExtentForScreen(extent);
-    const needs_shadow_image = required_shadow_extent.width != self.shadow_mask_image.width or
-        required_shadow_extent.height != self.shadow_mask_image.height;
-    if (!needs_tile_buffer and !needs_shadow_image) return;
+    const needs_shadow_masks = !self.shadow_masks.matchesExtent(required_shadow_extent);
+    if (!needs_tile_buffer and !needs_shadow_masks) return;
 
     var replacement_tiles: ?DeviceBuffer = if (needs_tile_buffer) blk: {
         const size_bytes: vk.DeviceSize =
@@ -301,8 +432,14 @@ pub fn onSwapchainRecreated(
     } else null;
     errdefer if (replacement_tiles) |*buffer| buffer.deinit(device);
 
-    const replacement_shadow: ?GPUImage = if (needs_shadow_image)
-        try createShadowMaskImage(device, required_shadow_extent)
+    var replacement_masks: ?ShadowMasks = if (needs_shadow_masks)
+        try ShadowMasks.init(device, required_shadow_extent)
+    else
+        null;
+    errdefer if (replacement_masks) |*masks| masks.deinit(device);
+
+    const replacement_scratch: ?ShadowMasks = if (needs_shadow_masks)
+        try ShadowMasks.init(device, required_shadow_extent)
     else
         null;
 
@@ -312,10 +449,14 @@ pub fn onSwapchainRecreated(
         self.tile_capacity = required_tiles;
         self.tile_mask_buffer.logSummary("3D point light Hi-Z tile mask SSBO");
     }
-    if (replacement_shadow) |image| {
-        self.shadow_mask_image.deinit(device);
-        self.shadow_mask_image = image;
-        self.shadow_mask_image.logSummary("3D point light half-res shadow mask");
+    if (replacement_masks) |masks| {
+        self.shadow_masks.deinit(device);
+        self.shadow_masks = masks;
+        self.shadow_masks.lights.logSummary("3D point light half-res shadow mask");
+    }
+    if (replacement_scratch) |masks| {
+        self.scratch_shadow_masks.deinit(device);
+        self.scratch_shadow_masks = masks;
     }
 }
 
@@ -328,17 +469,18 @@ pub fn preparePass(self: *Self, inputs: *const PrepareInputs) PreparedPass {
     assert(inputs.tile_extent.width > 0);
     assert(inputs.tile_extent.height > 0);
     assert(inputs.frame_index < frames_in_flight_max);
-    assert(inputs.occluder_thickness_meters > 0.0);
     assert(inputs.unshadowed_lights.len <= unshadowed_capacity_max);
     assert(inputs.shadowed_lights.len <= shadowed_capacity_max);
     const tile_count: u64 = @as(u64, inputs.tile_extent.width) *
         @as(u64, inputs.tile_extent.height);
     assert(tile_count <= self.tile_capacity);
     const shadow_extent = shadowMaskExtentForScreen(inputs.extent);
-    assert(shadow_extent.width == self.shadow_mask_image.width);
-    assert(shadow_extent.height == self.shadow_mask_image.height);
+    assert(self.shadow_masks.matchesExtent(shadow_extent));
+    assert(self.scratch_shadow_masks.matchesExtent(shadow_extent));
 
-    const total_requested = inputs.unshadowed_lights.len + inputs.shadowed_lights.len;
+    const has_character_light = inputs.character_light != null;
+    const total_requested = inputs.unshadowed_lights.len + inputs.shadowed_lights.len +
+        @intFromBool(has_character_light);
     if (total_requested == 0) return .{};
     assert(total_requested <= self.light_capacity);
 
@@ -347,13 +489,51 @@ pub fn preparePass(self: *Self, inputs: *const PrepareInputs) PreparedPass {
 
     const unshadowed_count: u32 = @intCast(inputs.unshadowed_lights.len);
     for (inputs.unshadowed_lights, 0..) |entry, index| {
-        gpu_lights[index] = makeGPUPointLight(inputs.view.view_matrix, entry.light);
+        gpu_lights[index] = makeGPUPointLight(inputs.view.view_matrix, entry.light, false);
     }
 
     const shadowed_count: u32 = @intCast(inputs.shadowed_lights.len);
+    const has_scenery = self.scenery_heights != null;
+    var shadow_settings: [shadow_slot_count]ShadowSettings = @splat(.{});
+    var reach_buffer: [shadow_slot_count]CharacterMap.Reach = undefined;
+    var reaches: std.ArrayList(CharacterMap.Reach) = .initBuffer(&reach_buffer);
     for (inputs.shadowed_lights, 0..) |entry, index| {
         gpu_lights[@as(usize, unshadowed_count) + index] =
-            makeGPUPointLight(inputs.view.view_matrix, entry.light);
+            makeGPUPointLight(inputs.view.view_matrix, entry.light, has_scenery);
+        shadow_settings[index] = makeShadowSettings(
+            entry.light,
+            inputs.has_nearby_characters.shadowed_lights[index],
+        );
+        if (inputs.has_nearby_characters.shadowed_lights[index]) reaches.appendAssumeCapacity(.{
+            .center = entry.light.position,
+            // Rays end anywhere on the glowing surface, not just at its center.
+            .radius_meters = characterReach(entry.light) + entry.light.source_radius_meters,
+        });
+    }
+    if (inputs.character_light) |light| {
+        gpu_lights[@as(usize, unshadowed_count + shadowed_count)] =
+            makeGPUCharacterLight(inputs.view.view_matrix, light);
+        shadow_settings[character_light_slot] = makeCharacterLightShadowSettings(
+            light,
+            inputs.has_nearby_characters.character_light,
+        );
+        if (inputs.has_nearby_characters.character_light) reaches.appendAssumeCapacity(.{
+            .center = light.character_shadows.?.origin,
+            .radius_meters = light.radius + light.character_shadows.?.source_radius_meters,
+        });
+    }
+    const character_map: ?CharacterMap.Placement = if (reaches.items.len > 0)
+        .around(reaches.items)
+    else
+        null;
+    var has_soft_shadows = false;
+    for (shadow_settings) |settings| {
+        if (settings.source_radius > 0.0) has_soft_shadows = true;
+    }
+    if (inputs.character_light) |light| {
+        if (light.character_shadows) |shadows| {
+            if (shadows.source_radius_meters > 0.0) has_soft_shadows = true;
+        }
     }
 
     const uniform_buffer = &self.uniform_buffers[@as(usize, inputs.frame_index)];
@@ -365,20 +545,67 @@ pub fn preparePass(self: *Self, inputs: *const PrepareInputs) PreparedPass {
         ),
         .projection_matrix = inputs.view.projection_matrix,
         .camera_position = inputs.view.camera_position.toArray(),
-        .occluder_thickness = inputs.occluder_thickness_meters,
+        .has_character_light = @intFromBool(has_character_light),
         .screen_extent = .{ inputs.extent.width, inputs.extent.height },
         .tile_extent = .{ inputs.tile_extent.width, inputs.tile_extent.height },
         .shadow_mask_extent = .{ shadow_extent.width, shadow_extent.height },
         .unshadowed_count = unshadowed_count,
         .shadowed_count = shadowed_count,
         .tile_hiz_mip = inputs.tile_hiz_mip,
-        .hiz_mip_max = inputs.hiz_mip_max,
         .is_orthographic = @intFromBool(inputs.view.projection == .orthographic),
+        .scenery_level_count = 0,
+        .scenery_origin_xz = .{ 0.0, 0.0 },
+        .scenery_extent = .{ 0.0, 0.0 },
+        .scenery_texel_size = 0.0,
+        .character_map_texel_size = 0.0,
+        .character_map_origin_xz = .{ 0.0, 0.0 },
+        .character_map_top = 0.0,
+        .character_map_height_range = 0.0,
+        .shadow_settings = shadow_settings,
+        .character_shadow_origin = .{ 0.0, 0.0, 0.0 },
+        .character_shadow_length = 0.0,
+        .character_shadow_source_radius = 0.0,
     };
+    if (inputs.character_light) |light| {
+        if (light.character_shadows) |shadows| {
+            uniform_slice[0].character_shadow_origin = shadows.origin.toArray();
+            uniform_slice[0].character_shadow_length = shadows.length_meters;
+            uniform_slice[0].character_shadow_source_radius = shadows.source_radius_meters;
+        }
+    }
+    if (self.scenery_heights) |*scenery_heights| {
+        uniform_slice[0].scenery_level_count = scenery_heights.image.mip_levels;
+        uniform_slice[0].scenery_origin_xz = scenery_heights.origin_xz;
+        uniform_slice[0].scenery_extent = .{
+            @floatFromInt(scenery_heights.image.width),
+            @floatFromInt(scenery_heights.image.height),
+        };
+        uniform_slice[0].scenery_texel_size = scenery_heights.texel_size_meters;
+    }
+    if (character_map) |placement| {
+        uniform_slice[0].character_map_texel_size = placement.texel_size_meters;
+        uniform_slice[0].character_map_origin_xz = .{ placement.origin_x, placement.origin_z };
+        uniform_slice[0].character_map_top = placement.top_meters;
+        uniform_slice[0].character_map_height_range = placement.height_range_meters;
+    }
 
     return .{
         .unshadowed_count = unshadowed_count,
         .shadowed_count = shadowed_count,
+        .has_character_light = has_character_light,
+        .has_soft_shadows = has_soft_shadows,
+        .character_map = character_map,
+    };
+}
+
+/// Where the mesh pass draws the characters before `recordPass`, or `null` if nobody stands near a
+/// shadowed light.
+pub fn characterMapTarget(self: *const Self, prepared: PreparedPass) ?ShadowMap.DepthTarget {
+    const placement = prepared.character_map orelse return null;
+    return .{
+        .image = &self.character_map.depth_image,
+        .view_projection = placement.viewProjection(),
+        .read_stage = .{ .compute_shader = true },
     };
 }
 
@@ -465,12 +692,26 @@ pub fn recordPass(
     assert(groups_y > 0);
     vk_device.cmdDispatch(command_buffer, groups_x, groups_y, 1);
 
-    // --- 2. Half-resolution 4-channel shadow mask (compute) ---
-    if (prepared.shadowed_count > 0) {
-        const shadow_extent = shadowMaskExtentForScreen(inputs.extent);
-        assert(shadow_extent.width == self.shadow_mask_image.width);
-        assert(shadow_extent.height == self.shadow_mask_image.height);
+    // --- 2. Blocks of the character map (compute) ---
+    if (prepared.character_map != null) self.recordCharacterMapReduction(device, command_buffer);
 
+    // --- 3. Half-resolution shadow masks (compute) ---
+    const shadow_extent = shadowMaskExtentForScreen(inputs.extent);
+    assert(self.shadow_masks.matchesExtent(shadow_extent));
+    const shadow_groups_x = @divCeil(shadow_extent.width, shadow_workgroup_size);
+    const shadow_groups_y = @divCeil(shadow_extent.height, shadow_workgroup_size);
+    assert(shadow_groups_x > 0);
+    assert(shadow_groups_y > 0);
+    // Overwritten whole each frame, so earlier contents may be discarded.
+    const masks_to_write: resources.ImageBarrierTransition = .{
+        .source_stage_mask = .{ .compute_shader = true, .fragment_shader = true },
+        .source_access_mask = .{},
+        .target_stage_mask = .{ .compute_shader = true },
+        .target_access_mask = .{ .shader_storage_write = true },
+        .old_layout = .undefined,
+        .new_layout = .general,
+    };
+    if (prepared.hasShadows()) {
         const pre_shadow_buffer_barriers = [_]vk.BufferMemoryBarrier2{.{
             .src_stage_mask = .{ .compute_shader = true },
             .src_access_mask = .{ .shader_storage_write = true },
@@ -482,17 +723,7 @@ pub fn recordPass(
             .offset = 0,
             .size = vk.WHOLE_SIZE,
         }};
-        const pre_shadow_image_barriers = [_]vk.ImageMemoryBarrier2{makeColorImageBarrier(
-            self.shadow_mask_image.image,
-            .{
-                .source_stage_mask = .{ .fragment_shader = true },
-                .source_access_mask = .{},
-                .target_stage_mask = .{ .compute_shader = true },
-                .target_access_mask = .{ .shader_storage_write = true },
-                .old_layout = .undefined,
-                .new_layout = .general,
-            },
-        )};
+        const pre_shadow_image_barriers = self.shadow_masks.barriers(masks_to_write);
         vk_device.cmdPipelineBarrier2(command_buffer, &.{
             .buffer_memory_barrier_count = pre_shadow_buffer_barriers.len,
             .p_buffer_memory_barriers = &pre_shadow_buffer_barriers,
@@ -500,12 +731,29 @@ pub fn recordPass(
             .p_image_memory_barriers = &pre_shadow_image_barriers,
         });
 
-        const shadow_mask_write_info = storageImageInfo(self.shadow_mask_image.view);
+        const mask_info = storageImageInfo(self.shadow_masks.lights.view);
+        const character_mask_info =
+            storageImageInfo(self.shadow_masks.character_light.view);
+        // Without a map the shader never reads its bindings, but they must still hold an image that
+        // is already in a readable layout.
+        const has_character_map = prepared.character_map != null;
+        const character_depth_info = readImageInfo(if (has_character_map)
+            self.character_map.depth_image.view
+        else
+            inputs.normal_roughness_view);
+        const character_block_info = readImageInfo(if (has_character_map)
+            self.character_map.block_image.view
+        else
+            inputs.normal_roughness_view);
+        const scenery_info = readImageInfo(if (self.scenery_heights) |*scenery_heights|
+            scenery_heights.image.view
+        else
+            inputs.normal_roughness_view);
         vk_device.cmdBindPipeline(command_buffer, .compute, self.pipelines.trace_shadows_handle);
         vk_device.cmdPushDescriptorSet(
             command_buffer,
             .compute,
-            self.pipelines.trace_shadows_layout,
+            self.pipelines.shadows_layout,
             0,
             &.{
                 bufferDescriptorWrite(0, .uniform_buffer, &uniform_buffer_info),
@@ -513,18 +761,77 @@ pub fn recordPass(
                 imageDescriptorWrite(2, .sampled_image, &hiz_info),
                 bufferDescriptorWrite(4, .storage_buffer, &tile_mask_buffer_info),
                 imageDescriptorWrite(5, .sampled_image, &normal_roughness_info),
-                imageDescriptorWrite(8, .storage_image, &shadow_mask_write_info),
+                imageDescriptorWrite(8, .storage_image, &mask_info),
+                imageDescriptorWrite(10, .storage_image, &character_mask_info),
+                imageDescriptorWrite(12, .sampled_image, &scenery_info),
+                imageDescriptorWrite(13, .sampled_image, &character_depth_info),
+                imageDescriptorWrite(15, .sampled_image, &character_block_info),
             },
         );
-        const shadow_groups_x = @divCeil(shadow_extent.width, shadow_workgroup_size);
-        const shadow_groups_y = @divCeil(shadow_extent.height, shadow_workgroup_size);
-        assert(shadow_groups_x > 0);
-        assert(shadow_groups_y > 0);
         vk_device.cmdDispatch(command_buffer, shadow_groups_x, shadow_groups_y, 1);
     }
 
+    // --- 4. Penumbras (compute) ---
+    if (prepared.has_soft_shadows) {
+        assert(prepared.hasShadows());
+        const soften_passes = [_]struct {
+            source: *const ShadowMasks,
+            target: *const ShadowMasks,
+            pipeline: vk.Pipeline,
+        }{
+            .{
+                .source = &self.shadow_masks,
+                .target = &self.scratch_shadow_masks,
+                .pipeline = self.pipelines.soften_horizontal_handle,
+            },
+            .{
+                .source = &self.scratch_shadow_masks,
+                .target = &self.shadow_masks,
+                .pipeline = self.pipelines.soften_vertical_handle,
+            },
+        };
+        for (soften_passes) |soften_pass| {
+            const pre_soften_image_barriers = soften_pass.source.barriers(.{
+                .source_stage_mask = .{ .compute_shader = true },
+                .source_access_mask = .{ .shader_storage_write = true },
+                .target_stage_mask = .{ .compute_shader = true },
+                .target_access_mask = .{ .shader_sampled_read = true },
+                .old_layout = .general,
+                .new_layout = .shader_read_only_optimal,
+            }) ++ soften_pass.target.barriers(masks_to_write);
+            vk_device.cmdPipelineBarrier2(command_buffer, &.{
+                .image_memory_barrier_count = pre_soften_image_barriers.len,
+                .p_image_memory_barriers = &pre_soften_image_barriers,
+            });
+
+            const source_info = readImageInfo(soften_pass.source.lights.view);
+            const source_character_info = readImageInfo(soften_pass.source.character_light.view);
+            const target_info = storageImageInfo(soften_pass.target.lights.view);
+            const target_character_info =
+                storageImageInfo(soften_pass.target.character_light.view);
+            vk_device.cmdBindPipeline(command_buffer, .compute, soften_pass.pipeline);
+            vk_device.cmdPushDescriptorSet(
+                command_buffer,
+                .compute,
+                self.pipelines.shadows_layout,
+                0,
+                &.{
+                    bufferDescriptorWrite(0, .uniform_buffer, &uniform_buffer_info),
+                    imageDescriptorWrite(2, .sampled_image, &hiz_info),
+                    bufferDescriptorWrite(4, .storage_buffer, &tile_mask_buffer_info),
+                    imageDescriptorWrite(5, .sampled_image, &normal_roughness_info),
+                    imageDescriptorWrite(8, .storage_image, &target_info),
+                    imageDescriptorWrite(9, .sampled_image, &source_info),
+                    imageDescriptorWrite(10, .storage_image, &target_character_info),
+                    imageDescriptorWrite(11, .sampled_image, &source_character_info),
+                },
+            );
+            vk_device.cmdDispatch(command_buffer, shadow_groups_x, shadow_groups_y, 1);
+        }
+    }
+
     // Publish mesh color writes for additive blending (`hdr_image` remains in
-    // `.color_attachment_optimal`), tile masks, and the half-res shadow mask for shading.
+    // `.color_attachment_optimal`), tile masks, and the half-res shadow masks for shading.
     const pre_shade_memory_barriers = [_]vk.MemoryBarrier2{.{
         .src_stage_mask = .{ .color_attachment_output = true },
         .src_access_mask = .{ .color_attachment_write = true },
@@ -545,30 +852,27 @@ pub fn recordPass(
         .offset = 0,
         .size = vk.WHOLE_SIZE,
     }};
-    const pre_shade_image_barriers = [_]vk.ImageMemoryBarrier2{makeColorImageBarrier(
-        self.shadow_mask_image.image,
-        .{
-            .source_stage_mask = .{ .compute_shader = true },
-            .source_access_mask = .{ .shader_storage_write = true },
-            .target_stage_mask = .{ .fragment_shader = true },
-            .target_access_mask = .{ .shader_sampled_read = true },
-            .old_layout = .general,
-            .new_layout = .shader_read_only_optimal,
-        },
-    )};
+    const pre_shade_image_barriers = self.shadow_masks.barriers(.{
+        .source_stage_mask = .{ .compute_shader = true },
+        .source_access_mask = .{ .shader_storage_write = true },
+        .target_stage_mask = .{ .fragment_shader = true },
+        .target_access_mask = .{ .shader_sampled_read = true },
+        .old_layout = .general,
+        .new_layout = .shader_read_only_optimal,
+    });
     vk_device.cmdPipelineBarrier2(command_buffer, &.{
         .memory_barrier_count = pre_shade_memory_barriers.len,
         .p_memory_barriers = &pre_shade_memory_barriers,
         .buffer_memory_barrier_count = pre_shade_buffer_barriers.len,
         .p_buffer_memory_barriers = &pre_shade_buffer_barriers,
-        .image_memory_barrier_count = if (prepared.shadowed_count > 0)
+        .image_memory_barrier_count = if (prepared.hasShadows())
             pre_shade_image_barriers.len
         else
             0,
         .p_image_memory_barriers = &pre_shade_image_barriers,
     });
 
-    // --- 3. Additive fullscreen lighting pass (single pure-ALU draw) ---
+    // --- 5. Additive fullscreen lighting pass (single pure-ALU draw) ---
     const color_attachments = [_]vk.RenderingAttachmentInfo{.{
         .image_view = inputs.hdr_image.view,
         .image_layout = .color_attachment_optimal,
@@ -596,10 +900,14 @@ pub fn recordPass(
         .max_depth = 1.0,
     };
     const scissor = vk.Rect2D{ .offset = .{ .x = 0, .y = 0 }, .extent = inputs.extent };
-    // When 0 shadowed lights ran, bind an already-transitioned float4 view on binding 9 (unread
-    // because `shadowed_count == 0`) so validation never sees `.undefined` on Frame 0.
-    const shadow_mask_read_info = readImageInfo(if (prepared.shadowed_count > 0)
-        self.shadow_mask_image.view
+    // Without shadows the shader reads neither mask, but both bindings must hold an image that is
+    // already in a readable layout, which the masks are not on the first frame.
+    const mask_read_info = readImageInfo(if (prepared.hasShadows())
+        self.shadow_masks.lights.view
+    else
+        inputs.normal_roughness_view);
+    const character_mask_read_info = readImageInfo(if (prepared.hasShadows())
+        self.shadow_masks.character_light.view
     else
         inputs.normal_roughness_view);
     vk_device.cmdSetViewport(command_buffer, 0, &.{viewport});
@@ -617,12 +925,72 @@ pub fn recordPass(
             imageDescriptorWrite(5, .sampled_image, &normal_roughness_info),
             imageDescriptorWrite(6, .sampled_image, &albedo_ao_info),
             imageDescriptorWrite(7, .sampled_image, &metallic_info),
-            imageDescriptorWrite(9, .sampled_image, &shadow_mask_read_info),
+            imageDescriptorWrite(9, .sampled_image, &mask_read_info),
+            imageDescriptorWrite(11, .sampled_image, &character_mask_read_info),
         },
     );
     vk_device.cmdBindPipeline(command_buffer, .graphics, self.pipelines.shade_handle);
     vk_device.cmdDraw(command_buffer, fullscreen_triangle_vertex_count, 1, 0, 0);
     vk_device.cmdEndRendering(command_buffer);
+}
+
+/// Finds the tallest point of every block of the characters the mesh pass has just drawn.
+fn recordCharacterMapReduction(
+    self: *const Self,
+    device: *const Device,
+    command_buffer: vk.CommandBuffer,
+) void {
+    assert(self.character_map.depth_image.image != .null);
+    assert(self.character_map.block_image.image != .null);
+    const vk_device = device.vk_device;
+    const block_image = &self.character_map.block_image;
+
+    // Overwritten whole each frame, so earlier contents may be discarded.
+    const pre_reduce_barriers = [_]vk.ImageMemoryBarrier2{
+        makeColorImageBarrier(block_image.image, .{
+            .source_stage_mask = .{ .compute_shader = true },
+            .source_access_mask = .{},
+            .target_stage_mask = .{ .compute_shader = true },
+            .target_access_mask = .{ .shader_storage_write = true },
+            .old_layout = .undefined,
+            .new_layout = .general,
+        }),
+    };
+    vk_device.cmdPipelineBarrier2(command_buffer, &.{
+        .image_memory_barrier_count = pre_reduce_barriers.len,
+        .p_image_memory_barriers = &pre_reduce_barriers,
+    });
+
+    const depth_info = readImageInfo(self.character_map.depth_image.view);
+    const block_info = storageImageInfo(block_image.view);
+    vk_device.cmdBindPipeline(command_buffer, .compute, self.pipelines.reduce_character_map_handle);
+    vk_device.cmdPushDescriptorSet(
+        command_buffer,
+        .compute,
+        self.pipelines.shadows_layout,
+        0,
+        &.{
+            imageDescriptorWrite(13, .sampled_image, &depth_info),
+            imageDescriptorWrite(14, .storage_image, &block_info),
+        },
+    );
+    const group_count = @divExact(CharacterMap.block_extent, shadow_workgroup_size);
+    vk_device.cmdDispatch(command_buffer, group_count, group_count, 1);
+
+    const post_reduce_barriers = [_]vk.ImageMemoryBarrier2{
+        makeColorImageBarrier(block_image.image, .{
+            .source_stage_mask = .{ .compute_shader = true },
+            .source_access_mask = .{ .shader_storage_write = true },
+            .target_stage_mask = .{ .compute_shader = true },
+            .target_access_mask = .{ .shader_sampled_read = true },
+            .old_layout = .general,
+            .new_layout = .shader_read_only_optimal,
+        }),
+    };
+    vk_device.cmdPipelineBarrier2(command_buffer, &.{
+        .image_memory_barrier_count = post_reduce_barriers.len,
+        .p_image_memory_barriers = &post_reduce_barriers,
+    });
 }
 
 /// Computes the half-resolution shadow-mask extent matching `ceil(extent / 2)` so every odd screen
@@ -636,14 +1004,18 @@ pub fn shadowMaskExtentForScreen(extent: vk.Extent2D) vk.Extent2D {
     };
 }
 
-fn createShadowMaskImage(device: *const Device, extent: vk.Extent2D) GPUImage.InitError!GPUImage {
+fn createMaskImage(
+    device: *const Device,
+    extent: vk.Extent2D,
+    format: vk.Format,
+) GPUImage.InitError!GPUImage {
     assert(extent.width > 0);
     assert(extent.height > 0);
     return GPUImage.init(device, .{
         .width = extent.width,
         .height = extent.height,
         .mip_levels = 1,
-        .format = shadow_mask_format,
+        .format = format,
         .usage = .{ .storage = true, .sampled = true },
         .aspect_mask = .{ .color = true },
     });
@@ -680,7 +1052,57 @@ const unbounded_room: Renderer.PointLight3D.RoomBounds = .{
     .max_z = 1.0e9,
 };
 
-fn makeGPUPointLight(view_matrix: Mat4, light: Renderer.PointLight3D) GPUPointLight {
+/// Index of the character light in `PointLightFrameUniforms.shadow_settings` and its bit in
+/// `PointLightTileMask.shadowed`.
+const character_light_slot: usize = shadowed_capacity_max;
+
+/// How far from the light characters can block it. 0 if they never do.
+pub fn characterReach(light: Renderer.PointLight3D) f32 {
+    assert(light.radius > 0.0);
+    return @min(light.radius, light.character_shadow_distance_meters orelse light.radius);
+}
+
+fn makeShadowSettings(light: Renderer.PointLight3D, has_nearby_characters: bool) ShadowSettings {
+    const character_shadow_distance = if (light.character_shadow_distance_meters) |distance|
+        distance
+    else
+        // Shadows fade out over the last 40% of this distance. Keep that outside the light.
+        light.radius * 2.0;
+    return .{
+        .source_radius = light.source_radius_meters,
+        .character_shadow_distance = if (has_nearby_characters) character_shadow_distance else 0.0,
+    };
+}
+
+fn makeCharacterLightShadowSettings(
+    light: Renderer.CharacterLight3D,
+    has_nearby_characters: bool,
+) ShadowSettings {
+    assert(!has_nearby_characters or light.character_shadows != null);
+    return .{
+        .source_radius = light.source_radius_meters,
+        // These shadows fade with their length instead. Keep the other fade outside the light.
+        .character_shadow_distance = if (has_nearby_characters) light.radius * 2.0 else 0.0,
+    };
+}
+
+fn makeGPUCharacterLight(view_matrix: Mat4, light: Renderer.CharacterLight3D) GPUPointLight {
+    var gpu_light = makeGPUPointLight(view_matrix, .{
+        .position = light.position,
+        .color = light.color,
+        .intensity = light.intensity,
+        .radius = light.radius,
+        .highlight_radius_meters = light.highlight_radius_meters,
+    }, false);
+    gpu_light.mode = .character;
+    return gpu_light;
+}
+
+fn makeGPUPointLight(
+    view_matrix: Mat4,
+    light: Renderer.PointLight3D,
+    is_blocked_by_scenery: bool,
+) GPUPointLight {
     assert(light.radius > 0.0);
     const radius_sq = light.radius * light.radius;
     assert(radius_sq > 0.0);
@@ -690,14 +1112,18 @@ fn makeGPUPointLight(view_matrix: Mat4, light: Renderer.PointLight3D) GPUPointLi
         light.position.z,
         1.0,
     });
-    // A shadowed light already stops at walls, and should spill through doorways.
-    const room: Renderer.PointLight3D.RoomBounds = if (light.cast_shadows)
+    // Such a light already stops at walls, and should spill through doorways.
+    const room: Renderer.PointLight3D.RoomBounds = if (is_blocked_by_scenery)
         unbounded_room
     else
         light.room orelse unbounded_room;
     return .{
         .position = light.position.toArray(),
-        .is_fill = @intFromBool(light.mode == .fill),
+        .mode = switch (light.mode) {
+            .physical => .physical,
+            .fill => .fill,
+            .fill_with_highlight => .fill_with_highlight,
+        },
         .radiance = .{
             light.color.x * light.intensity,
             light.color.y * light.intensity,
@@ -705,7 +1131,7 @@ fn makeGPUPointLight(view_matrix: Mat4, light: Renderer.PointLight3D) GPUPointLi
         },
         .inv_radius_sq = 1.0 / radius_sq,
         .view_position = .{ view_pos[0], view_pos[1], view_pos[2] },
-        .radius_sq = radius_sq,
+        .highlight_radius = light.highlight_radius_meters,
         .room_min_xz = .{ room.min_x, room.min_z },
         .room_max_xz = .{ room.max_x, room.max_z },
     };
@@ -715,9 +1141,12 @@ const PointLightPipelines = struct {
     cull_descriptor_set_layout: vk.DescriptorSetLayout = .null,
     cull_layout: vk.PipelineLayout = .null,
     cull_handle: vk.Pipeline = .null,
-    trace_shadows_descriptor_set_layout: vk.DescriptorSetLayout = .null,
-    trace_shadows_layout: vk.PipelineLayout = .null,
+    shadows_descriptor_set_layout: vk.DescriptorSetLayout = .null,
+    shadows_layout: vk.PipelineLayout = .null,
     trace_shadows_handle: vk.Pipeline = .null,
+    soften_horizontal_handle: vk.Pipeline = .null,
+    soften_vertical_handle: vk.Pipeline = .null,
+    reduce_character_map_handle: vk.Pipeline = .null,
     shade_descriptor_set_layout: vk.DescriptorSetLayout = .null,
     shade_layout: vk.PipelineLayout = .null,
     shade_handle: vk.Pipeline = .null,
@@ -816,8 +1245,9 @@ const PointLightPipelines = struct {
         assert(cull_pipelines[0] != .null);
         errdefer vk_device.destroyPipeline(logical_device, cull_pipelines[0], null);
 
-        // --- Compute pipeline: half-res 4-channel shadow mask (`traceShadowsMain`) ---
-        const trace_bindings = [_]vk.DescriptorSetLayoutBinding{
+        // --- Compute pipelines: character map blocks and half-res shadow masks ---
+        // Each uses only some of the bindings they share.
+        const shadows_bindings = [_]vk.DescriptorSetLayoutBinding{
             .{
                 .binding = 0,
                 .descriptor_type = .uniform_buffer,
@@ -854,52 +1284,108 @@ const PointLightPipelines = struct {
                 .descriptor_count = 1,
                 .stage_flags = .{ .compute = true },
             },
+            .{
+                .binding = 9,
+                .descriptor_type = .sampled_image,
+                .descriptor_count = 1,
+                .stage_flags = .{ .compute = true },
+            },
+            .{
+                .binding = 10,
+                .descriptor_type = .storage_image,
+                .descriptor_count = 1,
+                .stage_flags = .{ .compute = true },
+            },
+            .{
+                .binding = 11,
+                .descriptor_type = .sampled_image,
+                .descriptor_count = 1,
+                .stage_flags = .{ .compute = true },
+            },
+            .{
+                .binding = 12,
+                .descriptor_type = .sampled_image,
+                .descriptor_count = 1,
+                .stage_flags = .{ .compute = true },
+            },
+            .{
+                .binding = 13,
+                .descriptor_type = .sampled_image,
+                .descriptor_count = 1,
+                .stage_flags = .{ .compute = true },
+            },
+            .{
+                .binding = 14,
+                .descriptor_type = .storage_image,
+                .descriptor_count = 1,
+                .stage_flags = .{ .compute = true },
+            },
+            .{
+                .binding = 15,
+                .descriptor_type = .sampled_image,
+                .descriptor_count = 1,
+                .stage_flags = .{ .compute = true },
+            },
         };
-        const trace_descriptor_set_layout = try vk_device.createDescriptorSetLayout(
+        const shadows_descriptor_set_layout = try vk_device.createDescriptorSetLayout(
             logical_device,
             &.{
                 .flags = .{ .push_descriptor = true },
-                .binding_count = trace_bindings.len,
-                .p_bindings = &trace_bindings,
+                .binding_count = shadows_bindings.len,
+                .p_bindings = &shadows_bindings,
             },
             null,
         );
         errdefer vk_device.destroyDescriptorSetLayout(
             logical_device,
-            trace_descriptor_set_layout,
+            shadows_descriptor_set_layout,
             null,
         );
 
-        const trace_set_layouts = [_]vk.DescriptorSetLayout{trace_descriptor_set_layout};
-        const trace_layout = try vk_device.createPipelineLayout(logical_device, &.{
-            .set_layout_count = trace_set_layouts.len,
-            .p_set_layouts = &trace_set_layouts,
+        const shadows_set_layouts = [_]vk.DescriptorSetLayout{shadows_descriptor_set_layout};
+        const shadows_layout = try vk_device.createPipelineLayout(logical_device, &.{
+            .set_layout_count = shadows_set_layouts.len,
+            .p_set_layouts = &shadows_set_layouts,
             .push_constant_range_count = 0,
             .p_push_constant_ranges = null,
         }, null);
-        errdefer vk_device.destroyPipelineLayout(logical_device, trace_layout, null);
+        errdefer vk_device.destroyPipelineLayout(logical_device, shadows_layout, null);
 
-        const trace_infos = [_]vk.ComputePipelineCreateInfo{.{
-            .stage = .{
-                .stage = .{ .compute = true },
-                .module = shader_module,
-                .p_name = "traceShadowsMain",
-            },
-            .layout = trace_layout,
-            .base_pipeline_handle = .null,
-            .base_pipeline_index = -1,
-        }};
-        var trace_pipelines = [_]vk.Pipeline{.null};
-        const trace_result = try vk_device.createComputePipelines(
+        var shadows_infos: [4]vk.ComputePipelineCreateInfo = undefined;
+        for (&shadows_infos, [_][*:0]const u8{
+            "traceShadowsMain",
+            "softenShadowsHorizontalMain",
+            "softenShadowsVerticalMain",
+            "reduceCharacterMapMain",
+        }) |*info, entry_point| {
+            info.* = .{
+                .stage = .{
+                    .stage = .{ .compute = true },
+                    .module = shader_module,
+                    .p_name = entry_point,
+                },
+                .layout = shadows_layout,
+                .base_pipeline_handle = .null,
+                .base_pipeline_index = -1,
+            };
+        }
+        var shadows_pipelines: [4]vk.Pipeline = @splat(.null);
+        // A failure can still leave some of them created.
+        errdefer for (shadows_pipelines) |pipeline| {
+            if (pipeline != .null) vk_device.destroyPipeline(logical_device, pipeline, null);
+        };
+        const shadows_result = try vk_device.createComputePipelines(
             logical_device,
             .null,
-            &trace_infos,
+            &shadows_infos,
             null,
-            &trace_pipelines,
+            &shadows_pipelines,
         );
-        assert(trace_result == .success);
-        assert(trace_pipelines[0] != .null);
-        errdefer vk_device.destroyPipeline(logical_device, trace_pipelines[0], null);
+        assert(shadows_result == .success);
+        assert(shadows_pipelines[0] != .null);
+        assert(shadows_pipelines[1] != .null);
+        assert(shadows_pipelines[2] != .null);
+        assert(shadows_pipelines[3] != .null);
 
         // --- Graphics pipeline: single-pass additive shade ---
         const shade_bindings = [_]vk.DescriptorSetLayoutBinding{
@@ -947,6 +1433,12 @@ const PointLightPipelines = struct {
             },
             .{
                 .binding = 9,
+                .descriptor_type = .sampled_image,
+                .descriptor_count = 1,
+                .stage_flags = .{ .fragment = true },
+            },
+            .{
+                .binding = 11,
                 .descriptor_type = .sampled_image,
                 .descriptor_count = 1,
                 .stage_flags = .{ .fragment = true },
@@ -1087,9 +1579,12 @@ const PointLightPipelines = struct {
             .cull_descriptor_set_layout = cull_descriptor_set_layout,
             .cull_layout = cull_layout,
             .cull_handle = cull_pipelines[0],
-            .trace_shadows_descriptor_set_layout = trace_descriptor_set_layout,
-            .trace_shadows_layout = trace_layout,
-            .trace_shadows_handle = trace_pipelines[0],
+            .shadows_descriptor_set_layout = shadows_descriptor_set_layout,
+            .shadows_layout = shadows_layout,
+            .trace_shadows_handle = shadows_pipelines[0],
+            .soften_horizontal_handle = shadows_pipelines[1],
+            .soften_vertical_handle = shadows_pipelines[2],
+            .reduce_character_map_handle = shadows_pipelines[3],
             .shade_descriptor_set_layout = shade_descriptor_set_layout,
             .shade_layout = shade_layout,
             .shade_handle = graphics_pipelines[0],
@@ -1101,8 +1596,11 @@ const PointLightPipelines = struct {
         assert(self.cull_layout != .null);
         assert(self.cull_descriptor_set_layout != .null);
         assert(self.trace_shadows_handle != .null);
-        assert(self.trace_shadows_layout != .null);
-        assert(self.trace_shadows_descriptor_set_layout != .null);
+        assert(self.soften_horizontal_handle != .null);
+        assert(self.soften_vertical_handle != .null);
+        assert(self.reduce_character_map_handle != .null);
+        assert(self.shadows_layout != .null);
+        assert(self.shadows_descriptor_set_layout != .null);
         assert(self.shade_handle != .null);
         assert(self.shade_layout != .null);
         assert(self.shade_descriptor_set_layout != .null);
@@ -1116,11 +1614,14 @@ const PointLightPipelines = struct {
             self.shade_descriptor_set_layout,
             null,
         );
+        vk_device.destroyPipeline(logical_device, self.reduce_character_map_handle, null);
+        vk_device.destroyPipeline(logical_device, self.soften_vertical_handle, null);
+        vk_device.destroyPipeline(logical_device, self.soften_horizontal_handle, null);
         vk_device.destroyPipeline(logical_device, self.trace_shadows_handle, null);
-        vk_device.destroyPipelineLayout(logical_device, self.trace_shadows_layout, null);
+        vk_device.destroyPipelineLayout(logical_device, self.shadows_layout, null);
         vk_device.destroyDescriptorSetLayout(
             logical_device,
-            self.trace_shadows_descriptor_set_layout,
+            self.shadows_descriptor_set_layout,
             null,
         );
         vk_device.destroyPipeline(logical_device, self.cull_handle, null);
@@ -1220,24 +1721,107 @@ test "ARPG dungeon camera accepts hero and courtyard torch lights and computes v
     });
     try std.testing.expectEqual(@as(usize, 1), cb.unshadowedPointLightSlice().len);
     try std.testing.expectEqual(@as(usize, 1), cb.shadowedPointLightSlice().len);
-    const gpu_hero = makeGPUPointLight(view.view_matrix, hero_light);
+    const gpu_hero = makeGPUPointLight(view.view_matrix, hero_light, false);
     try std.testing.expect(gpu_hero.view_position[2] < -10.0);
-    try std.testing.expectEqual(@as(u32, 1), gpu_hero.is_fill);
+    try std.testing.expectEqual(GPUPointLight.Mode.fill, gpu_hero.mode);
     try std.testing.expectEqual(
-        @as(u32, 0),
-        makeGPUPointLight(view.view_matrix, cb.shadowedPointLightSlice()[0].light).is_fill,
+        GPUPointLight.Mode.physical,
+        makeGPUPointLight(view.view_matrix, cb.shadowedPointLightSlice()[0].light, true).mode,
     );
-    try std.testing.expectApproxEqAbs(@as(f32, 56.25), gpu_hero.radius_sq, 1e-4);
+    var firefly_light = hero_light;
+    firefly_light.mode = .fill_with_highlight;
+    try std.testing.expectEqual(
+        GPUPointLight.Mode.fill_with_highlight,
+        makeGPUPointLight(view.view_matrix, firefly_light, false).mode,
+    );
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0 / 56.25), gpu_hero.inv_radius_sq, 1e-6);
 
-    // The room clips the light only while it has no shadow slot.
+    // The room clips the light only while no scenery blocks it.
     var torch = cb.shadowedPointLightSlice()[0].light;
     torch.room = .{ .min_x = -7.0, .min_z = -6.0, .max_x = 7.0, .max_z = 6.0 };
     try std.testing.expectEqual(
         [2]f32{ unbounded_room.min_x, unbounded_room.min_z },
-        makeGPUPointLight(view.view_matrix, torch).room_min_xz,
+        makeGPUPointLight(view.view_matrix, torch, true).room_min_xz,
     );
-    torch.cast_shadows = false;
-    const gpu_torch = makeGPUPointLight(view.view_matrix, torch);
+    const gpu_torch = makeGPUPointLight(view.view_matrix, torch, false);
     try std.testing.expectEqual([2]f32{ -7.0, -6.0 }, gpu_torch.room_min_xz);
     try std.testing.expectEqual([2]f32{ 7.0, 6.0 }, gpu_torch.room_max_xz);
+
+    // Characters block a light as far as it reaches unless it says otherwise.
+    torch.source_radius_meters = 0.3;
+    try std.testing.expectEqual(
+        ShadowSettings{
+            .source_radius = 0.3,
+            .character_shadow_distance = torch.radius * 2.0,
+        },
+        makeShadowSettings(torch, true),
+    );
+    torch.character_shadow_distance_meters = 3.5;
+    try std.testing.expectEqual(3.5, makeShadowSettings(torch, true).character_shadow_distance);
+    try std.testing.expectEqual(0.0, makeShadowSettings(torch, false).character_shadow_distance);
+}
+
+test "The character light keeps out of the point light slots and is submitted once per frame" {
+    const PerspectiveCamera = @import("../camera.zig").PerspectiveCamera;
+    const eye = Vec3.init(0.0, 14.0, 12.0);
+    const camera: PerspectiveCamera = .{
+        .position = eye,
+        .rotation = @import("../math.zig").Quaternion.lookAt(eye, Vec3.zero, Vec3.unit_y),
+        .field_of_view_y_radians = std.math.degreesToRadians(@as(f32, 38.0)),
+        .clip_near = 0.5,
+        .clip_far = 85.0,
+    };
+    var draws: [1]Renderer.DrawCommand3D = undefined;
+    var skinned_draws: [1]Renderer.SkinnedDrawCommand3D = undefined;
+    var materials: [2]Renderer.Material = undefined;
+    var joint_matrices: [16]Mat4 = undefined;
+    var skin_poses: [2]Renderer.SkinPoseSpan = undefined;
+    var unshadowed: [1]PointLightEntry = undefined;
+    var shadowed: [1]PointLightEntry = undefined;
+    var overlay: Renderer.CommandBuffer = .{
+        .commands = try std.ArrayList(Renderer.Command).initCapacity(std.testing.allocator, 4),
+    };
+    defer overlay.commands.deinit(std.testing.allocator);
+    var commands: Renderer.CommandBuffer3D = .{
+        .draws = &draws,
+        .skinned_draws = &skinned_draws,
+        .materials = &materials,
+        .joint_matrices = &joint_matrices,
+        .skin_poses = &skin_poses,
+        .unshadowed_point_lights = &unshadowed,
+        .shadowed_point_lights = &shadowed,
+    };
+    const view = camera.view3D(16.0 / 9.0);
+    commands.reset(1280, 720, .black, view, &.{}, &.{}, &overlay);
+    const light: Renderer.CharacterLight3D = .{
+        .position = Vec3.init(0.0, 2.0, 0.0),
+        .color = Vec3.one,
+        .intensity = 2.0,
+        .radius = 10.0,
+        .highlight_radius_meters = 0.75,
+    };
+    commands.pushCharacterLight(light);
+    try std.testing.expect(commands.character_light != null);
+    try std.testing.expectEqual(@as(usize, 0), commands.unshadowedPointLightSlice().len);
+    try std.testing.expectEqual(@as(usize, 0), commands.shadowedPointLightSlice().len);
+    const gpu_light = makeGPUCharacterLight(view.view_matrix, light);
+    try std.testing.expectEqual(GPUPointLight.Mode.character, gpu_light.mode);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.01), gpu_light.inv_radius_sq, 1e-6);
+    try std.testing.expectEqual(@as(f32, 0.75), gpu_light.highlight_radius);
+
+    // Characters only block it if it asks for that and somebody is there.
+    var masked_light = light;
+    masked_light.character_shadows = .{ .origin = Vec3.init(0.0, 1.8, 0.4) };
+    const nobody = makeCharacterLightShadowSettings(masked_light, false);
+    try std.testing.expectEqual(@as(f32, 0.0), nobody.character_shadow_distance);
+    const somebody = makeCharacterLightShadowSettings(masked_light, true);
+    try std.testing.expect(somebody.character_shadow_distance > light.radius);
+    try std.testing.expectEqual(light.source_radius_meters, somebody.source_radius);
+
+    commands.reset(1280, 720, .black, view, &.{}, &.{}, &overlay);
+    try std.testing.expect(commands.character_light == null);
+    var distant_light = light;
+    distant_light.position = Vec3.init(500.0, 2.0, 0.0);
+    commands.pushCharacterLight(distant_light);
+    try std.testing.expect(commands.character_light == null);
 }

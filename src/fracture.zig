@@ -15,6 +15,7 @@ pub const collision = @import("collision.zig");
 pub const math = @import("math.zig");
 pub const camera = @import("camera.zig");
 pub const animation = @import("animation.zig");
+pub const HeightMap = @import("height_map.zig");
 
 pub const png = @import("stdx/png.zig");
 pub const glb = @import("stdx/glb.zig");

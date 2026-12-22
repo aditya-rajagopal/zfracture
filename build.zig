@@ -252,6 +252,7 @@ pub fn build(b: *std.Build) !void {
     test_step.dependOn(&b.addRunArtifact(sound_tests).step);
     for ([_][]const u8{
         "src/collision.zig",
+        "src/height_map.zig",
         "src/math.zig",
         "src/camera.zig",
         "src/animation.zig",

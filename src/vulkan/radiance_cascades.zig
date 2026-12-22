@@ -48,6 +48,9 @@ uniform_buffers: [frames_in_flight_max]HostBuffer,
 active_probe_spacing: GIProbeSpacing,
 active_direction_multiplier: u32,
 probe_grid_pan: ProbeGridPan = .{},
+/// Camera of the previous frame's `half_resolution.irradiance`, which multi-bounce reflects. Null
+/// when that image holds no usable irradiance, see `discardIrradianceHistory`.
+irradiance_history: ?IrradianceHistory = null,
 
 pub const format: vk.Format = .r16g16b16a16_sfloat;
 pub const half_normal_format: vk.Format = .r8g8b8a8_snorm;
@@ -140,6 +143,9 @@ const GIUniforms = extern struct {
     downsample_extent: [2]u32,
     specular_enabled: u32,
     debug_specular_only: u32,
+    previous_view_projection: Mat4,
+    previous_depth_plane: [4]f32,
+    multi_bounce_active: u32,
 };
 
 // Scalar-layout match for `struct CascadePushConstants` in `radiance_cascades.slang`.
@@ -284,6 +290,23 @@ const ProbeGridPan = struct {
             (clip[0] / clip[3] * 0.5 + 0.5) * width,
             (clip[1] / clip[3] * 0.5 + 0.5) * height,
         };
+    }
+};
+
+/// The camera that rendered a frame's half-resolution irradiance, kept to find each surface's
+/// previous irradiance after the camera moved.
+const IrradianceHistory = struct {
+    view_matrix: Mat4,
+    view_projection: Mat4,
+
+    /// Plane whose dot product with a homogeneous world position is its linear view depth, for
+    /// perspective and orthographic cameras alike.
+    fn depthPlane(self: *const IrradianceHistory) [4]f32 {
+        const columns = self.view_matrix.columns;
+        // The camera looks along its negative Z axis, so depth is minus row 2.
+        const plane: [4]f32 = .{ -columns[0][2], -columns[1][2], -columns[2][2], -columns[3][2] };
+        for (plane) |component| assert(std.math.isFinite(component));
+        return plane;
     }
 };
 
@@ -468,13 +491,14 @@ const CascadeLayout = struct {
         return cascade_zero_distance_scale * @as(f32, @floatFromInt(self.base_probe_spacing));
     }
 
-    /// The fewest cascades whose combined reach `L0 * (2^C - 1)` covers 70% of the screen
+    /// The fewest cascades whose combined reach `L0 * (2^C - 1)` covers two thirds of the screen
     /// diagonal, capped at `cascade_count_max`. Light from farther away is negligible
     /// under 1/r^2, and the top cascades would otherwise start almost every ray off-screen.
+    /// Asking for 70% added a whole cascade at 720p and 1440p for the last 2% of reach.
     fn cascadeCount(self: CascadeLayout, cascade_zero_distance_scale: f32) u32 {
         const width: f32 = @floatFromInt(self.screen_extent.width);
         const height: f32 = @floatFromInt(self.screen_extent.height);
-        const reach_target_pixels = 0.7 * @sqrt(width * width + height * height);
+        const reach_target_pixels = (2.0 / 3.0) * @sqrt(width * width + height * height);
         const interval_zero = self.intervalZeroPixels(cascade_zero_distance_scale);
         var count: u32 = 1;
         while (count < cascade_count_max) : (count += 1) {
@@ -727,7 +751,8 @@ const DownsampledScene = struct {
 /// Half-resolution gather outputs: diffuse irradiance + depth (`rgba16f`), signed world normals
 /// (`rgba8_snorm`), dominant directional bounce irradiance (`b10g11r11_ufloat_pack32` where
 /// supported, else `rgba16f`), and dominant incoming light vector (`light_dir * directionality`,
-/// `rgba8_snorm`). Rewritten every frame; there is no temporal history.
+/// `rgba8_snorm`). Rewritten every frame; multi-bounce reflects the previous frame's irradiance
+/// before the gather replaces it.
 const HalfResolutionIrradiance = struct {
     irradiance: GPUImage = .{},
     normal: GPUImage = .{},
@@ -999,6 +1024,9 @@ const RadianceCascadesPipelines = struct {
             stageBinding(0, .uniform_buffer, compute),
             stageBinding(1, .sampled_image, compute),
             stageBinding(4, .sampled_image, compute),
+            stageBinding(3, .sampled_image, compute),
+            stageBinding(7, .sampled_image, compute),
+            stageBinding(19, .sampled_image, compute),
             stageBinding(downsampled_formats.radiance_storage_binding, .storage_image, compute),
             stageBinding(downsampled_formats.depth_storage_binding, .storage_image, compute),
         }, 0);
@@ -1023,11 +1051,13 @@ const RadianceCascadesPipelines = struct {
             stageBinding(12, .sampled_image, compute),
             stageBinding(13, .storage_image, compute),
             stageBinding(14, .sampled_image, compute),
+            stageBinding(19, .sampled_image, compute),
         }, @sizeOf(CascadePushConstants));
         errdefer trace_layout.deinit(vk_device, logical_device);
 
         var project_layout = try ComputeLayout.init(vk_device, logical_device, &.{
             stageBinding(0, .uniform_buffer, compute),
+            stageBinding(1, .sampled_image, compute),
             stageBinding(2, .sampled_image, compute),
             stageBinding(5, .sampled_image, compute),
             stageBinding(12, .sampled_image, compute),
@@ -1359,7 +1389,7 @@ comptime {
     assert(shader_bytes.len % @sizeOf(u32) == 0);
     assert(workgroup_size > 0);
 
-    assert(@sizeOf(GIUniforms) == 308);
+    assert(@sizeOf(GIUniforms) == 392);
     assert(@offsetOf(GIUniforms, "view_matrix") == 0);
     assert(@offsetOf(GIUniforms, "inverse_view_matrix") == 64);
     assert(@offsetOf(GIUniforms, "projection_matrix") == 128);
@@ -1382,6 +1412,9 @@ comptime {
     assert(@offsetOf(GIUniforms, "downsample_extent") == 292);
     assert(@offsetOf(GIUniforms, "specular_enabled") == 300);
     assert(@offsetOf(GIUniforms, "debug_specular_only") == 304);
+    assert(@offsetOf(GIUniforms, "previous_view_projection") == 308);
+    assert(@offsetOf(GIUniforms, "previous_depth_plane") == 372);
+    assert(@offsetOf(GIUniforms, "multi_bounce_active") == 388);
 
     assert(@sizeOf(CascadePushConstants) == 64);
     assert(@sizeOf(CascadePushConstants) <= push_constant_size_max);
@@ -1599,6 +1632,7 @@ pub fn onSwapchainRecreated(
         self.downsampled = replacement;
         self.downsampled.logSummary();
     }
+    self.discardIrradianceHistory();
     if (replacement_half) |replacement| {
         self.half_resolution.deinit(device);
         self.half_resolution = replacement;
@@ -1663,6 +1697,12 @@ pub fn ensureConfiguration(
     self.atlas.logSummary();
     self.active_probe_spacing = grid.probe_spacing;
     self.active_direction_multiplier = grid.direction_multiplier;
+}
+
+/// Forgets the previous frame's irradiance. Call on every frame that skips `recordPass`: turning GI
+/// back on would otherwise bounce light from whenever it was last active.
+pub fn discardIrradianceHistory(self: *Self) void {
+    self.irradiance_history = null;
 }
 
 pub fn activeProbeSpacing(self: *const Self) GIProbeSpacing {
@@ -1731,6 +1771,12 @@ pub fn recordPass(
     const active_cascade_count = layout.cascadeCount(gi.cascade_zero_distance_scale);
     const cascade0_probe_count = layout.probeCount(0);
     const specular_active = gi.specular_enabled and !inputs.debug_irradiance_only;
+    const current_camera: IrradianceHistory = .{
+        .view_matrix = view.view_matrix,
+        .view_projection = view.view_projection,
+    };
+    const previous_camera = self.irradiance_history orelse current_camera;
+    const multi_bounce_active = gi.multi_bounce_enabled and self.irradiance_history != null;
 
     const uniform_buffer = &self.uniform_buffers[@as(usize, inputs.frame_index)];
     const uniform_slice = uniform_buffer.mappedSlice(GIUniforms, 1);
@@ -1760,6 +1806,9 @@ pub fn recordPass(
         },
         .specular_enabled = @intFromBool(specular_active),
         .debug_specular_only = @intFromBool(inputs.debug_specular_only),
+        .previous_view_projection = previous_camera.view_projection,
+        .previous_depth_plane = previous_camera.depthPlane(),
+        .multi_bounce_active = @intFromBool(multi_bounce_active),
     };
 
     // Publish `hdr_image` color attachment writes for downsample and Cascade 0 trace reads.
@@ -1799,6 +1848,9 @@ pub fn recordPass(
         .old_layout = .general,
         .new_layout = .shader_read_only_optimal,
     };
+    // Also published to compute: the next frame's downsample reads it for multi-bounce.
+    var irradiance_publish = half_fragment_publish;
+    irradiance_publish.target_stage_mask = .{ .compute_shader = true, .fragment_shader = true };
     const hdr_to_color: resources.ImageBarrierTransition = .{
         .source_stage_mask = .{ .compute_shader = true },
         .source_access_mask = .{},
@@ -1813,7 +1865,7 @@ pub fn recordPass(
     // The dominant light is read even with specular GI off: the composite re-shades its diffuse
     // share with the full-resolution normal.
     const pre_composite_barriers = [_]vk.ImageMemoryBarrier2{
-        makeColorImageBarrier(half_irradiance.image, half_fragment_publish),
+        makeColorImageBarrier(half_irradiance.image, irradiance_publish),
         makeColorImageBarrier(half_normal.image, half_fragment_publish),
         makeColorImageBarrier(half_specular_light.image, half_fragment_publish),
         makeColorImageBarrier(half_specular_dir.image, half_fragment_publish),
@@ -1888,6 +1940,9 @@ pub fn recordPass(
     );
     vk_device.cmdDraw(command_buffer, fullscreen_triangle_vertex_count, 1, 0, 0);
     vk_device.cmdEndRendering(command_buffer);
+
+    // The mask view stores occlusion fractions in the irradiance image, not light.
+    self.irradiance_history = if (inputs.debug_cascade_mask) null else current_camera;
 }
 
 /// Stages 0-3: downsamples radiance and depth to half resolution, traces and merges every cascade
@@ -1947,6 +2002,25 @@ fn recordCascades(
         .base_array_layer = 0,
         .layer_count = 1,
     };
+    if (self.irradiance_history == null) {
+        // The downsample binds the previous irradiance even when it must not read it, so discard
+        // the contents into the layout the binding needs. With history, the previous frame's
+        // `irradiance_publish` already left the image readable.
+        const discard_irradiance = [_]vk.ImageMemoryBarrier2{
+            makeColorImageBarrier(self.half_resolution.irradiance.image, .{
+                .source_stage_mask = .{ .compute_shader = true, .fragment_shader = true },
+                .source_access_mask = .{},
+                .target_stage_mask = .{ .compute_shader = true },
+                .target_access_mask = .{ .shader_sampled_read = true },
+                .old_layout = .undefined,
+                .new_layout = .shader_read_only_optimal,
+            }),
+        };
+        vk_device.cmdPipelineBarrier2(command_buffer, &.{
+            .image_memory_barrier_count = discard_irradiance.len,
+            .p_image_memory_barriers = &discard_irradiance,
+        });
+    }
     const pre_trace_barriers = [_]vk.ImageMemoryBarrier2{
         computeImageBarrier(
             self.downsampled.radiance.image,
@@ -1982,6 +2056,9 @@ fn recordCascades(
     assert(self.downsampled.radiance.height == downsampled_extent.height);
     const downsampled_radiance_target = storageImageInfo(self.downsampled.radiance_mip_views[0]);
     const downsampled_depth_target = storageImageInfo(self.downsampled.depth_mip_views[0]);
+    const albedo_ao_info = readImageInfo(inputs.albedo_ao_view);
+    const metallic_info = readImageInfo(inputs.metallic_view);
+    const previous_irradiance_info = readImageInfo(self.half_resolution.irradiance.view);
     vk_device.cmdBindPipeline(command_buffer, .compute, self.pipelines.downsample);
     vk_device.cmdPushDescriptorSet(
         command_buffer,
@@ -1992,6 +2069,9 @@ fn recordCascades(
             bufferDescriptorWrite(0, .uniform_buffer, uniform_buffer_info),
             imageDescriptorWrite(1, .sampled_image, &hiz_info),
             imageDescriptorWrite(4, .sampled_image, &hdr_info),
+            imageDescriptorWrite(3, .sampled_image, &albedo_ao_info),
+            imageDescriptorWrite(7, .sampled_image, &previous_irradiance_info),
+            imageDescriptorWrite(19, .sampled_image, &metallic_info),
             imageDescriptorWrite(
                 self.downsampled_formats.radiance_storage_binding,
                 .storage_image,
@@ -2136,6 +2216,7 @@ fn recordCascades(
                 imageDescriptorWrite(12, .sampled_image, &parent_mask_info),
                 imageDescriptorWrite(13, .storage_image, &target_mask_info),
                 imageDescriptorWrite(14, .sampled_image, &downsampled_depth_info),
+                imageDescriptorWrite(19, .sampled_image, &metallic_info),
             },
         );
         const push_constants: CascadePushConstants = .{
@@ -2223,6 +2304,7 @@ fn recordCascades(
         0,
         &.{
             bufferDescriptorWrite(0, .uniform_buffer, uniform_buffer_info),
+            imageDescriptorWrite(1, .sampled_image, &hiz_info),
             imageDescriptorWrite(2, .sampled_image, &project_normal_info),
             imageDescriptorWrite(5, .sampled_image, &radiance_read_info),
             imageDescriptorWrite(12, .sampled_image, &mask_read_info),
@@ -2240,9 +2322,10 @@ fn recordCascades(
     inputs.timestamps.write(vk_device, command_buffer, .gi_trace);
 
     // Publish the SH to the gather and prepare this frame's half-res outputs, waiting on
-    // earlier frames' fragment reads of the same images.
+    // earlier frames' fragment reads of the same images and this frame's downsample read of the
+    // previous irradiance.
     const half_prepare: resources.ImageBarrierTransition = .{
-        .source_stage_mask = .{ .fragment_shader = true },
+        .source_stage_mask = .{ .compute_shader = true, .fragment_shader = true },
         .source_access_mask = .{},
         .target_stage_mask = .{ .compute_shader = true },
         .target_access_mask = .{ .shader_storage_write = true },
@@ -2497,13 +2580,21 @@ test "CascadeLayout sizes parity ping-pong atlases and caps the cascade count" {
         try std.testing.expectEqual(mask_extent.height, radiance_extent.height);
     }
 
-    // Reach `L0 * (2^C - 1)` must cover 70% of the diagonal (~1940 px): 8 px * 255 at C = 8.
+    // Reach `L0 * (2^C - 1)` must cover 2/3 of the diagonal (~1848 px): 8 px * 255 at C = 8.
     try std.testing.expectEqual(@as(u32, 8), layout.cascadeCount(1.0));
     const coarse = CascadeLayout.compute(retina, testGrid(.coarse_16px, 1));
     try std.testing.expectEqual(@as(u32, 7), coarse.cascadeCount(1.0));
-    // Long intervals need fewer cascades; tiny ones hit the cap.
-    try std.testing.expectEqual(@as(u32, 5), coarse.cascadeCount(8.0));
+    // Long intervals need fewer cascades (128 px * 15 = 1920 px); tiny ones hit the cap.
+    try std.testing.expectEqual(@as(u32, 4), coarse.cascadeCount(8.0));
     try std.testing.expectEqual(cascade_count_max, layout.cascadeCount(0.25));
+    // The default 16 px interval must not pay for a cascade that only adds the last 2% of reach.
+    const default_scale = (GI3D{}).cascade_zero_distance_scale;
+    const hd: vk.Extent2D = .{ .width = 1280, .height = 720 };
+    const qhd: vk.Extent2D = .{ .width = 2560, .height = 1440 };
+    const hd_layout = CascadeLayout.compute(hd, testGrid(.medium_8px, 1));
+    const qhd_layout = CascadeLayout.compute(qhd, testGrid(.medium_8px, 1));
+    try std.testing.expectEqual(@as(u32, 6), hd_layout.cascadeCount(default_scale));
+    try std.testing.expectEqual(@as(u32, 7), qhd_layout.cascadeCount(default_scale));
 
     try std.testing.expect(layout.matchesAllocation(CascadeLayout.compute(
         .{ .width = 2322, .height = 1509 },
@@ -2569,6 +2660,26 @@ test "ProbeGridPan follows the ground under a camera pan and wraps offsets per s
     const sky_pin = ProbeGridPan.pinPoint(&sky_view);
     try std.testing.expect(sky_pin.y > 2.0);
     try std.testing.expect(sky_pin.z < -9.0);
+}
+
+test "IrradianceHistory depth plane measures distance along the camera's forward axis" {
+    const target = Vec3.init(3.0, 0.0, -2.0);
+    const view = testTopDownView(target);
+    const history: IrradianceHistory = .{
+        .view_matrix = view.view_matrix,
+        .view_projection = view.view_projection,
+    };
+    const plane = history.depthPlane();
+    const forward = target.sub(view.camera_position).normalize();
+    // Sideways motion keeps the depth; a perspective camera's clip `w` must agree with it.
+    const sideways = Vec3.init(1.0, 0.0, 0.0);
+    for ([_]f32{ 0.5, 7.0, 40.0 }) |depth| {
+        const point = view.camera_position.add(forward.scale(depth)).add(sideways.scale(2.0));
+        const measured = plane[0] * point.x + plane[1] * point.y + plane[2] * point.z + plane[3];
+        const clip = history.view_projection.mulVec4(.{ point.x, point.y, point.z, 1.0 });
+        try std.testing.expectApproxEqAbs(depth, measured, 1e-4);
+        try std.testing.expectApproxEqAbs(clip[3], measured, 1e-4);
+    }
 }
 
 test "DownsampledScene pads one coarsest texel and aligns mip 0 for clean 4x4 reduction" {
