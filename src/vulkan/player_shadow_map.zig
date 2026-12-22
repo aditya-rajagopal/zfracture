@@ -1,5 +1,5 @@
 //! Characters seen from the light the player carries, drawn again every frame. Unlike the
-//! top-down `CharacterMap` it keeps their real outline: light passes between the legs of a fox.
+//! top-down `CharacterMap` it keeps their real outline, however many gaps they have.
 //!
 //! That light hangs above every head, so one map that looks down is enough, where a light among
 //! the characters would need the six sides of a cube. The map is a square of ground around the

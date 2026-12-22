@@ -2,12 +2,15 @@
 //!
 //! 1. `cullTilesMain` (compute, 1 thread per Hi-Z mip-3 8x8 tile) intersects every visible light's
 //!    view-space sphere against the tile's conservative Hi-Z AABB and writes a 48-byte bitmask
-//!    supporting up to 256 unshadowed lights, 4 shadowed ones and the character light.
+//!    supporting up to 256 unshadowed lights, 96 shadowed ones and the character light.
 //! 2. `reduceCharacterMapMain` (compute) finds the tallest point of every block of the characters'
 //!    top-down map, which the mesh pass has just drawn.
-//! 3. `traceShadowsMain` (compute, half-res mask) sends one ray per shadowed light through two
-//!    top-down height maps: the baked scenery, and the characters. For the character light it looks
-//!    characters up in the player's shadow map instead.
+//! 3. `traceCoarseShadowsMain` + `traceShadowsMain` (compute, half-res mask) let every pixel pick
+//!    the two shadowed lights that matter most to it, so their number does not change the cost. It
+//!    sends one ray to each through two top-down height maps: the baked scenery, and the
+//!    characters, whose undersides are known too. For the character light it looks characters
+//!    up in the player's shadow map instead. `settleShadowsMain` runs in between and finds the
+//!    blocks where the coarse rays agree, whose pixels need no rays of their own.
 //! 4. `softenShadowsHorizontalMain` + `softenShadowsVerticalMain` (compute, half-res) blur those
 //!    rays into penumbras.
 //! 5. `shadeVertexMain` + `shadeFragmentMain` (one fullscreen triangle, additive RGB blend onto
@@ -47,10 +50,14 @@ pipelines: PointLightPipelines,
 uniform_buffers: [frames_in_flight_max]HostBuffer,
 light_buffers: [frames_in_flight_max]HostBuffer,
 tile_mask_buffer: DeviceBuffer,
-/// Half-resolution visibility of every shadowed light. Traced, then blurred through
-/// `scratch_shadow_mask` and back if any light has a size.
+/// Half-resolution visibility of the lights that matter most to each pixel. Traced, then blurred
+/// through `scratch_shadow_mask` and back if any light has a size.
 shadow_mask: GPUImage,
 scratch_shadow_mask: GPUImage,
+/// Every `coarse_spacing`th texel of `shadow_mask` in each direction, traced first.
+coarse_shadow_mask: GPUImage,
+/// What those settle for the blocks between them. The full mask only traces the rest.
+settled_shadow_mask: GPUImage,
 scenery_heights: ?SceneryHeights,
 character_map: CharacterMap,
 player_shadow_map: PlayerShadowMap,
@@ -59,16 +66,18 @@ light_capacity: u32,
 
 pub const frames_in_flight_max: u32 = 2;
 pub const unshadowed_capacity_max: u32 = 256;
-/// Each takes 8 bits of `shadow_mask_format`: raising this needs another mask image.
-pub const shadowed_capacity_max: u32 = 4;
-/// The shadowed lights plus the character light.
-pub const shadow_slot_count: u32 = shadowed_capacity_max + 1;
-/// Visibility of all lights and the depth it was traced at, in one texel. The blur and the
-/// upsample need both for every tap; `packShadowMask` in `point_lights.slang` has the layout.
+/// One bit each in `PointLightTileMask.shadowed`. The shadow mask stores an index in 8 bits, so it
+/// has room for more.
+pub const shadowed_capacity_max: u32 = 96;
+/// Which lights a texel is about, their visibility, and the depth it was traced at. The blur and
+/// the upsample need all of it for every tap; `packShadowMask` in `point_lights.slang` has the
+/// layout.
 pub const shadow_mask_format: vk.Format = .r32g32_uint;
 pub const tile_hiz_mip_target: u32 = 3;
 pub const cull_workgroup_size: u32 = 8;
 pub const shadow_workgroup_size: u32 = 8;
+/// Texels of the shadow mask from one coarse ray to the next. Matches `point_lights.slang`.
+const coarse_spacing: u32 = 4;
 pub const gbuffer_read_stage: vk.PipelineStageFlags2 = .{
     .compute_shader = true,
     .fragment_shader = true,
@@ -140,12 +149,6 @@ pub const PreparedPass = struct {
 const shader_bytes align(@alignOf(u32)) = @embedFile("point_lights_shader").*;
 const fullscreen_triangle_vertex_count: u32 = 3;
 
-// Scalar-layout match for `struct ShadowSettings` in `point_lights.slang`.
-const ShadowSettings = extern struct {
-    source_radius: f32 = 0.0,
-    character_shadow_distance: f32 = 0.0,
-};
-
 // Scalar-layout match for `struct PointLightFrameUniforms` in `point_lights.slang`.
 const PointLightFrameUniforms = extern struct {
     view_matrix: Mat4,
@@ -168,7 +171,6 @@ const PointLightFrameUniforms = extern struct {
     character_map_origin_xz: [2]f32,
     character_map_top: f32,
     character_map_height_range: f32,
-    shadow_settings: [shadow_slot_count]ShadowSettings,
     character_light_origin: [3]f32,
     player_map_source_radius: f32,
     player_map_center_xz: [2]f32,
@@ -187,6 +189,8 @@ const GPUPointLight = extern struct {
     highlight_radius: f32,
     room_min_xz: [2]f32,
     room_max_xz: [2]f32,
+    source_radius: f32,
+    character_shadow_distance: f32,
 
     // Values match the `point_light_mode_*` constants in `point_lights.slang`.
     const Mode = enum(u32) {
@@ -201,18 +205,18 @@ const GPUPointLight = extern struct {
 const PointLightTileMask = extern struct {
     unshadowed_lo: [4]u32,
     unshadowed_hi: [4]u32,
-    shadowed: u32,
-    _pad0: u32 = 0,
-    _pad1: u32 = 0,
-    _pad2: u32 = 0,
+    shadowed: [3]u32,
+    has_character_light: u32,
 };
 
 comptime {
     assert(shader_bytes.len > 0);
     assert(shader_bytes.len % @sizeOf(u32) == 0);
     assert(unshadowed_capacity_max == 8 * 32);
-    assert(shadowed_capacity_max == 4);
-    assert(@sizeOf(PointLightFrameUniforms) == 368);
+    assert(shadowed_capacity_max == 3 * 32);
+    // The two highest indices stand for "no light" and "not settled".
+    assert(shadowed_capacity_max < std.math.maxInt(u8) - 1);
+    assert(@sizeOf(PointLightFrameUniforms) == 328);
     assert(@offsetOf(PointLightFrameUniforms, "view_matrix") == 0);
     assert(@offsetOf(PointLightFrameUniforms, "inverse_view_matrix") == 64);
     assert(@offsetOf(PointLightFrameUniforms, "projection_matrix") == 128);
@@ -233,14 +237,13 @@ comptime {
     assert(@offsetOf(PointLightFrameUniforms, "character_map_origin_xz") == 276);
     assert(@offsetOf(PointLightFrameUniforms, "character_map_top") == 284);
     assert(@offsetOf(PointLightFrameUniforms, "character_map_height_range") == 288);
-    assert(@offsetOf(PointLightFrameUniforms, "shadow_settings") == 292);
-    assert(@offsetOf(PointLightFrameUniforms, "character_light_origin") == 332);
-    assert(@offsetOf(PointLightFrameUniforms, "player_map_source_radius") == 344);
-    assert(@offsetOf(PointLightFrameUniforms, "player_map_center_xz") == 348);
-    assert(@offsetOf(PointLightFrameUniforms, "player_map_range") == 356);
-    assert(@offsetOf(PointLightFrameUniforms, "player_map_drop") == 360);
-    assert(@offsetOf(PointLightFrameUniforms, "player_map_clip_far") == 364);
-    assert(@sizeOf(GPUPointLight) == 64);
+    assert(@offsetOf(PointLightFrameUniforms, "character_light_origin") == 292);
+    assert(@offsetOf(PointLightFrameUniforms, "player_map_source_radius") == 304);
+    assert(@offsetOf(PointLightFrameUniforms, "player_map_center_xz") == 308);
+    assert(@offsetOf(PointLightFrameUniforms, "player_map_range") == 316);
+    assert(@offsetOf(PointLightFrameUniforms, "player_map_drop") == 320);
+    assert(@offsetOf(PointLightFrameUniforms, "player_map_clip_far") == 324);
+    assert(@sizeOf(GPUPointLight) == 72);
     assert(@offsetOf(GPUPointLight, "position") == 0);
     assert(@offsetOf(GPUPointLight, "mode") == 12);
     assert(@offsetOf(GPUPointLight, "radiance") == 16);
@@ -249,10 +252,13 @@ comptime {
     assert(@offsetOf(GPUPointLight, "room_min_xz") == 48);
     assert(@offsetOf(GPUPointLight, "room_max_xz") == 56);
     assert(@offsetOf(GPUPointLight, "highlight_radius") == 44);
+    assert(@offsetOf(GPUPointLight, "source_radius") == 64);
+    assert(@offsetOf(GPUPointLight, "character_shadow_distance") == 68);
     assert(@sizeOf(PointLightTileMask) == 48);
     assert(@offsetOf(PointLightTileMask, "unshadowed_lo") == 0);
     assert(@offsetOf(PointLightTileMask, "unshadowed_hi") == 16);
     assert(@offsetOf(PointLightTileMask, "shadowed") == 32);
+    assert(@offsetOf(PointLightTileMask, "has_character_light") == 44);
 }
 
 pub fn init(
@@ -326,6 +332,12 @@ pub fn init(
     var scratch_shadow_mask = try createShadowMaskImage(device, shadow_extent);
     errdefer scratch_shadow_mask.deinit(device);
 
+    var coarse_shadow_mask = try createShadowMaskImage(device, coarseMaskExtent(shadow_extent));
+    errdefer coarse_shadow_mask.deinit(device);
+
+    var settled_shadow_mask = try createShadowMaskImage(device, coarseMaskExtent(shadow_extent));
+    errdefer settled_shadow_mask.deinit(device);
+
     var character_map = try CharacterMap.init(device);
     errdefer character_map.deinit(device);
 
@@ -342,6 +354,8 @@ pub fn init(
         .tile_mask_buffer = tile_mask_buffer,
         .shadow_mask = shadow_mask,
         .scratch_shadow_mask = scratch_shadow_mask,
+        .coarse_shadow_mask = coarse_shadow_mask,
+        .settled_shadow_mask = settled_shadow_mask,
         .scenery_heights = null,
         .character_map = character_map,
         .player_shadow_map = player_shadow_map,
@@ -359,6 +373,8 @@ pub fn deinit(self: *Self, device: *const Device) void {
     self.player_shadow_map.deinit(device);
     self.character_map.deinit(device);
     if (self.scenery_heights) |*scenery_heights| scenery_heights.deinit(device);
+    self.settled_shadow_mask.deinit(device);
+    self.coarse_shadow_mask.deinit(device);
     self.scratch_shadow_mask.deinit(device);
     self.shadow_mask.deinit(device);
     self.tile_mask_buffer.deinit(device);
@@ -421,8 +437,20 @@ pub fn onSwapchainRecreated(
         null;
     errdefer if (replacement_mask) |*mask| mask.deinit(device);
 
-    const replacement_scratch: ?GPUImage = if (needs_shadow_mask)
+    var replacement_scratch: ?GPUImage = if (needs_shadow_mask)
         try createShadowMaskImage(device, required_shadow_extent)
+    else
+        null;
+    errdefer if (replacement_scratch) |*mask| mask.deinit(device);
+
+    var replacement_coarse: ?GPUImage = if (needs_shadow_mask)
+        try createShadowMaskImage(device, coarseMaskExtent(required_shadow_extent))
+    else
+        null;
+    errdefer if (replacement_coarse) |*mask| mask.deinit(device);
+
+    const replacement_settled: ?GPUImage = if (needs_shadow_mask)
+        try createShadowMaskImage(device, coarseMaskExtent(required_shadow_extent))
     else
         null;
 
@@ -440,6 +468,14 @@ pub fn onSwapchainRecreated(
     if (replacement_scratch) |mask| {
         self.scratch_shadow_mask.deinit(device);
         self.scratch_shadow_mask = mask;
+    }
+    if (replacement_coarse) |mask| {
+        self.coarse_shadow_mask.deinit(device);
+        self.coarse_shadow_mask = mask;
+    }
+    if (replacement_settled) |mask| {
+        self.settled_shadow_mask.deinit(device);
+        self.settled_shadow_mask = mask;
     }
 }
 
@@ -472,22 +508,21 @@ pub fn preparePass(self: *Self, inputs: *const PrepareInputs) PreparedPass {
 
     const unshadowed_count: u32 = @intCast(inputs.unshadowed_lights.len);
     for (inputs.unshadowed_lights, 0..) |entry, index| {
-        gpu_lights[index] = makeGPUPointLight(inputs.view.view_matrix, entry.light, false);
+        gpu_lights[index] = makeGPUPointLight(inputs.view.view_matrix, entry.light);
     }
 
     const shadowed_count: u32 = @intCast(inputs.shadowed_lights.len);
-    const has_scenery = self.scenery_heights != null;
-    var shadow_settings: [shadow_slot_count]ShadowSettings = @splat(.{});
+    var has_soft_shadows = false;
     var reach_buffer: [shadowed_capacity_max]CharacterMap.Reach = undefined;
     var reaches: std.ArrayList(CharacterMap.Reach) = .initBuffer(&reach_buffer);
     for (inputs.shadowed_lights, 0..) |entry, index| {
-        gpu_lights[@as(usize, unshadowed_count) + index] =
-            makeGPUPointLight(inputs.view.view_matrix, entry.light, has_scenery);
-        shadow_settings[index] = makeShadowSettings(
-            entry.light,
-            inputs.has_nearby_characters.shadowed_lights[index],
-        );
-        if (inputs.has_nearby_characters.shadowed_lights[index]) reaches.appendAssumeCapacity(.{
+        const gpu_light = &gpu_lights[@as(usize, unshadowed_count) + index];
+        gpu_light.* = makeGPUPointLight(inputs.view.view_matrix, entry.light);
+        if (entry.light.source_radius_meters > 0.0) has_soft_shadows = true;
+        if (!inputs.has_nearby_characters.shadowed_lights[index]) continue;
+
+        gpu_light.character_shadow_distance = characterShadowDistance(entry.light);
+        reaches.appendAssumeCapacity(.{
             .center = entry.light.position,
             // Rays end anywhere on the glowing surface, not just at its center.
             .radius_meters = characterReach(entry.light) + entry.light.source_radius_meters,
@@ -496,7 +531,7 @@ pub fn preparePass(self: *Self, inputs: *const PrepareInputs) PreparedPass {
     if (inputs.character_light) |light| {
         gpu_lights[@as(usize, unshadowed_count + shadowed_count)] =
             makeGPUCharacterLight(inputs.view.view_matrix, light);
-        shadow_settings[character_light_slot] = .{ .source_radius = light.source_radius_meters };
+        if (light.source_radius_meters > 0.0) has_soft_shadows = true;
     }
     const player_shadow_map: ?PlayerShadowMap.Placement =
         if (inputs.has_nearby_characters.character_light)
@@ -508,10 +543,7 @@ pub fn preparePass(self: *Self, inputs: *const PrepareInputs) PreparedPass {
     else
         null;
     // The shadow map is coarse, so its shadows need the blur even from a light without a size.
-    var has_soft_shadows = player_shadow_map != null;
-    for (shadow_settings) |settings| {
-        if (settings.source_radius > 0.0) has_soft_shadows = true;
-    }
+    if (player_shadow_map != null) has_soft_shadows = true;
 
     const uniform_buffer = &self.uniform_buffers[@as(usize, inputs.frame_index)];
     const uniform_slice = uniform_buffer.mappedSlice(PointLightFrameUniforms, 1);
@@ -538,7 +570,6 @@ pub fn preparePass(self: *Self, inputs: *const PrepareInputs) PreparedPass {
         .character_map_origin_xz = .{ 0.0, 0.0 },
         .character_map_top = 0.0,
         .character_map_height_range = 0.0,
-        .shadow_settings = shadow_settings,
         .character_light_origin = .{ 0.0, 0.0, 0.0 },
         .player_map_source_radius = 0.0,
         .player_map_center_xz = .{ 0.0, 0.0 },
@@ -592,11 +623,18 @@ pub fn characterTargets(
     buffer: *[Scene3D.character_target_count_max]ShadowMap.DepthTarget,
 ) []const ShadowMap.DepthTarget {
     var targets: std.ArrayList(ShadowMap.DepthTarget) = .initBuffer(buffer);
-    if (prepared.character_map) |placement| targets.appendAssumeCapacity(.{
-        .image = &self.character_map.depth_image,
-        .view_projection = placement.viewProjection(),
-        .read_stage = .{ .compute_shader = true },
-    });
+    if (prepared.character_map) |placement| {
+        targets.appendAssumeCapacity(.{
+            .image = &self.character_map.depth_image,
+            .view_projection = placement.viewProjection(),
+            .read_stage = .{ .compute_shader = true },
+        });
+        targets.appendAssumeCapacity(.{
+            .image = &self.character_map.underside_image,
+            .view_projection = placement.undersideViewProjection(),
+            .read_stage = .{ .compute_shader = true },
+        });
+    }
     if (prepared.player_shadow_map) |placement| targets.appendAssumeCapacity(.{
         .image = &self.player_shadow_map.depth_image,
         .view_projection = placement.viewProjection(),
@@ -720,6 +758,8 @@ pub fn recordPass(
             .size = vk.WHOLE_SIZE,
         }};
         const pre_shadow_image_barriers = [_]vk.ImageMemoryBarrier2{
+            makeColorImageBarrier(self.coarse_shadow_mask.image, mask_to_write),
+            makeColorImageBarrier(self.settled_shadow_mask.image, mask_to_write),
             makeColorImageBarrier(self.shadow_mask.image, mask_to_write),
         };
         vk_device.cmdPipelineBarrier2(command_buffer, &.{
@@ -729,12 +769,20 @@ pub fn recordPass(
             .p_image_memory_barriers = &pre_shadow_image_barriers,
         });
 
+        const coarse_mask_write_info = storageImageInfo(self.coarse_shadow_mask.view);
+        const coarse_mask_read_info = readImageInfo(self.coarse_shadow_mask.view);
+        const settled_mask_write_info = storageImageInfo(self.settled_shadow_mask.view);
+        const settled_mask_read_info = readImageInfo(self.settled_shadow_mask.view);
         const mask_info = storageImageInfo(self.shadow_mask.view);
         // Without a map the shader never reads its bindings, but they must still hold an image that
         // is already in a readable layout.
         const has_character_map = prepared.character_map != null;
         const character_depth_info = readImageInfo(if (has_character_map)
             self.character_map.depth_image.view
+        else
+            inputs.normal_roughness_view);
+        const character_underside_info = readImageInfo(if (has_character_map)
+            self.character_map.underside_image.view
         else
             inputs.normal_roughness_view);
         const character_block_info = readImageInfo(if (has_character_map)
@@ -749,7 +797,11 @@ pub fn recordPass(
             scenery_heights.image.view
         else
             inputs.normal_roughness_view);
-        vk_device.cmdBindPipeline(command_buffer, .compute, self.pipelines.trace_shadows_handle);
+        vk_device.cmdBindPipeline(
+            command_buffer,
+            .compute,
+            self.pipelines.trace_coarse_shadows_handle,
+        );
         vk_device.cmdPushDescriptorSet(
             command_buffer,
             .compute,
@@ -761,11 +813,46 @@ pub fn recordPass(
                 imageDescriptorWrite(2, .sampled_image, &hiz_info),
                 bufferDescriptorWrite(4, .storage_buffer, &tile_mask_buffer_info),
                 imageDescriptorWrite(5, .sampled_image, &normal_roughness_info),
-                imageDescriptorWrite(8, .storage_image, &mask_info),
+                imageDescriptorWrite(8, .storage_image, &coarse_mask_write_info),
                 imageDescriptorWrite(12, .sampled_image, &scenery_info),
                 imageDescriptorWrite(13, .sampled_image, &character_depth_info),
                 imageDescriptorWrite(15, .sampled_image, &character_block_info),
                 imageDescriptorWrite(16, .sampled_image, &player_depth_info),
+                imageDescriptorWrite(17, .sampled_image, &character_underside_info),
+            },
+        );
+        const coarse_extent = coarseMaskExtent(shadow_extent);
+        assert(imageMatchesExtent(&self.coarse_shadow_mask, coarse_extent));
+        assert(imageMatchesExtent(&self.settled_shadow_mask, coarse_extent));
+        const coarse_groups_x = @divCeil(coarse_extent.width, shadow_workgroup_size);
+        const coarse_groups_y = @divCeil(coarse_extent.height, shadow_workgroup_size);
+        vk_device.cmdDispatch(command_buffer, coarse_groups_x, coarse_groups_y, 1);
+
+        // Everything not pushed again below stays bound: the pipelines share their layout.
+        recordMaskReadBarrier(vk_device, command_buffer, &self.coarse_shadow_mask);
+        vk_device.cmdBindPipeline(command_buffer, .compute, self.pipelines.settle_shadows_handle);
+        vk_device.cmdPushDescriptorSet(
+            command_buffer,
+            .compute,
+            self.pipelines.shadows_layout,
+            0,
+            &.{
+                imageDescriptorWrite(8, .storage_image, &settled_mask_write_info),
+                imageDescriptorWrite(10, .sampled_image, &coarse_mask_read_info),
+            },
+        );
+        vk_device.cmdDispatch(command_buffer, coarse_groups_x, coarse_groups_y, 1);
+
+        recordMaskReadBarrier(vk_device, command_buffer, &self.settled_shadow_mask);
+        vk_device.cmdBindPipeline(command_buffer, .compute, self.pipelines.trace_shadows_handle);
+        vk_device.cmdPushDescriptorSet(
+            command_buffer,
+            .compute,
+            self.pipelines.shadows_layout,
+            0,
+            &.{
+                imageDescriptorWrite(8, .storage_image, &mask_info),
+                imageDescriptorWrite(10, .sampled_image, &settled_mask_read_info),
             },
         );
         vk_device.cmdDispatch(command_buffer, shadow_groups_x, shadow_groups_y, 1);
@@ -817,6 +904,7 @@ pub fn recordPass(
                 0,
                 &.{
                     bufferDescriptorWrite(0, .uniform_buffer, &uniform_buffer_info),
+                    bufferDescriptorWrite(1, .storage_buffer, &light_buffer_info),
                     imageDescriptorWrite(8, .storage_image, &target_info),
                     imageDescriptorWrite(9, .sampled_image, &source_info),
                 },
@@ -921,6 +1009,29 @@ pub fn recordPass(
     vk_device.cmdEndRendering(command_buffer);
 }
 
+/// Lets compute shaders read a mask that one has just written.
+fn recordMaskReadBarrier(
+    vk_device: vk.DeviceWrapper,
+    command_buffer: vk.CommandBuffer,
+    mask: *const GPUImage,
+) void {
+    assert(mask.image != .null);
+    const barriers = [_]vk.ImageMemoryBarrier2{
+        makeColorImageBarrier(mask.image, .{
+            .source_stage_mask = .{ .compute_shader = true },
+            .source_access_mask = .{ .shader_storage_write = true },
+            .target_stage_mask = .{ .compute_shader = true },
+            .target_access_mask = .{ .shader_sampled_read = true },
+            .old_layout = .general,
+            .new_layout = .shader_read_only_optimal,
+        }),
+    };
+    vk_device.cmdPipelineBarrier2(command_buffer, &.{
+        .image_memory_barrier_count = barriers.len,
+        .p_image_memory_barriers = &barriers,
+    });
+}
+
 /// Finds the tallest point of every block of the characters the mesh pass has just drawn.
 fn recordCharacterMapReduction(
     self: *const Self,
@@ -983,6 +1094,18 @@ fn recordCharacterMapReduction(
 /// Computes the half-resolution shadow-mask extent matching `ceil(extent / 2)` so every odd screen
 /// pixel has an enclosing 2x2 bilateral neighborhood without clipping the bottom/right edge.
 pub fn shadowMaskExtentForScreen(extent: vk.Extent2D) vk.Extent2D {
+    return halfExtent(extent);
+}
+
+fn coarseMaskExtent(shadow_extent: vk.Extent2D) vk.Extent2D {
+    return .{
+        .width = @divCeil(shadow_extent.width, coarse_spacing),
+        .height = @divCeil(shadow_extent.height, coarse_spacing),
+    };
+}
+
+/// Rounds up, so the last texel of an odd extent is still covered.
+fn halfExtent(extent: vk.Extent2D) vk.Extent2D {
     assert(extent.width > 0);
     assert(extent.height > 0);
     return .{
@@ -1043,26 +1166,17 @@ const unbounded_room: Renderer.PointLight3D.RoomBounds = .{
     .max_z = 1.0e9,
 };
 
-/// Index of the character light in `PointLightFrameUniforms.shadow_settings` and its bit in
-/// `PointLightTileMask.shadowed`.
-const character_light_slot: usize = shadowed_capacity_max;
-
 /// How far from the light characters can block it. 0 if they never do.
 pub fn characterReach(light: Renderer.PointLight3D) f32 {
     assert(light.radius > 0.0);
     return @min(light.radius, light.character_shadow_distance_meters orelse light.radius);
 }
 
-fn makeShadowSettings(light: Renderer.PointLight3D, has_nearby_characters: bool) ShadowSettings {
-    const character_shadow_distance = if (light.character_shadow_distance_meters) |distance|
-        distance
-    else
-        // Shadows fade out over the last 40% of this distance. Keep that outside the light.
-        light.radius * 2.0;
-    return .{
-        .source_radius = light.source_radius_meters,
-        .character_shadow_distance = if (has_nearby_characters) character_shadow_distance else 0.0,
-    };
+/// How far from the light characters cast shadows, for a light that they can block.
+fn characterShadowDistance(light: Renderer.PointLight3D) f32 {
+    assert(light.radius > 0.0);
+    // Shadows fade out over the last 40% of this distance. Keep that outside the light.
+    return light.character_shadow_distance_meters orelse (light.radius * 2.0);
 }
 
 fn makeGPUCharacterLight(view_matrix: Mat4, light: Renderer.CharacterLight3D) GPUPointLight {
@@ -1071,17 +1185,15 @@ fn makeGPUCharacterLight(view_matrix: Mat4, light: Renderer.CharacterLight3D) GP
         .color = light.color,
         .intensity = light.intensity,
         .radius = light.radius,
+        .source_radius_meters = light.source_radius_meters,
         .highlight_radius_meters = light.highlight_radius_meters,
-    }, false);
+    });
     gpu_light.mode = .character;
     return gpu_light;
 }
 
-fn makeGPUPointLight(
-    view_matrix: Mat4,
-    light: Renderer.PointLight3D,
-    is_blocked_by_scenery: bool,
-) GPUPointLight {
+/// Without shadows of characters, which `preparePass` adds to the lights that have them.
+fn makeGPUPointLight(view_matrix: Mat4, light: Renderer.PointLight3D) GPUPointLight {
     assert(light.radius > 0.0);
     const radius_sq = light.radius * light.radius;
     assert(radius_sq > 0.0);
@@ -1091,11 +1203,7 @@ fn makeGPUPointLight(
         light.position.z,
         1.0,
     });
-    // Such a light already stops at walls, and should spill through doorways.
-    const room: Renderer.PointLight3D.RoomBounds = if (is_blocked_by_scenery)
-        unbounded_room
-    else
-        light.room orelse unbounded_room;
+    const room = light.room orelse unbounded_room;
     return .{
         .position = light.position.toArray(),
         .mode = switch (light.mode) {
@@ -1113,6 +1221,8 @@ fn makeGPUPointLight(
         .highlight_radius = light.highlight_radius_meters,
         .room_min_xz = .{ room.min_x, room.min_z },
         .room_max_xz = .{ room.max_x, room.max_z },
+        .source_radius = light.source_radius_meters,
+        .character_shadow_distance = 0.0,
     };
 }
 
@@ -1122,6 +1232,8 @@ const PointLightPipelines = struct {
     cull_handle: vk.Pipeline = .null,
     shadows_descriptor_set_layout: vk.DescriptorSetLayout = .null,
     shadows_layout: vk.PipelineLayout = .null,
+    trace_coarse_shadows_handle: vk.Pipeline = .null,
+    settle_shadows_handle: vk.Pipeline = .null,
     trace_shadows_handle: vk.Pipeline = .null,
     soften_horizontal_handle: vk.Pipeline = .null,
     soften_vertical_handle: vk.Pipeline = .null,
@@ -1270,6 +1382,12 @@ const PointLightPipelines = struct {
                 .stage_flags = .{ .compute = true },
             },
             .{
+                .binding = 10,
+                .descriptor_type = .sampled_image,
+                .descriptor_count = 1,
+                .stage_flags = .{ .compute = true },
+            },
+            .{
                 .binding = 12,
                 .descriptor_type = .sampled_image,
                 .descriptor_count = 1,
@@ -1299,6 +1417,12 @@ const PointLightPipelines = struct {
                 .descriptor_count = 1,
                 .stage_flags = .{ .compute = true },
             },
+            .{
+                .binding = 17,
+                .descriptor_type = .sampled_image,
+                .descriptor_count = 1,
+                .stage_flags = .{ .compute = true },
+            },
         };
         const shadows_descriptor_set_layout = try vk_device.createDescriptorSetLayout(
             logical_device,
@@ -1324,12 +1448,14 @@ const PointLightPipelines = struct {
         }, null);
         errdefer vk_device.destroyPipelineLayout(logical_device, shadows_layout, null);
 
-        var shadows_infos: [4]vk.ComputePipelineCreateInfo = undefined;
+        var shadows_infos: [6]vk.ComputePipelineCreateInfo = undefined;
         for (&shadows_infos, [_][*:0]const u8{
             "traceShadowsMain",
             "softenShadowsHorizontalMain",
             "softenShadowsVerticalMain",
             "reduceCharacterMapMain",
+            "traceCoarseShadowsMain",
+            "settleShadowsMain",
         }) |*info, entry_point| {
             info.* = .{
                 .stage = .{
@@ -1342,7 +1468,7 @@ const PointLightPipelines = struct {
                 .base_pipeline_index = -1,
             };
         }
-        var shadows_pipelines: [4]vk.Pipeline = @splat(.null);
+        var shadows_pipelines: [6]vk.Pipeline = @splat(.null);
         // A failure can still leave some of them created.
         errdefer for (shadows_pipelines) |pipeline| {
             if (pipeline != .null) vk_device.destroyPipeline(logical_device, pipeline, null);
@@ -1359,6 +1485,8 @@ const PointLightPipelines = struct {
         assert(shadows_pipelines[1] != .null);
         assert(shadows_pipelines[2] != .null);
         assert(shadows_pipelines[3] != .null);
+        assert(shadows_pipelines[4] != .null);
+        assert(shadows_pipelines[5] != .null);
 
         // --- Graphics pipeline: single-pass additive shade ---
         const shade_bindings = [_]vk.DescriptorSetLayoutBinding{
@@ -1552,6 +1680,8 @@ const PointLightPipelines = struct {
             .soften_horizontal_handle = shadows_pipelines[1],
             .soften_vertical_handle = shadows_pipelines[2],
             .reduce_character_map_handle = shadows_pipelines[3],
+            .trace_coarse_shadows_handle = shadows_pipelines[4],
+            .settle_shadows_handle = shadows_pipelines[5],
             .shade_descriptor_set_layout = shade_descriptor_set_layout,
             .shade_layout = shade_layout,
             .shade_handle = graphics_pipelines[0],
@@ -1562,6 +1692,8 @@ const PointLightPipelines = struct {
         assert(self.cull_handle != .null);
         assert(self.cull_layout != .null);
         assert(self.cull_descriptor_set_layout != .null);
+        assert(self.trace_coarse_shadows_handle != .null);
+        assert(self.settle_shadows_handle != .null);
         assert(self.trace_shadows_handle != .null);
         assert(self.soften_horizontal_handle != .null);
         assert(self.soften_vertical_handle != .null);
@@ -1585,6 +1717,8 @@ const PointLightPipelines = struct {
         vk_device.destroyPipeline(logical_device, self.soften_vertical_handle, null);
         vk_device.destroyPipeline(logical_device, self.soften_horizontal_handle, null);
         vk_device.destroyPipeline(logical_device, self.trace_shadows_handle, null);
+        vk_device.destroyPipeline(logical_device, self.settle_shadows_handle, null);
+        vk_device.destroyPipeline(logical_device, self.trace_coarse_shadows_handle, null);
         vk_device.destroyPipelineLayout(logical_device, self.shadows_layout, null);
         vk_device.destroyDescriptorSetLayout(
             logical_device,
@@ -1688,44 +1822,39 @@ test "ARPG dungeon camera accepts hero and courtyard torch lights and computes v
     });
     try std.testing.expectEqual(@as(usize, 1), cb.unshadowedPointLightSlice().len);
     try std.testing.expectEqual(@as(usize, 1), cb.shadowedPointLightSlice().len);
-    const gpu_hero = makeGPUPointLight(view.view_matrix, hero_light, false);
+    const gpu_hero = makeGPUPointLight(view.view_matrix, hero_light);
     try std.testing.expect(gpu_hero.view_position[2] < -10.0);
     try std.testing.expectEqual(GPUPointLight.Mode.fill, gpu_hero.mode);
     try std.testing.expectEqual(
         GPUPointLight.Mode.physical,
-        makeGPUPointLight(view.view_matrix, cb.shadowedPointLightSlice()[0].light, true).mode,
+        makeGPUPointLight(view.view_matrix, cb.shadowedPointLightSlice()[0].light).mode,
     );
     var firefly_light = hero_light;
     firefly_light.mode = .fill_with_highlight;
     try std.testing.expectEqual(
         GPUPointLight.Mode.fill_with_highlight,
-        makeGPUPointLight(view.view_matrix, firefly_light, false).mode,
+        makeGPUPointLight(view.view_matrix, firefly_light).mode,
     );
     try std.testing.expectApproxEqAbs(@as(f32, 1.0 / 56.25), gpu_hero.inv_radius_sq, 1e-6);
 
-    // The room clips the light only while no scenery blocks it.
+    // The room always goes along: it clips the light wherever two others cast shadows instead.
     var torch = cb.shadowedPointLightSlice()[0].light;
-    torch.room = .{ .min_x = -7.0, .min_z = -6.0, .max_x = 7.0, .max_z = 6.0 };
     try std.testing.expectEqual(
         [2]f32{ unbounded_room.min_x, unbounded_room.min_z },
-        makeGPUPointLight(view.view_matrix, torch, true).room_min_xz,
+        makeGPUPointLight(view.view_matrix, torch).room_min_xz,
     );
-    const gpu_torch = makeGPUPointLight(view.view_matrix, torch, false);
+    torch.room = .{ .min_x = -7.0, .min_z = -6.0, .max_x = 7.0, .max_z = 6.0 };
+    torch.source_radius_meters = 0.3;
+    const gpu_torch = makeGPUPointLight(view.view_matrix, torch);
     try std.testing.expectEqual([2]f32{ -7.0, -6.0 }, gpu_torch.room_min_xz);
     try std.testing.expectEqual([2]f32{ 7.0, 6.0 }, gpu_torch.room_max_xz);
+    try std.testing.expectEqual(@as(f32, 0.3), gpu_torch.source_radius);
+    try std.testing.expectEqual(@as(f32, 0.0), gpu_torch.character_shadow_distance);
 
     // Characters block a light as far as it reaches unless it says otherwise.
-    torch.source_radius_meters = 0.3;
-    try std.testing.expectEqual(
-        ShadowSettings{
-            .source_radius = 0.3,
-            .character_shadow_distance = torch.radius * 2.0,
-        },
-        makeShadowSettings(torch, true),
-    );
+    try std.testing.expectEqual(torch.radius * 2.0, characterShadowDistance(torch));
     torch.character_shadow_distance_meters = 3.5;
-    try std.testing.expectEqual(3.5, makeShadowSettings(torch, true).character_shadow_distance);
-    try std.testing.expectEqual(0.0, makeShadowSettings(torch, false).character_shadow_distance);
+    try std.testing.expectEqual(@as(f32, 3.5), characterShadowDistance(torch));
 }
 
 test "The character light keeps out of the point light slots and is submitted once per frame" {

@@ -112,6 +112,8 @@ pub const brick_dungeon_walls = [_]WallSegment{
     // North doorway divider at z = -6 (3.6m open doorway x in [-1.8, 1.8]).
     WallSegment.init(-4.5, -6.0, 4.2, wall_height, wall_thickness),
     WallSegment.init(4.5, -6.0, 4.2, wall_height, wall_thickness),
+    // West Sanctum outer wall.
+    WallSegment.init(-17.0, 0.0, wall_thickness, wall_height, 11.2),
     // Interior baffle in West Sanctum.
     WallSegment.init(-12.0, -1.2, 0.5, 2.2, 4.0),
     // Interior divider in East Chamber.
@@ -119,8 +121,7 @@ pub const brick_dungeon_walls = [_]WallSegment{
 };
 
 pub const metallic_accent_walls = [_]WallSegment{
-    // West Sanctum outer walls (x = -17, north z = -6).
-    WallSegment.init(-17.0, 0.0, wall_thickness, wall_height, 11.2),
+    // West Sanctum north wall.
     WallSegment.init(-12.0, -6.0, 9.2, wall_height, wall_thickness),
     // East Chamber outer walls (x = +17, north z = -6).
     WallSegment.init(17.0, 0.0, wall_thickness, wall_height, 11.2),

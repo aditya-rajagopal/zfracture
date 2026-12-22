@@ -2642,8 +2642,8 @@ pub fn skinnedModelJointCount(self: *const Self, model: SkinnedModelHandle) u32 
     return self.skinned_models[@as(usize, model_index)].joint_count;
 }
 
-/// The top-down map for flames, and the player light's map.
-pub const character_target_count_max: u32 = 2;
+/// The map for flames from above and from below, and the player light's map.
+pub const character_target_count_max: u32 = 3;
 
 /// Uploads per-frame uniforms & batched instances into `frame_index`'s host buffers, runs the
 /// directional depth-only shadow pass via `shadow_map`, draws the characters into each of

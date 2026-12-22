@@ -2,9 +2,11 @@
 //!
 //! Exercises the three primary ARPG light archetypes together:
 //! - The player's light radius following the character (movable with ESDF).
-//! - Shadowed flames: wall torches, and a campfire in the garden with people and foxes around it.
-//! - Swarms of drifting unshadowed fireflies in the other rooms (stress-testing culling,
-//!   priority/downgrade budgets, multi-light specular, and live GPU pass timings).
+//! - Shadowed flames: wall torches, a brazier in the west room, and a campfire in the garden with
+//!   people and foxes around it.
+//! - Swarms of drifting fireflies in the other rooms, with shadows or without (stress-testing
+//!   culling, the choice of shadows per pixel, priority/downgrade budgets, multi-light specular,
+//!   and live GPU pass timings).
 //!
 //! A roof covers the building, and an open garden surrounds it. The roof is only drawn while the
 //! hero is outside, but it always keeps moonlight out, except through the opening above the
@@ -54,6 +56,8 @@ const Sky = enum {
 };
 
 const firefly_count_steps = [_]u32{ 64, 128, 200, 0, 24 };
+const character_light_intensity_steps = [_]f32{ 0.5, 0.6, 0.8, 1.0, 1.5, 0.4 };
+const fire_radius_meters_steps = [_]f32{ 0.3, 0.45, 0.6, 0.75, 0.9 };
 const firefly_count_max: u32 = 200;
 
 const RenderScalePreset = enum(u32) {
@@ -107,7 +111,8 @@ const TorchSpec = struct {
 
 // Wall-mounted torches ~0.35 m in front of each brick/metal wall face. The East Alchemist Chamber
 // is left torch-free to showcase its emerald and magenta fireflies without overhead torchlight,
-// and the southern room because the campfire lights it.
+// the West Arcane Sanctum because the brazier lights it, and the southern room because the
+// campfire does.
 const wall_torches = [_]TorchSpec{
     // Courtyard doorway jambs (cast shadows across the four freestanding courtyard columns).
     .{
@@ -145,25 +150,6 @@ const wall_torches = [_]TorchSpec{
         .intensity = 3.6,
         .radius = 6.8,
         .phase = 3.4,
-    },
-    // West Arcane Sanctum (cool arcane torch vs. interior baffle wall).
-    .{
-        .room = .west,
-        .position = .{ .x = -10.5, .y = 1.90, .z = -5.30 },
-        .mount_offset = .{ .x = 0.0, .y = 0.0, .z = -0.26 },
-        .color = .{ .x = 0.32, .y = 0.72, .z = 1.0 },
-        .intensity = 4.0,
-        .radius = 7.2,
-        .phase = 4.2,
-    },
-    .{
-        .room = .west,
-        .position = .{ .x = -16.30, .y = 1.90, .z = 2.2 },
-        .mount_offset = .{ .x = -0.26, .y = 0.0, .z = 0.0 },
-        .color = .{ .x = 1.0, .y = 0.66, .z = 0.24 },
-        .intensity = 3.8,
-        .radius = 7.2,
-        .phase = 5.1,
     },
     // North Crimson Shrine (flanking the stepped dais and bronze columns).
     .{
@@ -210,6 +196,69 @@ const campfire_stones: [campfire_stone_count]Transform = blk: {
         );
     }
     break :blk stones;
+};
+
+/// In front of the west room's outer wall, clear of the baffle that would hide it from the camera.
+const brazier_position: Vec3 = .{ .x = -15.7, .y = 0.0, .z = 1.6 };
+const brazier_bowl_top_meters: f32 = 1.0;
+const brazier_bowl_width_meters: f32 = 1.1;
+
+/// Slab and pedestal of the brazier. They never move, so they are part of the height map. The
+/// pedestal reaches past the rim of the fire's light: rays that rise almost straight up can slip
+/// through the bowl, because they skip the first texel of the height map.
+const brazier_stones = [_]Transform{
+    Transform.init(
+        brazier_position.add(Vec3.init(0.0, 0.06, 0.0)),
+        Quaternion.identity,
+        Vec3.init(1.25, 0.12, 1.25),
+    ),
+    Transform.init(
+        brazier_position.add(Vec3.init(0.0, 0.48, 0.0)),
+        Quaternion.identity,
+        Vec3.init(0.84, 0.72, 0.84),
+    ),
+};
+
+/// Four crossed boxes, each as wide as one side of an octagon, together fill the octagonal bowl.
+/// It is wider than the pedestal, so its shadow hides the pedestal's.
+const brazier_bowl: [4]Transform = blk: {
+    @setEvalBranchQuota(10_000);
+    var boxes: [4]Transform = undefined;
+    const height: f32 = 0.18;
+    for (&boxes, 0..) |*box, index| {
+        const step: f32 = @floatFromInt(index);
+        box.* = Transform.init(
+            brazier_position.add(Vec3.init(0.0, brazier_bowl_top_meters - height * 0.5, 0.0)),
+            Quaternion.rotateY(step * (std.math.pi / 4.0)),
+            Vec3.init(
+                brazier_bowl_width_meters,
+                height,
+                brazier_bowl_width_meters * @tan(std.math.pi / 8.0),
+            ),
+        );
+    }
+    break :blk boxes;
+};
+
+/// Studs on the corners of the bowl's rim.
+const brazier_studs: [8]Transform = blk: {
+    @setEvalBranchQuota(10_000);
+    var studs: [8]Transform = undefined;
+    for (&studs, 0..) |*stud, index| {
+        const step: f32 = @floatFromInt(index);
+        const angle = (step + 0.5) * (std.math.pi / 4.0);
+        const distance = brazier_bowl_width_meters * 0.5;
+        stud.* = Transform.init(
+            brazier_position.add(Vec3.init(
+                distance * @cos(angle),
+                brazier_bowl_top_meters + 0.02,
+                distance * @sin(angle),
+            )),
+            Quaternion.rotateY(-angle),
+            Vec3.init(0.07, 0.20, 0.07),
+        );
+    }
+    break :blk studs;
 };
 
 const CampfireGuest = struct { x: f32, z: f32 };
@@ -487,7 +536,10 @@ const SceneInput = struct {
         toggle_character_light: bool = false,
         toggle_torches: bool = false,
         toggle_torch_shadows: bool = false,
+        toggle_firefly_shadows: bool = false,
         cycle_firefly_count: bool = false,
+        cycle_character_light_intensity: bool = false,
+        cycle_fire_radius: bool = false,
         cycle_debug_view: bool = false,
         toggle_camera_mode: bool = false,
         toggle_gi: bool = false,
@@ -544,8 +596,19 @@ const SceneInput = struct {
                         .h => {
                             if (event == .key_pressed) action.toggle_torch_shadows = true;
                         },
+                        .j => {
+                            if (event == .key_pressed) action.toggle_firefly_shadows = true;
+                        },
                         .q => {
                             if (event == .key_pressed) action.cycle_firefly_count = true;
+                        },
+                        .o => {
+                            if (event == .key_pressed) {
+                                action.cycle_character_light_intensity = true;
+                            }
+                        },
+                        .p => {
+                            if (event == .key_pressed) action.cycle_fire_radius = true;
                         },
                         .v => {
                             if (event == .key_pressed) action.cycle_debug_view = true;
@@ -681,7 +744,7 @@ pub fn main(init: std.process.Init) !void {
         .gpu_timing_mode = .passes,
         .scene_3d = .{
             .unshadowed_point_light_capacity = 128,
-            .shadowed_point_light_capacity = 4,
+            .shadowed_point_light_capacity = 96,
         },
     });
     defer renderer.deinit(gpa);
@@ -690,7 +753,10 @@ pub fn main(init: std.process.Init) !void {
     const fireflies = buildFireflies();
     {
         // A shipped level would load this from a file its build step baked.
-        var height_map = try dungeon.bakeSceneryHeightMap(gpa, &campfire_stones);
+        var height_map = try dungeon.bakeSceneryHeightMap(
+            gpa,
+            &(campfire_stones ++ brazier_stones ++ brazier_bowl),
+        );
         defer height_map.deinit(gpa);
         try renderer.setSceneryHeightMap(&height_map);
     }
@@ -724,8 +790,10 @@ pub fn main(init: std.process.Init) !void {
 
     std.log.info(
         "Controls: ESDF move hero (ARPG) / pan (Orbit), 1-5 room jump, Scroll zoom, " ++
-            "C ARPG/Orbit, R reset, N night/moon/sun, K hero light, L flames, H flame shadows, " ++
-            "Q firefly count, G GI, X specular GI, Y GI multi-bounce, V debug view, " ++
+            "C ARPG/Orbit, R reset, N night/moon/sun, K hero light, O its brightness, " ++
+            "L flames, H flame shadows, P fire size, " ++
+            "Q firefly count, J firefly shadows, G GI, X specular GI, Y GI multi-bounce, " ++
+            "V debug view, " ++
             "U render scale, T AgX look, B bloom, [/] exposure EV, M GPU pass timings, " ++
             "Tab HUD, Space pause, Alt+Enter fullscreen, Esc quit",
         .{},
@@ -745,7 +813,10 @@ pub fn main(init: std.process.Init) !void {
     var character_light_enabled = true;
     var torches_enabled = true;
     var torch_shadows_enabled = true;
+    var firefly_shadows_enabled = true;
     var firefly_step_index: u32 = 0;
+    var character_light_step_index: u32 = 0;
+    var fire_radius_step_index: u32 = 0;
     var gi_enabled = true;
     var gi_specular_enabled = true;
     var gi_multi_bounce_enabled = (GI3D{}).multi_bounce_enabled;
@@ -804,8 +875,17 @@ pub fn main(init: std.process.Init) !void {
         if (action.toggle_character_light) character_light_enabled = !character_light_enabled;
         if (action.toggle_torches) torches_enabled = !torches_enabled;
         if (action.toggle_torch_shadows) torch_shadows_enabled = !torch_shadows_enabled;
+        if (action.toggle_firefly_shadows) firefly_shadows_enabled = !firefly_shadows_enabled;
         if (action.cycle_firefly_count) {
             firefly_step_index = (firefly_step_index + 1) % @as(u32, firefly_count_steps.len);
+        }
+        if (action.cycle_character_light_intensity) {
+            character_light_step_index = (character_light_step_index + 1) %
+                @as(u32, character_light_intensity_steps.len);
+        }
+        if (action.cycle_fire_radius) {
+            fire_radius_step_index = (fire_radius_step_index + 1) %
+                @as(u32, fire_radius_meters_steps.len);
         }
         if (action.cycle_debug_view) debug_view = debug_view.next();
         if (action.toggle_camera_mode) scene_camera.toggleMode();
@@ -923,7 +1003,7 @@ pub fn main(init: std.process.Init) !void {
                 },
             },
             .render_scale = render_scale,
-            // The four flames nearest the hero cast shadows.
+            // The lights nearest the hero cast shadows, of characters too.
             .point_light_focus = character_position,
         };
 
@@ -957,6 +1037,10 @@ pub fn main(init: std.process.Init) !void {
         }
 
         const active_firefly_count = firefly_count_steps[@as(usize, firefly_step_index)];
+        const character_light_intensity =
+            character_light_intensity_steps[@as(usize, character_light_step_index)];
+        const fire_radius_meters =
+            fire_radius_meters_steps[@as(usize, fire_radius_step_index)];
         const to_camera_ground = scene_camera.groundForwardAxis().scale(-1.0);
         // Under an open sky the moon or the sun takes over from the hero's own light.
         const character_light_fade: f32 = if (!character_light_enabled)
@@ -980,9 +1064,12 @@ pub fn main(init: std.process.Init) !void {
             character_yaw_radians,
             to_camera_ground,
             elapsed_seconds,
+            character_light_intensity * character_light_fade,
             character_light_fade,
+            fire_radius_meters,
             torches_enabled,
             torch_shadows_enabled,
+            firefly_shadows_enabled,
         );
 
         if (hud_visible) {
@@ -994,9 +1081,12 @@ pub fn main(init: std.process.Init) !void {
                 debug_view,
                 sky,
                 character_light_enabled,
+                character_light_intensity,
                 torches_enabled,
                 torch_shadows_enabled,
+                fire_radius_meters,
                 active_firefly_count,
+                firefly_shadows_enabled,
                 gi_enabled,
                 gi_specular_enabled,
                 gi_multi_bounce_enabled,
@@ -1101,13 +1191,18 @@ fn recordPointLightScene(
     character_yaw_radians: f32,
     to_camera_ground: Vec3,
     elapsed_seconds: f32,
+    character_light_intensity: f32,
     character_light_fade: f32,
+    fire_radius_meters: f32,
     torches_enabled: bool,
     torch_shadows_enabled: bool,
+    firefly_shadows_enabled: bool,
 ) void {
     assert(firefly_count <= firefly_count_max);
     assert(character_light_fade >= 0.0);
     assert(character_light_fade <= 1.0);
+    assert(character_light_intensity >= 0.0);
+    assert(fire_radius_meters > 0.0);
 
     dungeon.recordDungeonArchitecture(command_buffer, assets, false);
 
@@ -1147,7 +1242,7 @@ fn recordPointLightScene(
     command_buffer.pushCharacterLight(.{
         .position = Vec3.init(character_position.x, 2.10, character_position.z),
         .color = Vec3.init(1.0, 0.92, 0.80),
-        .intensity = 1.5 * character_light_fade,
+        .intensity = character_light_intensity,
         .radius = 11.0,
         .character_shadows = .{
             .origin = light_origin,
@@ -1160,12 +1255,21 @@ fn recordPointLightScene(
         assets,
         people,
         elapsed_seconds,
+        fire_radius_meters,
         torches_enabled,
         torch_shadows_enabled,
     );
 
-    // Wall-mounted glowing torch cubes; the 4 nearest visible flames to the player win the
-    // shadow-caster budget while farther visible ones downgrade cleanly to unshadowed.
+    recordBrazier(
+        command_buffer,
+        assets,
+        elapsed_seconds,
+        fire_radius_meters,
+        torches_enabled,
+        torch_shadows_enabled,
+    );
+
+    // Wall-mounted glowing torch cubes.
     if (torches_enabled) {
         const sconce_material = command_buffer.pushMaterial(.{
             .base_color = .{ 0.16, 0.16, 0.18, 1.0 },
@@ -1221,7 +1325,7 @@ fn recordPointLightScene(
         }
     }
 
-    // Floating unshadowed fireflies, everywhere but in the campfire room.
+    // Floating fireflies, everywhere but in the campfire room.
     for (fireflies[0..@as(usize, firefly_count)]) |firefly| {
         const phase_x = elapsed_seconds * firefly.drift_frequency.x + firefly.phase;
         const phase_y = elapsed_seconds * firefly.drift_frequency.y + firefly.phase * 1.7;
@@ -1258,6 +1362,9 @@ fn recordPointLightScene(
             .intensity = firefly.base_intensity * pulse,
             .radius = firefly.radius,
             .mode = .fill_with_highlight,
+            .cast_shadows = firefly_shadows_enabled,
+            .source_radius_meters = 0.15,
+            .character_shadow_distance_meters = 3.5,
             .room = firefly.room.bounds(),
             .priority = 10,
         });
@@ -1270,6 +1377,7 @@ fn recordCampfire(
     assets: DungeonAssets,
     people: *const PeopleFrame,
     elapsed_seconds: f32,
+    radius_meters: f32,
     is_burning: bool,
     casts_shadows: bool,
 ) void {
@@ -1313,10 +1421,107 @@ fn recordCampfire(
     }
     if (!is_burning) return;
 
+    const flicker = fireFlicker(elapsed_seconds, 0.0);
+    recordFlames(
+        command_buffer,
+        assets,
+        campfire_position.add(Vec3.init(0.0, 0.10, 0.0)),
+        flicker,
+        elapsed_seconds,
+    );
+
+    command_buffer.pushPointLight(.{
+        .position = campfire_position.add(Vec3.init(0.0, 0.80, 0.0)),
+        .color = campfire_color,
+        .intensity = 22.0 * flicker,
+        .radius = 10.0,
+        .cast_shadows = casts_shadows,
+        .source_radius_meters = radius_meters,
+        .character_shadow_distance_meters = 3.5,
+        .room = Room.south.bounds(),
+        .priority = 160,
+    });
+}
+
+/// Brazier on a pedestal. Its fire burns above the bowl, so the bowl throws a round shadow on the
+/// floor around it.
+fn recordBrazier(
+    command_buffer: *CommandBuffer3D,
+    assets: DungeonAssets,
+    elapsed_seconds: f32,
+    radius_meters: f32,
+    is_burning: bool,
+    casts_shadows: bool,
+) void {
+    assert(radius_meters > 0.0);
+
+    const stone_material = command_buffer.pushMaterial(.{
+        .base_color = .{ 0.26, 0.23, 0.20, 1.0 },
+        .roughness = 0.85,
+        .metallic = 0.0,
+    });
+    for (brazier_stones) |stone| command_buffer.pushMesh(assets.cube, stone, stone_material);
+
+    const bowl_material = command_buffer.pushMaterial(.{
+        .base_color = .{ 0.20, 0.09, 0.045, 1.0 },
+        .roughness = 0.7,
+        .metallic = 0.0,
+    });
+    for (brazier_bowl) |box| command_buffer.pushMesh(assets.cube, box, bowl_material);
+
+    // Left out of the height map as well, or they would cut notches into the bowl's round shadow.
+    const stud_material = command_buffer.pushMaterial(.{
+        .base_color = .{ 0.62, 0.40, 0.20, 1.0 },
+        .roughness = 0.5,
+        .metallic = 0.6,
+        .cast_shadows = false,
+    });
+    for (brazier_studs) |stud| command_buffer.pushMesh(assets.cube, stud, stud_material);
+    if (!is_burning) return;
+
+    const flicker = fireFlicker(elapsed_seconds, 2.0);
+    recordFlames(
+        command_buffer,
+        assets,
+        brazier_position.add(Vec3.init(0.0, brazier_bowl_top_meters, 0.0)),
+        flicker,
+        elapsed_seconds,
+    );
+    command_buffer.pushPointLight(.{
+        // The lower the fire, the wider the bowl's shadow. Here it is about three times as wide as
+        // the bowl.
+        .position = brazier_position.add(Vec3.init(0.0, brazier_bowl_top_meters + 0.45, 0.0)),
+        .color = campfire_color,
+        .intensity = 11.0 * flicker,
+        .radius = 9.0,
+        .cast_shadows = casts_shadows,
+        .source_radius_meters = radius_meters,
+        .character_shadow_distance_meters = 3.5,
+        .room = Room.west.bounds(),
+        .priority = 160,
+    });
+}
+
+/// Brightness of a fire around 1. Fires with different phases do not flicker in step.
+fn fireFlicker(elapsed_seconds: f32, phase: f32) f32 {
     const flicker = 1.0 +
-        0.07 * @sin(elapsed_seconds * 6.1) +
-        0.05 * @sin(elapsed_seconds * 11.3 + 1.7);
-    // The point light below does the lighting. The flames must not light the room a second time.
+        0.07 * @sin(elapsed_seconds * 6.1 + phase) +
+        0.05 * @sin(elapsed_seconds * 11.3 + 1.7 + phase);
+    assert(flicker > 0.0);
+    return flicker;
+}
+
+/// Swaying flames that stand on `base_position`.
+fn recordFlames(
+    command_buffer: *CommandBuffer3D,
+    assets: DungeonAssets,
+    base_position: Vec3,
+    flicker: f32,
+    elapsed_seconds: f32,
+) void {
+    assert(flicker > 0.0);
+
+    // The fire's point light does the lighting. The flames must not light the room a second time.
     const flame_material = command_buffer.pushMaterial(.{
         .base_color = .{ 0.10, 0.05, 0.02, 1.0 },
         .emissive_factor = .{ 1.9 * flicker, 0.62 * flicker, 0.10 * flicker },
@@ -1334,9 +1539,9 @@ fn recordCampfire(
         command_buffer.pushMesh(
             assets.cube,
             Transform.init(
-                campfire_position.add(Vec3.init(
+                base_position.add(Vec3.init(
                     distance * @cos(angle),
-                    0.10 + height * 0.5,
+                    height * 0.5,
                     distance * @sin(angle),
                 )),
                 Quaternion.rotateY(angle + elapsed_seconds * 0.7),
@@ -1345,18 +1550,6 @@ fn recordCampfire(
             flame_material,
         );
     }
-
-    command_buffer.pushPointLight(.{
-        .position = campfire_position.add(Vec3.init(0.0, 0.80, 0.0)),
-        .color = campfire_color,
-        .intensity = 22.0 * flicker,
-        .radius = 10.0,
-        .cast_shadows = casts_shadows,
-        .source_radius_meters = 0.45,
-        .character_shadow_distance_meters = 3.5,
-        .room = Room.south.bounds(),
-        .priority = 160,
-    });
 }
 
 fn recordHudOverlay(
@@ -1367,9 +1560,12 @@ fn recordHudOverlay(
     debug_view: DebugView,
     sky: Sky,
     character_light_enabled: bool,
+    character_light_intensity: f32,
     torches_enabled: bool,
     torch_shadows_enabled: bool,
+    fire_radius_meters: f32,
     firefly_count: u32,
+    firefly_shadows_enabled: bool,
     gi_enabled: bool,
     gi_specular_enabled: bool,
     gi_multi_bounce_enabled: bool,
@@ -1415,8 +1611,10 @@ fn recordHudOverlay(
         &text_buffer,
         "{s}\n" ++
             "Cam[C]: {s} | View[V]: {s} | Rooms[1-5] | Move[ESDF] | HUD[Tab]\n" ++
-            "Sky[N]: {s} | HeroLight[K]: {s} | Flames[L]: {s} | FlameShd[H]: {s}\n" ++
-            "Fireflies[Q]: {d} | Active Lights: {d} (shd:{d} dng:{d} drop:{d})\n" ++
+            "Sky[N]: {s} | HeroLight[K]: {s} | Bright[O]: {d:.1} | Flames[L]: {s} | " ++
+            "FlameShd[H]: {s} | FireSize[P]: {d:.2}m\n" ++
+            "Fireflies[Q]: {d} | FlyShd[J]: {s} | " ++
+            "Active Lights: {d} (shd:{d} dng:{d} drop:{d})\n" ++
             "GI[G]: {s} | Spec[X]: {s} | Bounce[Y]: {s} | Scale[U]: {s} ({d}x{d})\n" ++
             "Look[T]: {s} | Bloom[B]: {s} | EV[[/]]: {s}{d:.2} | Anim[Spc]: {s}",
         .{
@@ -1425,9 +1623,12 @@ fn recordHudOverlay(
             debug_view.label(),
             @tagName(sky),
             if (character_light_enabled) "on" else "off",
+            character_light_intensity,
             if (torches_enabled) "on" else "off",
             if (torch_shadows_enabled) "on" else "off",
+            fire_radius_meters,
             firefly_count,
+            if (firefly_shadows_enabled) "on" else "off",
             stats_3d.point_light_count,
             stats_3d.shadowed_point_light_count,
             stats_3d.downgraded_point_light_count,

@@ -1,13 +1,14 @@
-//! Characters seen from straight above, drawn again every frame: how high they reach over every
-//! spot around the flames that somebody stands close to. Those lights send their shadow rays
-//! through it, next to the baked `HeightMap` of the scenery.
+//! Characters seen from straight above and straight below, drawn again every frame: how high they
+//! reach over every spot around the flames that somebody stands close to, and how low. Those lights
+//! send their shadow rays through it, next to the baked `HeightMap` of the scenery.
 //!
 //! The depth image comes from the vertex-only shadow pipeline. A compute pass then stores the
 //! tallest point of every 8x8 block, so rays skip empty ground a block at a time.
 //!
-//! Like any height map, it treats everything below a character's highest point as solid: arms held
-//! out cast a curtain, and the gap between a fox's legs is closed. That is fine for a flame; the
-//! light the player carries has a `PlayerShadowMap` instead.
+//! Everything between a character's lowest and highest point over a spot counts as solid. Light
+//! passes under the belly of a fox and under arms held out, but not between a hand and the foot
+//! below it. That is fine for a flame; the light the player carries has a `PlayerShadowMap`
+//! instead.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -24,6 +25,9 @@ const Self = @This();
 
 /// Depth 0 at the top of the map and 1 at its bottom, where nothing stands.
 depth_image: GPUImage,
+/// The same from below, mirrored in X: depth 0 at the bottom of the map and 1 at its top, where
+/// nobody is in the way.
+underside_image: GPUImage,
 /// The smallest depth, which is the tallest point, of every block.
 block_image: GPUImage,
 
@@ -114,6 +118,17 @@ pub const Placement = struct {
         } };
         return projection.mul(view);
     }
+
+    /// Looks straight up at the same space. That mirrors X, which also keeps the faces that point
+    /// down from being culled.
+    pub fn undersideViewProjection(self: Placement) Mat4 {
+        var result = self.viewProjection();
+        for (&result.columns) |*column| {
+            column[0] = -column[0];
+            column[2] = column[3] - column[2];
+        }
+        return result;
+    }
 };
 
 fn snapDown(value: f32, step: f32) f32 {
@@ -133,6 +148,16 @@ pub fn init(device: *const Device) GPUImage.InitError!Self {
     });
     errdefer depth_image.deinit(device);
 
+    var underside_image = try GPUImage.init(device, .{
+        .width = extent_texels,
+        .height = extent_texels,
+        .mip_levels = 1,
+        .format = ShadowMap.depth_format,
+        .usage = .{ .depth_stencil_attachment = true, .sampled = true },
+        .aspect_mask = .{ .depth = true },
+    });
+    errdefer underside_image.deinit(device);
+
     const block_image = try GPUImage.init(device, .{
         .width = block_extent,
         .height = block_extent,
@@ -142,13 +167,18 @@ pub fn init(device: *const Device) GPUImage.InitError!Self {
         .aspect_mask = .{ .color = true },
     });
     depth_image.logSummary("3D character map");
-    return .{ .depth_image = depth_image, .block_image = block_image };
+    return .{
+        .depth_image = depth_image,
+        .underside_image = underside_image,
+        .block_image = block_image,
+    };
 }
 
 pub fn deinit(self: *Self, device: *const Device) void {
     assert(self.depth_image.image != .null);
     assert(self.block_image.image != .null);
     self.block_image.deinit(device);
+    self.underside_image.deinit(device);
     self.depth_image.deinit(device);
     self.* = undefined;
 }
@@ -179,6 +209,14 @@ test "Placement maps the world to the same texels and depths as its matrix" {
         try std.testing.expectApproxEqAbs(texel_x, projected[0], 2e-3);
         try std.testing.expectApproxEqAbs(texel_z, projected[1], 2e-3);
         try std.testing.expectApproxEqAbs(depth, projected[2], 1e-5);
+
+        const underside = placement.undersideViewProjection()
+            .mulVec4(.{ point.x, point.y, point.z, 1.0 });
+        const extent: f32 = @floatFromInt(extent_texels);
+        const mirrored_x = extent - (underside[0] * 0.5 + 0.5) * extent;
+        try std.testing.expectApproxEqAbs(texel_x, mirrored_x, 2e-3);
+        try std.testing.expectApproxEqAbs(texel_z, (underside[1] * 0.5 + 0.5) * extent, 2e-3);
+        try std.testing.expectApproxEqAbs(1.0 - depth, underside[2], 1e-5);
     }
 }
 

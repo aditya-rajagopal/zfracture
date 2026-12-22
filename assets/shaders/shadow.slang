@@ -1,4 +1,4 @@
-// Vertex-only depth pass for the directional shadow map and the top-down character map.
+// Vertex-only depth pass for the directional shadow map and the maps of characters.
 
 struct Transform {
     float3 position;

@@ -671,10 +671,13 @@ pub const PointLight3D = struct {
     /// Culling and smooth-falloff outer radius in meters; must be finite and `> 0.0`.
     radius: f32,
     mode: Mode = .physical,
-    /// Requests one of the shadow slots. Scenery blocks the light through the height map given to
-    /// `setSceneryHeightMap`, and characters (skinned meshes) through a map of them drawn every
-    /// frame, on screen or not; other moving meshes do not. Lights that lose their slot still
-    /// render, unshadowed, and leak through walls unless `room` stops them.
+    /// Scenery blocks the light through the height map given to `setSceneryHeightMap`, and
+    /// characters (skinned meshes) through a map of them drawn every frame, on screen or not; other
+    /// moving meshes do not.
+    ///
+    /// Any number of lights can cast shadows, because every pixel only computes those of the two
+    /// that would be brightest there. The others still light it, unshadowed, and leak through walls
+    /// unless `room` stops them.
     cast_shadows: bool = false,
     /// Radius of the glowing part in meters. Shadows blur over this width, more so the farther
     /// they fall from whatever casts them. `0.0` casts sharp shadows.
@@ -684,11 +687,11 @@ pub const PointLight3D = struct {
     /// sparkle on very smooth ones.
     highlight_radius_meters: f32 = 0.16,
     /// How far from the light characters still cast shadows, fading out toward that distance.
-    /// Scenery blocks the light at any distance, so walls never leak. `null` means `radius`, and
-    /// `0.0` turns character shadows off.
+    /// Scenery blocks the light at any distance. `null` means `radius`, and `0.0` turns character
+    /// shadows off.
     character_shadow_distance_meters: ?f32 = null,
-    /// Room the light belongs to: keeps it from leaking through walls while no scenery blocks it,
-    /// because it has no shadow slot or there is no height map. `null` never clips.
+    /// Room the light belongs to: keeps it from leaking through walls wherever it casts no shadows,
+    /// or while there is no height map. `null` never clips.
     room: ?RoomBounds = null,
     /// Overrides distance when lights compete for a budget: higher tiers always beat lower ones,
     /// and within a tier the light closest to `Environment3D.point_light_focus` wins.
@@ -721,6 +724,10 @@ pub const PointLight3D = struct {
 };
 
 /// The light radius the player carries, so the area around them stays readable in the dark.
+///
+/// It has the lowest priority of all lights: where point lights shine it only tops them up to its
+/// own brightness, so fires keep their color next to the player. Sunlight, moonlight and bounced
+/// light do not hold it back.
 ///
 /// Unlike a `PointLight3D` it falls off slowly near its center. It lights metal too, and smooth
 /// ground such as marble shows a broad sheen between the player and the camera; rough ground such
@@ -1354,10 +1361,10 @@ pub const Scene3DConfig = struct {
     /// Maximum visible unshadowed point lights rendered per frame (at most 256). Excess lights are
     /// ranked by `priority`, then distance to `Environment3D.point_light_focus`; the last drop.
     unshadowed_point_light_capacity: u32 = 128,
-    /// Maximum visible shadowed point lights rendered per frame (at most 4), not counting the
-    /// character light.
-    /// The lights closest to `Environment3D.point_light_focus` win; the rest render unshadowed.
-    shadowed_point_light_capacity: u32 = 4,
+    /// Maximum visible point lights that cast shadows per frame (at most 96), not counting the
+    /// character light. The lights closest to `Environment3D.point_light_focus` win; the rest
+    /// render unshadowed. More lights hardly cost more: see `PointLight3D.cast_shadows`.
+    shadowed_point_light_capacity: u32 = 96,
 };
 
 pub const DrawCommand3D = union(enum) {
