@@ -841,12 +841,13 @@ pub fn main(init: std.process.Init) !void {
             report.dropped_skinned_instance_count > 0 or
             report.dropped_material_count > 0 or
             report.dropped_layered_material_count > 0 or
+            report.dropped_ground_contact_count > 0 or
             report.dropped_skin_pose_count > 0)
         {
             std.log.warn(
                 "Frame capacity exceeded (quads={d}, text_bytes={d}, instances={d}, " ++
                     "skinned_instances={d}, materials={d}, layered_materials={d}, " ++
-                    "skin_poses={d})",
+                    "ground_contacts={d}, skin_poses={d})",
                 .{
                     report.dropped_quad_count,
                     report.dropped_text_byte_count,
@@ -854,6 +855,7 @@ pub fn main(init: std.process.Init) !void {
                     report.dropped_skinned_instance_count,
                     report.dropped_material_count,
                     report.dropped_layered_material_count,
+                    report.dropped_ground_contact_count,
                     report.dropped_skin_pose_count,
                 },
             );
@@ -919,7 +921,8 @@ fn recordDungeonScene(
     assert(std.math.isFinite(elapsed_seconds));
     assert(elapsed_seconds >= 0.0);
 
-    dungeon.recordDungeonArchitecture(command_buffer, assets.dungeon, true);
+    const garden_ground =
+        dungeon.recordDungeonArchitecture(command_buffer, assets.dungeon, true);
 
     // --- 4. Per-room colored HDR emissive beacons (ready for Phase 9C-2 Radiance Cascades) ---
     const emitters = [_]EmitterSpec{
@@ -1102,6 +1105,21 @@ fn recordDungeonScene(
     );
     command_buffer.pushModel(assets.avocado, avocado_transform);
     command_buffer.pushModel(assets.water_bottle, water_bottle_transform);
+    // Someone lost another one in the garden, where it sank halfway into the mud.
+    const lost_bottle_transform = Transform.init(
+        Vec3.init(3.4, dungeon.garden_floor_height_meters, 10.6),
+        Quaternion.rotateY(0.6).mul(Quaternion.rotateZ(1.45)),
+        Vec3.splat(1.0),
+    );
+    const lost_bottle_contact = command_buffer.pushGroundContact(.{
+        .ground = garden_ground,
+        .floor_position = Vec3.init(0.0, dungeon.garden_floor_height_meters, 0.0),
+    });
+    command_buffer.pushModelGrounded(
+        assets.water_bottle,
+        lost_bottle_transform,
+        lost_bottle_contact,
+    );
 
     // --- 6. Skinned showcase (courtyard Fox + idle character + South Fox Garden) ---
     const fox_transform = Transform.init(

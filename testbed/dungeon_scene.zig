@@ -5,6 +5,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const fr = @import("fracture");
+const garden_props = @import("garden_props.zig");
 const Vec3 = fr.math.Vec3;
 const Quaternion = fr.math.Quaternion;
 const Transform = fr.math.Transform;
@@ -48,6 +49,7 @@ pub const DungeonAssets = struct {
     stones: PBRTextureSet,
     moss: PBRTextureSet,
     garden_mask: Renderer.LayerMask,
+    garden_props: garden_props.GardenProps,
     marble: PBRTextureSet,
     metal: PBRTextureSet,
     font: fr.TexturePremultipliedSRGB,
@@ -169,6 +171,8 @@ const garden_ground_transform = Transform.init(
     Quaternion.identity,
     Vec3.init(garden_ground_size_meters, 0.4, garden_ground_size_meters),
 );
+pub const garden_floor_height_meters: f32 =
+    garden_ground_transform.position.y + garden_ground_transform.scale.y * 0.5;
 const west_floor_transform = floorTransform(-12.0, 0.0, 10.0, 12.0);
 const east_floor_transform = floorTransform(12.0, 0.0, 10.0, 12.0);
 const shrine_dais_transform = Transform.init(
@@ -419,6 +423,7 @@ pub fn loadDungeonAssets(
         "assets/textures/pbr/moss_normal.png",
     );
     const garden_mask = try generateGardenMask(renderer, &png_scratch_arena);
+    const props = try garden_props.load(io, gpa, renderer, &png_scratch_arena);
     const marble = loadPBRTextureSet(
         io,
         gpa,
@@ -540,6 +545,7 @@ pub fn loadDungeonAssets(
         .stones = stones,
         .moss = moss,
         .garden_mask = garden_mask,
+        .garden_props = props,
         .marble = marble,
         .metal = metal,
         .font = font,
@@ -549,7 +555,11 @@ pub fn loadDungeonAssets(
 /// Height map of everything `recordDungeonArchitecture` draws without the courtyard pedestals,
 /// plus `props`, which are transforms of unit cubes. The roof stays out: everything under it
 /// would count as solid, and it is above every light anyway. Takes a few milliseconds.
-pub fn bakeSceneryHeightMap(gpa: std.mem.Allocator, props: []const Transform) !HeightMap {
+pub fn bakeSceneryHeightMap(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    props: []const Transform,
+) !HeightMap {
     // The outer walls reach about half a meter past the room bounds.
     var height_map = try HeightMap.init(
         gpa,
@@ -569,6 +579,7 @@ pub fn bakeSceneryHeightMap(gpa: std.mem.Allocator, props: []const Transform) !H
     bakeBoxes(&height_map, &single_boxes);
     bakeBoxes(&height_map, &receiver_column_transforms);
     bakeBoxes(&height_map, props);
+    try garden_props.bakeHeights(io, gpa, &height_map);
     for (brick_dungeon_walls ++ metallic_accent_walls) |wall| {
         bakeBoxes(&height_map, &.{wall.transform()});
     }
@@ -662,12 +673,13 @@ fn pushGardenGround(
 }
 
 /// Records the five-room dungeon architecture (floors, brick/metal walls, pilasters, pillars,
-/// marble dais, bronze receiver columns, and optional courtyard GLB pedestals).
+/// marble dais, bronze receiver columns, and optional courtyard GLB pedestals) and the garden.
+/// Returns what the garden's ground is drawn with, for objects that stand on it.
 pub fn recordDungeonArchitecture(
     command_buffer: *CommandBuffer3D,
     assets: DungeonAssets,
     include_courtyard_pedestals: bool,
-) void {
+) Renderer.LayeredMaterialHandle {
     // --- 1. Tiled room floors (top surface sits cleanly at y = 0.0) ---
     const courtyard_floor_material = command_buffer.pushMaterial(.{
         .base_color = .{ 0.92, 0.92, 0.94, 1.0 },
@@ -700,11 +712,13 @@ pub fn recordDungeonArchitecture(
         shrine_floor_material,
     );
 
+    const garden_ground = pushGardenGround(command_buffer, assets);
     command_buffer.pushMeshLayered(
         assets.garden_ground,
         garden_ground_transform,
-        pushGardenGround(command_buffer, assets),
+        garden_ground,
     );
+    garden_props.record(command_buffer, assets.garden_props, garden_ground, assets.stones);
 
     const west_floor_material = command_buffer.pushMaterial(.{
         .base_color = .{ 0.36, 0.41, 0.50, 1.0 },
@@ -862,6 +876,7 @@ pub fn recordDungeonArchitecture(
         receiver_column_transforms[1],
         receiver_material,
     );
+    return garden_ground;
 }
 
 /// Records the roof. While `is_visible` is false only its shadow remains, so a camera above it sees

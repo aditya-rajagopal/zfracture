@@ -757,6 +757,7 @@ pub fn main(init: std.process.Init) !void {
     {
         // A shipped level would load this from a file its build step baked.
         var height_map = try dungeon.bakeSceneryHeightMap(
+            io,
             gpa,
             &(campfire_stones ++ brazier_stones ++ brazier_bowl),
         );
@@ -1220,7 +1221,7 @@ fn recordPointLightScene(
     assert(character_light_intensity >= 0.0);
     assert(fire_radius_meters > 0.0);
 
-    dungeon.recordDungeonArchitecture(command_buffer, assets, false);
+    _ = dungeon.recordDungeonArchitecture(command_buffer, assets, false);
 
     // Where the hero's own light is off, a small fill light on the camera's side keeps their torso
     // and legs readable. Next to that light it would only wash out their shadow.

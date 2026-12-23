@@ -8,7 +8,9 @@ struct Transform {
 
 struct GPUInstance {
     Transform transform;
-    uint material_index; // Counts into `layered_materials` for `fragmentMainLayered`.
+    // Counts into `layered_materials` for `fragmentMainLayered`. For `fragmentMainGrounded`, the
+    // upper half counts into `ground_contacts`.
+    uint material_index;
 };
 
 struct GPUSkinnedInstance {
@@ -31,6 +33,7 @@ struct GPUMaterial {
     uint flags; // `material_flag_*` bits.
     float brightness_variation; // Largest share by which noise changes the base color.
     float brightness_patches_per_repeat;
+    float height_meters; // Only for `fragmentMainGrounded`; layers have their own.
 };
 
 static const uint material_flag_cast_shadows = 1u;
@@ -56,6 +59,16 @@ struct GPULayeredMaterial {
 };
 
 static const uint material_layer_none = 0xFFFFFFFFu;
+
+struct GPUGroundContact {
+    uint layered_material_index;
+    // The floor is where `dot(floor_normal, position) == floor_offset_meters`.
+    float3 floor_normal;
+    float floor_offset_meters;
+    float ground_height_meters_max; // Of the ground's bumps above the floor.
+    float fade_meters;
+    float surface_wetness;
+};
 
 // Added to the stored roughness of characters. Point lights read it back so that nobody is shadowed
 // by their own column in the character map.
@@ -119,6 +132,9 @@ StructuredBuffer<column_major float4x4> joint_matrices;
 
 [[vk::binding(10, 0)]]
 StructuredBuffer<GPULayeredMaterial> layered_materials;
+
+[[vk::binding(11, 0)]]
+StructuredBuffer<GPUGroundContact> ground_contacts;
 
 [[vk::binding(0, 1)]]
 Texture2D<float4> bindless_textures[];
@@ -513,6 +529,7 @@ struct Surface {
     float metallic;
     float occlusion;
     float3 emissive;
+    float height_meters; // Above the lowest point of the height map.
 };
 
 // Hashes two integers to two evenly spread values in [0, 1) (Jarzynski & Olano 2020, `pcg2d`).
@@ -661,12 +678,16 @@ float3 perturbNormal(
         : geometric_normal;
 }
 
-Surface evaluateMaterial(GPUMaterial material, VertexOutput input, float3 geometric_normal) {
+Surface evaluateMaterial(
+    GPUMaterial material,
+    VertexOutput input,
+    float3 geometric_normal
+) {
     // glTF 2.0 metallic-roughness + packed ORM: base_color and emissive are hardware sRGB-decoded;
     // ORM is linear UNORM with R = ambient occlusion, G = roughness, B = metallic.
     float3 map_sample;
     float3 base_color_sample;
-    float3 orm_sample;
+    float4 orm_sample;
     float3 emissive_sample;
     // `material_index` is constant across a triangle, so all pixels of a quad take the same side
     // and texture derivatives stay well-defined.
@@ -674,7 +695,7 @@ Surface evaluateMaterial(GPUMaterial material, VertexOutput input, float3 geomet
         float2 uv_dx = ddx(input.uv);
         float2 uv_dy = ddy(input.uv);
         TileSamples tiles = findTileSamples(input.uv, true);
-        orm_sample = sampleTilesByHeight(material.orm_texture_index, tiles, uv_dx, uv_dy).rgb;
+        orm_sample = sampleTilesByHeight(material.orm_texture_index, tiles, uv_dx, uv_dy);
         map_sample = sampleTiles(material.normal_texture_index, tiles, uv_dx, uv_dy).rgb;
         base_color_sample = sampleTiles(material.base_color_texture_index, tiles, uv_dx, uv_dy).rgb;
         emissive_sample = sampleTiles(material.emissive_texture_index, tiles, uv_dx, uv_dy).rgb;
@@ -687,7 +708,7 @@ Surface evaluateMaterial(GPUMaterial material, VertexOutput input, float3 geomet
         ].Sample(material_sampler, input.uv).rgb;
         orm_sample = bindless_textures[
             NonUniformResourceIndex(material.orm_texture_index)
-        ].Sample(material_sampler, input.uv).rgb;
+        ].Sample(material_sampler, input.uv);
         emissive_sample = bindless_textures[
             NonUniformResourceIndex(material.emissive_texture_index)
         ].Sample(material_sampler, input.uv).rgb;
@@ -721,6 +742,7 @@ Surface evaluateMaterial(GPUMaterial material, VertexOutput input, float3 geomet
     surface.metallic = saturate(material.metallic * orm_sample.b);
     surface.occlusion = lerp(1.0, orm_sample.r, material.occlusion_strength);
     surface.emissive = material.emissive_factor * emissive_sample;
+    surface.height_meters = orm_sample.a * material.height_meters;
     return surface;
 }
 
@@ -741,15 +763,37 @@ static const float wet_film_shine = 0.8;
 // Shows instead of the ground where the water is murky.
 static const float3 puddle_albedo = float3(0.028, 0.023, 0.017);
 
-// Lays the layers over each other by height, then lets water rise from the lowest spots.
-Surface evaluateLayeredMaterial(
+// `film` is how soaked the surface is by itself, and `damp` how much water the ground adds. The
+// normal is left to the caller.
+void wetSurface(inout Surface surface, float damp, float film) {
+    damp = max(damp, film);
+    if (damp > 0.0) {
+        // Water fills the pores of rough surfaces, which darkens them, and smooths them over.
+        // Metal and polished stone have no pores.
+        float porosity = saturate((surface.roughness - 0.3) / 0.5) * (1.0 - surface.metallic);
+        surface.albedo *= lerp(1.0, 0.45, porosity * damp);
+        surface.roughness = max(surface.roughness * lerp(1.0, 0.55, damp), 0.04);
+        surface.hidden_normal_variance *=
+            lerp(1.0, wet_film_normal_scale * wet_film_normal_scale, film);
+    }
+    surface.unfiltered_shine = wet_film_shine * film;
+}
+
+struct Ground {
+    Surface surface; // Its height includes the water that covers it.
+    float water_level_meters; // Above the lowest point of the ground, also where that is dry.
+    bool is_under_water;
+};
+
+// Lays the layers over each other by height, then lets water rise from the lowest spots. `position`
+// is world X and Z. Its derivatives come from the caller, which may be in a branch.
+Ground evaluateGround(
     GPULayeredMaterial layered,
-    float3 world_position,
+    float2 position,
+    float2 position_dx,
+    float2 position_dy,
     float3 geometric_normal
 ) {
-    float2 position = world_position.xz;
-    float2 position_dx = ddx(position);
-    float2 position_dy = ddy(position);
     // The clamp sampler lets the mask's edge continue outward. The mask needs no mips: from the
     // game's camera its texels are larger than pixels.
     float4 mask = bindless_textures[
@@ -832,11 +876,12 @@ Surface evaluateLayeredMaterial(
     // Comes before the other textures, because bumps below the water need no reading.
     float damp = 0.0;
     float depth_meters = -1.0;
+    float water_level_meters = -damp_height_meters;
     if (layered.water_depth_meters > 0.0 && mask.a > 0.0) {
-        float water_level_meters = lerp(-damp_height_meters, layered.water_depth_meters, mask.a);
+        water_level_meters = lerp(-damp_height_meters, layered.water_depth_meters, mask.a);
         damp = smoothstep(-damp_height_meters, 0.0, water_level_meters - relief_meters);
-        // Water runs off slopes, and leaves them damp.
-        float level_ground = smoothstep(0.90, 0.98, geometric_normal.y);
+        // Water runs off slopes, and leaves them damp: from 6 degrees on, and all of it at 11.
+        float level_ground = smoothstep(0.98, 0.995, geometric_normal.y);
         depth_meters = lerp(-damp_height_meters, water_level_meters, level_ground) - relief_meters;
     }
     bool is_under_water = depth_meters > 0.0;
@@ -892,20 +937,10 @@ Surface evaluateLayeredMaterial(
     surface.albedo *= lerp(1.0, layer_contact_brightness, contact);
     surface.occlusion *= lerp(1.0, layer_contact_occlusion, contact);
 
-    damp = max(damp, film);
-    if (damp > 0.0) {
-        // Water fills the pores of rough surfaces, which darkens them, and smooths them over.
-        // Metal and polished stone have no pores.
-        float porosity = saturate((surface.roughness - 0.3) / 0.5) * (1.0 - surface.metallic);
-        surface.albedo *= lerp(1.0, 0.45, porosity * damp);
-        surface.roughness = max(surface.roughness * lerp(1.0, 0.55, damp), 0.04);
-        tangent_normal.xy *= lerp(1.0, wet_film_normal_scale, film);
-        surface.hidden_normal_variance *=
-            lerp(1.0, wet_film_normal_scale * wet_film_normal_scale, film);
-    }
+    wetSurface(surface, damp, film);
+    tangent_normal.xy *= lerp(1.0, wet_film_normal_scale, film);
     // A pixel is either ground or water. One in between would be as flat as water but reflect as
     // broadly as rough ground, and draw a bright line along every shore.
-    surface.unfiltered_shine = wet_film_shine * film;
     if (is_under_water) {
         float murkiness = 1.0 - exp(-layered.water_murkiness_per_meter * depth_meters);
         surface.albedo = lerp(surface.albedo, puddle_albedo, murkiness);
@@ -923,6 +958,115 @@ Surface evaluateLayeredMaterial(
         ? tangent * rsqrt(tangent_length_sq)
         : float3(0.0, 0.0, 1.0);
     surface.normal = perturbNormal(geometric_normal, tangent, 1.0, tangent_normal);
+    surface.height_meters = relief_meters + max(depth_meters, 0.0);
+
+    Ground ground;
+    ground.surface = surface;
+    ground.water_level_meters = water_level_meters;
+    ground.is_under_water = is_under_water;
+    return ground;
+}
+
+// The material values are mixed, not the light they reflect, so that every light sees one surface.
+Surface mixSurfaces(Surface ground, Surface object, float object_share) {
+    Surface mixed;
+    float3 normal = lerp(ground.normal, object.normal, object_share);
+    float normal_length_sq = dot(normal, normal);
+    mixed.normal = normal_length_sq > 1e-6 ? normal * rsqrt(normal_length_sq) : ground.normal;
+    mixed.hidden_normal_variance =
+        lerp(ground.hidden_normal_variance, object.hidden_normal_variance, object_share);
+    mixed.unfiltered_shine = lerp(ground.unfiltered_shine, object.unfiltered_shine, object_share);
+    mixed.albedo = lerp(ground.albedo, object.albedo, object_share);
+    mixed.roughness = lerp(ground.roughness, object.roughness, object_share);
+    mixed.metallic = lerp(ground.metallic, object.metallic, object_share);
+    mixed.occlusion = lerp(ground.occlusion, object.occlusion, object_share);
+    mixed.emissive = lerp(ground.emissive, object.emissive, object_share);
+    mixed.height_meters = lerp(ground.height_meters, object.height_meters, object_share);
+    return mixed;
+}
+
+// Fades an object into the ground it stands on (Sannikov, ExileCon 2026, "height contact fade"):
+// where the ground's height map is higher than the object, the object's pixel shows the ground. The
+// mesh itself stays whole and keeps the depth test, so neither shadows nor GI see a difference.
+Surface evaluateGroundedMaterial(
+    GPUMaterial material,
+    GPUGroundContact contact,
+    VertexOutput input,
+    float3 geometric_normal
+) {
+    float floor_distance_meters =
+        dot(contact.floor_normal, input.world_position) - contact.floor_offset_meters;
+    // Ground shows where the view ray meets the floor, as on the floor next to the object. Straight
+    // below the pixel instead, one spot of ground would smear all the way up a steep side.
+    float3 view_dir = normalize(frame.camera_position - input.world_position);
+    float view_slope = max(dot(contact.floor_normal, view_dir), 0.2); // Limits very flat views.
+    float2 position =
+        input.world_position.xz - view_dir.xz * (floor_distance_meters / view_slope);
+    float2 position_dx = ddx(position);
+    float2 position_dy = ddy(position);
+    float3 world_dx = ddx(input.world_position);
+    float3 world_dy = ddy(input.world_position);
+
+    Surface object = evaluateMaterial(material, input, geometric_normal);
+    float film = contact.surface_wetness;
+    if (film > 0.0) {
+        object.normal = normalize(
+            lerp(geometric_normal, object.normal, lerp(1.0, wet_film_normal_scale, film))
+        );
+    }
+    // The mesh is the top of the object's bumps, and gaps go into it. On a steep side that is
+    // sideways, so they are hardly lower than the mesh there. If they were, ground and water would
+    // climb up the cracks and cut off bits of rock below them.
+    float gap_meters = material.height_meters - object.height_meters;
+    float upward = saturate(dot(geometric_normal, contact.floor_normal));
+    object.height_meters = floor_distance_meters - gap_meters * upward;
+
+    GPULayeredMaterial layered = layered_materials[contact.layered_material_index];
+    float pixel_size_meters = sqrt(max(dot(world_dx, world_dx), dot(world_dy, world_dy)));
+    // Never 0, which `smoothstep` cannot take.
+    float fade_meters = max(contact.fade_meters, max(0.4 * pixel_size_meters, 1e-4));
+    float water_reach_meters =
+        layered.water_depth_meters > 0.0 ? layered.water_depth_meters + damp_height_meters : 0.0;
+    float reach_meters = max(
+        contact.ground_height_meters_max + max(fade_meters, layer_contact_height_meters),
+        water_reach_meters
+    );
+    if (object.height_meters > reach_meters) {
+        wetSurface(object, 0.0, film);
+        return object;
+    }
+
+    // Seen from the floor's side: right where the mesh meets the floor, both show the same.
+    Ground ground =
+        evaluateGround(layered, position, position_dx, position_dy, contact.floor_normal);
+    float damp = layered.water_depth_meters > 0.0
+        ? smoothstep(-damp_height_meters, 0.0, ground.water_level_meters - object.height_meters)
+        : 0.0;
+    wetSurface(object, damp, film);
+
+    float rise_meters = object.height_meters - ground.surface.height_meters;
+    if (ground.is_under_water) {
+        // As on the ground itself, nothing is half water.
+        return rise_meters > 0.0 ? object : ground.surface;
+    }
+    // The fade starts at the ground's surface and lies above it. If it reached below, the object
+    // would show through at the floor, and its outline would come back.
+    Surface surface = mixSurfaces(
+        ground.surface,
+        object,
+        smoothstep(0.0, fade_meters, rise_meters)
+    );
+    // The same crease as between layers. On the ground's side it has to end before the floor does,
+    // because the floor next to the object knows nothing of it.
+    float crease_reach_meters = rise_meters > 0.0
+        ? layer_contact_height_meters
+        : min(layer_contact_height_meters, ground.surface.height_meters);
+    float crease = saturate(1.0 - abs(rise_meters) / max(crease_reach_meters, 1e-4));
+    // A dark line through the middle of a wide, soft fade would look like a crack.
+    float sharpness = saturate(layer_contact_height_meters / fade_meters);
+    crease *= sharpness * sharpness;
+    surface.albedo *= lerp(1.0, layer_contact_brightness, crease);
+    surface.occlusion *= lerp(1.0, layer_contact_occlusion, crease);
     return surface;
 }
 
@@ -1101,18 +1245,30 @@ FragmentOutput fragmentMain(VertexOutput input) {
     return shadeSurface(input, material, surface, geometric_normal, input.uv);
 }
 
+// For meshes that fade into the ground.
+[shader("fragment")]
+FragmentOutput fragmentMainGrounded(VertexOutput input) {
+    GPUMaterial material = materials[input.material_index & 0xFFFFu];
+    GPUGroundContact contact = ground_contacts[input.material_index >> 16u];
+    float3 geometric_normal = normalize(input.world_normal);
+    Surface surface = evaluateGroundedMaterial(material, contact, input, geometric_normal);
+    return shadeSurface(input, material, surface, geometric_normal, input.uv);
+}
+
 // For meshes drawn with a layered material.
 [shader("fragment")]
 FragmentOutput fragmentMainLayered(VertexOutput input) {
     GPULayeredMaterial layered = layered_materials[input.material_index];
     GPUMaterialLayer base = layered.layers[0];
     float3 geometric_normal = normalize(input.world_normal);
-    Surface surface = evaluateLayeredMaterial(layered, input.world_position, geometric_normal);
-    float2 base_uv = input.world_position.xz * base.repeats_per_meter;
+    float2 position = input.world_position.xz;
+    Ground ground =
+        evaluateGround(layered, position, ddx(position), ddy(position), geometric_normal);
+    float2 base_uv = position * base.repeats_per_meter;
     return shadeSurface(
         input,
         materials[base.material_index],
-        surface,
+        ground.surface,
         geometric_normal,
         base_uv
     );

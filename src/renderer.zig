@@ -642,6 +642,12 @@ pub const Material = struct {
     brightness_variation: f32 = 0.0,
     /// Size of the light and dark patches, in repeats of the texture.
     brightness_variation_repeats: f32 = 2.5,
+    /// Height between the lowest and the highest point of the bumps in the alpha of `orm_texture`.
+    /// The mesh is their highest point. Only `CommandBuffer3D.pushMeshGrounded` uses it, to let the
+    /// ground fill the gaps, such as those between the stones of a mound. Steep sides hardly change.
+    /// Layers have their own `MaterialLayer.height_meters`, because it grows with the size at which
+    /// a texture is laid.
+    height_meters: f32 = 0.0,
     /// When false, global illumination ignores the light this surface gives off, though the surface
     /// still blocks light. For small emitters with their own `PointLight3D`, whose exact light and
     /// highlight would otherwise be doubled by GI's approximate ones.
@@ -737,6 +743,53 @@ pub const LayeredMaterial = struct {
     /// Required by `layers` and `mask_alpha`.
     mask: ?LayerMask = null,
     mask_alpha: MaskAlpha = .unused,
+};
+
+/// Opaque handle to a per-frame contact pushed via `CommandBuffer3D.pushGroundContact`.
+pub const GroundContactHandle = enum(u64) {
+    /// Meets the ground in a hard line, like `CommandBuffer3D.pushMesh`.
+    none = 0,
+    _,
+
+    pub fn pack(slot_index: u32, frame_generation: u32) GroundContactHandle {
+        assert(slot_index > 0);
+        assert(frame_generation > 0);
+        const raw: u64 = (@as(u64, frame_generation) << 32) | @as(u64, slot_index);
+        const handle: GroundContactHandle = @fromBackingInt(raw);
+        assert(handle != .none);
+        return handle;
+    }
+
+    pub fn slotIndex(self: GroundContactHandle) u32 {
+        return @truncate(@backingInt(self));
+    }
+
+    pub fn frameGeneration(self: GroundContactHandle) u32 {
+        return @truncate(@backingInt(self) >> 32);
+    }
+};
+
+/// How objects such as boulders and rubble meet the ground they stand on. Mud, moss and stones that
+/// are higher than the object cover its base, so there is no straight line where the two cross.
+/// The object can stand on the ground, sink into it or lean, all through its own transform.
+/// Objects on one floor can share a contact. If they have bumps of their own, set
+/// `Material.height_meters`. Draw with `CommandBuffer3D.pushMeshGrounded`
+/// or `pushModelGrounded`.
+pub const GroundContact = struct {
+    /// What the floor is drawn with. A floor drawn with an ordinary material would not match.
+    ground: LayeredMaterialHandle,
+    /// Any point on the floor, which has to be flat below the object. The bumps of the ground rise
+    /// from there: the floor's mesh is their lowest point.
+    floor_position: Vec3 = Vec3.zero,
+    /// Unit vector away from the floor. On a ramp, the direction its top side faces. An object that
+    /// stands half on a ramp and half on flat ground only fades into one of them.
+    floor_normal: Vec3 = Vec3.unit_y,
+    /// The object takes over from the ground within this height. The default is as sharp as the
+    /// edges between layers, and 0 is as sharp as a pixel. At 0.1, a heap of dirt melts into the mud, but stones look
+    /// see-through.
+    fade_meters: f32 = 0.008,
+    /// As in `MaterialLayer`: 0 is dry and 1 is soaked. Just above a puddle, everything is damp.
+    surface_wetness: f32 = 0.0,
 };
 
 // @TODO(adi): Add flowing water. It needs its own material and its own mesh.
@@ -1403,6 +1456,7 @@ pub const FrameReport = struct {
     dropped_skinned_instance_count: u32 = 0,
     dropped_material_count: u32 = 0,
     dropped_layered_material_count: u32 = 0,
+    dropped_ground_contact_count: u32 = 0,
     dropped_skin_pose_count: u32 = 0,
     dropped_point_light_count: u32 = 0,
     shadow_rejected: ?ShadowRejection = null,
@@ -1450,12 +1504,17 @@ pub const Scene3DConfig = struct {
     skinned_model_primitive_capacity: u32 = 128,
     /// Maximum per-frame materials pushed via `CommandBuffer3D.pushMaterial` (including slot 0
     /// `.default`). Exceeding this limit panics in debug builds and falls back to `.default` in
-    /// release builds.
+    /// release builds. At most 65,536 together with `model_primitive_capacity`, because grounded
+    /// meshes store a material in 16 bits.
     material_capacity: u32 = 512,
     /// Maximum per-frame layered materials pushed via `CommandBuffer3D.pushLayeredMaterial`
     /// (including slot 0 `.default`). Exceeding this limit panics in debug builds and falls back to
     /// `.default` in release builds.
     layered_material_capacity: u32 = 32,
+    /// Maximum per-frame contacts pushed via `CommandBuffer3D.pushGroundContact` (including slot 0
+    /// `.none`), at most 65,536. Exceeding this limit panics in debug builds and falls back to
+    /// `.none` in release builds.
+    ground_contact_capacity: u32 = 64,
     /// Maximum expanded rigid 3D mesh instances emitted per frame (each `pushModel` expands into
     /// `modelPrimitiveCount(model)` instances). Exceeding this limit panics in debug builds and
     /// drops excess instances in release builds.
@@ -1490,14 +1549,24 @@ pub const DrawCommand3D = union(enum) {
         transform: Transform,
         /// For a layered material, the base, which decides about shadows.
         material_index: u32,
-        layered_material_index: ?u32 = null,
+        shading: Shading = .ordinary,
         is_hidden_from_camera: bool = false,
     },
     model: struct {
         model: ModelHandle,
         transform: Transform,
+        ground_contact_index: ?u32 = null,
         is_hidden_from_camera: bool = false,
     },
+
+    /// How a static mesh is drawn. Every kind has a pipeline of its own.
+    pub const Shading = union(enum) {
+        ordinary,
+        /// Slot of the layered material.
+        layered: u32,
+        /// Slot of the ground contact.
+        grounded: u32,
+    };
 };
 
 pub const SkinnedDrawCommand3D = union(enum) {
@@ -1528,6 +1597,10 @@ pub const CommandBuffer3D = struct {
     layered_materials: []LayeredMaterial = &.{},
     layered_material_count: u32 = 0,
     dropped_layered_material_count: u32 = 0,
+    /// Slot 0 stands for `.none` and is never drawn with.
+    ground_contacts: []GroundContact = &.{},
+    ground_contact_count: u32 = 0,
+    dropped_ground_contact_count: u32 = 0,
     instance_capacity: u32 = 0,
     instance_count: u32 = 0,
     dropped_instance_count: u32 = 0,
@@ -1581,6 +1654,8 @@ pub const CommandBuffer3D = struct {
         assert(self.materials.len <= std.math.maxInt(u32));
         assert(self.layered_materials.len >= 2);
         assert(self.layered_materials.len <= std.math.maxInt(u32));
+        assert(self.ground_contacts.len >= 2);
+        assert(self.ground_contacts.len <= std.math.maxInt(u32));
         assert(self.joint_matrices.len > 0);
         assert(self.joint_matrices.len <= std.math.maxInt(u32) - skin_joint_count_max);
         assert(self.skin_poses.len >= 2);
@@ -1607,6 +1682,9 @@ pub const CommandBuffer3D = struct {
         self.layered_materials[0] = .{};
         self.layered_material_count = 1;
         self.dropped_layered_material_count = 0;
+        self.ground_contacts[0] = .{ .ground = .default };
+        self.ground_contact_count = 1;
+        self.dropped_ground_contact_count = 0;
         self.instance_capacity = @intCast(self.draws.len);
         self.instance_count = 0;
         self.dropped_instance_count = 0;
@@ -1707,6 +1785,32 @@ pub const CommandBuffer3D = struct {
         self.layered_materials[@as(usize, slot_index)] = stored;
         self.layered_material_count += 1;
         return LayeredMaterialHandle.pack(slot_index, self.material_generation);
+    }
+
+    /// Registers a per-frame contact with ground pushed this frame, and returns its handle for
+    /// `pushMeshGrounded` and `pushModelGrounded`. Without a layered material to fade into, such as
+    /// after `pushLayeredMaterial` ran out of space, that is `.none`.
+    pub fn pushGroundContact(self: *CommandBuffer3D, contact: GroundContact) GroundContactHandle {
+        assert(self.width > 0);
+        assert(self.height > 0);
+        assert(self.ground_contact_count >= 1);
+        assert(self.ground_contact_count <= self.ground_contacts.len);
+        assert(self.material_generation > 0);
+        assertGroundContactValid(contact);
+
+        // The renderer reads slots straight from the stored handles, so stale ones end here.
+        if (self.resolveLayeredMaterialIndex(contact.ground) == 0) return .none;
+
+        if (self.ground_contact_count >= self.ground_contacts.len) {
+            if (builtin.mode == .debug) @panic("3D ground contact capacity exceeded");
+            self.dropped_ground_contact_count +|= 1;
+            return .none;
+        }
+
+        const slot_index = self.ground_contact_count;
+        self.ground_contacts[@as(usize, slot_index)] = contact;
+        self.ground_contact_count += 1;
+        return GroundContactHandle.pack(slot_index, self.material_generation);
     }
 
     /// Uploads a per-frame posed joint palette and returns its handle for subsequent
@@ -1822,7 +1926,26 @@ pub const CommandBuffer3D = struct {
         const base = self.layered_materials[@as(usize, layered_material_index)].base;
         self.appendMeshDraw(mesh, transform, .{
             .material_index = base.material.slotIndex(),
-            .layered_material_index = layered_material_index,
+            .shading = .{ .layered = layered_material_index },
+        });
+    }
+
+    /// `pushMesh` for an object that fades into the ground it stands on.
+    pub fn pushMeshGrounded(
+        self: *CommandBuffer3D,
+        mesh: MeshHandle,
+        transform: Transform,
+        material: MaterialHandle,
+        contact: GroundContactHandle,
+    ) void {
+        assert(self.material_count >= 1);
+        assert(self.material_generation > 0);
+        self.appendMeshDraw(mesh, transform, .{
+            .material_index = self.resolveMaterialIndex(material),
+            .shading = if (self.resolveGroundContactIndex(contact)) |contact_index|
+                .{ .grounded = contact_index }
+            else
+                .ordinary,
         });
     }
 
@@ -1845,7 +1968,7 @@ pub const CommandBuffer3D = struct {
 
     const MeshDrawOptions = struct {
         material_index: u32,
-        layered_material_index: ?u32 = null,
+        shading: DrawCommand3D.Shading = .ordinary,
         is_hidden_from_camera: bool = false,
     };
 
@@ -1858,7 +1981,14 @@ pub const CommandBuffer3D = struct {
         assert(self.width > 0);
         assert(self.height > 0);
         assert(options.material_index < self.material_count);
-        if (options.layered_material_index) |index| assert(index < self.layered_material_count);
+        switch (options.shading) {
+            .ordinary => {},
+            .layered => |index| assert(index < self.layered_material_count),
+            .grounded => |index| {
+                assert(index > 0);
+                assert(index < self.ground_contact_count);
+            },
+        }
         assertTransformValid(transform);
 
         if (self.instance_count >= self.instance_capacity) {
@@ -1873,7 +2003,7 @@ pub const CommandBuffer3D = struct {
                 .mesh = mesh,
                 .transform = transform,
                 .material_index = options.material_index,
-                .layered_material_index = options.layered_material_index,
+                .shading = options.shading,
                 .is_hidden_from_camera = options.is_hidden_from_camera,
             },
         };
@@ -1886,7 +2016,20 @@ pub const CommandBuffer3D = struct {
         model: ModelHandle,
         transform: Transform,
     ) void {
-        self.appendModelDraw(model, transform, false);
+        self.appendModelDraw(model, transform, .{});
+    }
+
+    /// `pushModel` for an object that fades into the ground it stands on. All its primitives share
+    /// the contact.
+    pub fn pushModelGrounded(
+        self: *CommandBuffer3D,
+        model: ModelHandle,
+        transform: Transform,
+        contact: GroundContactHandle,
+    ) void {
+        self.appendModelDraw(model, transform, .{
+            .ground_contact_index = self.resolveGroundContactIndex(contact),
+        });
     }
 
     /// `pushMeshShadowOnly` for the primitives of a model whose materials cast shadows.
@@ -1895,17 +2038,26 @@ pub const CommandBuffer3D = struct {
         model: ModelHandle,
         transform: Transform,
     ) void {
-        self.appendModelDraw(model, transform, true);
+        self.appendModelDraw(model, transform, .{ .is_hidden_from_camera = true });
     }
+
+    const ModelDrawOptions = struct {
+        ground_contact_index: ?u32 = null,
+        is_hidden_from_camera: bool = false,
+    };
 
     fn appendModelDraw(
         self: *CommandBuffer3D,
         model: ModelHandle,
         transform: Transform,
-        is_hidden_from_camera: bool,
+        options: ModelDrawOptions,
     ) void {
         assert(self.width > 0);
         assert(self.height > 0);
+        if (options.ground_contact_index) |index| {
+            assert(index > 0);
+            assert(index < self.ground_contact_count);
+        }
         assertTransformValid(transform);
         const model_index: u32 = @backingInt(model);
         assert(model_index < self.model_primitive_counts.len);
@@ -1922,7 +2074,8 @@ pub const CommandBuffer3D = struct {
             .model = .{
                 .model = model,
                 .transform = transform,
-                .is_hidden_from_camera = is_hidden_from_camera,
+                .ground_contact_index = options.ground_contact_index,
+                .is_hidden_from_camera = options.is_hidden_from_camera,
             },
         };
         self.draw_count += 1;
@@ -2041,6 +2194,24 @@ pub const CommandBuffer3D = struct {
         return slot_index;
     }
 
+    /// `null` for `.none`, and for a stale contact in release builds: the object is then drawn
+    /// without the fade.
+    fn resolveGroundContactIndex(
+        self: *const CommandBuffer3D,
+        contact: GroundContactHandle,
+    ) ?u32 {
+        if (contact == .none) return null;
+        const slot_index = resolveFrameHandleSlot(
+            contact.slotIndex(),
+            contact.frameGeneration(),
+            self.ground_contact_count,
+            self.material_generation,
+        );
+        if (slot_index != 0) return slot_index;
+        if (builtin.mode == .debug) @panic("Stale or invalid GroundContactHandle");
+        return null;
+    }
+
     fn resolveSkinSlot(self: *const CommandBuffer3D, skin: SkinHandle) u32 {
         if (skin == .bind_pose) return 0;
         const slot_index = resolveFrameHandleSlot(
@@ -2102,6 +2273,12 @@ pub const CommandBuffer3D = struct {
         assert(self.layered_material_count >= 1);
         assert(self.layered_material_count <= self.layered_materials.len);
         return self.layered_materials[0..@as(usize, self.layered_material_count)];
+    }
+
+    pub fn groundContactSlice(self: *const CommandBuffer3D) []const GroundContact {
+        assert(self.ground_contact_count >= 1);
+        assert(self.ground_contact_count <= self.ground_contacts.len);
+        return self.ground_contacts[0..@as(usize, self.ground_contact_count)];
     }
 
     pub fn skinPoseSlice(self: *const CommandBuffer3D) []const SkinPoseSpan {
@@ -2227,6 +2404,7 @@ fn assertMaterialValid(material: Material) void {
     assert(material.brightness_variation >= 0.0);
     assert(material.brightness_variation < 1.0);
     assertFinitePositive(material.brightness_variation_repeats);
+    assertFiniteNonNegative(material.height_meters);
 }
 
 fn assertLayeredMaterialValid(layered_material: LayeredMaterial) void {
@@ -2261,6 +2439,17 @@ fn assertMaterialLayerValid(layer: MaterialLayer) void {
     assertFiniteNonNegative(layer.height_meters);
     assert(layer.surface_wetness >= 0.0);
     assert(layer.surface_wetness <= 1.0);
+}
+
+fn assertGroundContactValid(contact: GroundContact) void {
+    assertVec3Finite(contact.floor_position);
+    assertVec3Finite(contact.floor_normal);
+    assert(@abs(contact.floor_normal.length() - 1.0) < 1e-3);
+    // The ground's textures are projected from above, so a wall or a ceiling cannot be ground.
+    assert(contact.floor_normal.y > 0.0);
+    assertFiniteNonNegative(contact.fade_meters);
+    assert(contact.surface_wetness >= 0.0);
+    assert(contact.surface_wetness <= 1.0);
 }
 
 fn assertFinitePositive(value: f32) void {
@@ -2621,6 +2810,7 @@ test "CommandBuffer3D.pushLayeredMaterial keeps its own slots and pairs with pus
     var skinned_draws: [1]SkinnedDrawCommand3D = undefined;
     var materials: [4]Material = undefined;
     var layered_materials: [3]LayeredMaterial = undefined;
+    var ground_contacts: [3]GroundContact = undefined;
     var joint_matrices: [1]Mat4 = undefined;
     var skin_poses: [2]SkinPoseSpan = undefined;
     var overlay: CommandBuffer = .{
@@ -2632,6 +2822,7 @@ test "CommandBuffer3D.pushLayeredMaterial keeps its own slots and pairs with pus
         .skinned_draws = &skinned_draws,
         .materials = &materials,
         .layered_materials = &layered_materials,
+        .ground_contacts = &ground_contacts,
         .joint_matrices = &joint_matrices,
         .skin_poses = &skin_poses,
     };
@@ -2688,11 +2879,11 @@ test "CommandBuffer3D.pushLayeredMaterial keeps its own slots and pairs with pus
     const pushed = buffer.drawSlice();
     try std.testing.expectEqual(@as(usize, 3), pushed.len);
     try std.testing.expectEqual(mud.slotIndex(), pushed[0].mesh.material_index);
-    try std.testing.expectEqual(@as(?u32, 1), pushed[0].mesh.layered_material_index);
+    try std.testing.expectEqual(DrawCommand3D.Shading{ .layered = 1 }, pushed[0].mesh.shading);
     try std.testing.expectEqual(@as(u32, 0), pushed[1].mesh.material_index);
-    try std.testing.expectEqual(@as(?u32, 0), pushed[1].mesh.layered_material_index);
+    try std.testing.expectEqual(DrawCommand3D.Shading{ .layered = 0 }, pushed[1].mesh.shading);
     try std.testing.expectEqual(cobble.slotIndex(), pushed[2].mesh.material_index);
-    try std.testing.expectEqual(@as(?u32, null), pushed[2].mesh.layered_material_index);
+    try std.testing.expectEqual(DrawCommand3D.Shading.ordinary, pushed[2].mesh.shading);
     try std.testing.expectEqual(@as(u32, 0), buffer.dropped_layered_material_count);
 
     // Debug builds panic when the table is full, or when a handle comes from another frame.
@@ -2712,11 +2903,90 @@ test "CommandBuffer3D.pushLayeredMaterial keeps its own slots and pairs with pus
     try std.testing.expect(next_frame != ground);
 }
 
+test "CommandBuffer3D.pushGroundContact keeps its own slots and pairs with grounded draws" {
+    var draws: [6]DrawCommand3D = undefined;
+    var skinned_draws: [1]SkinnedDrawCommand3D = undefined;
+    var materials: [3]Material = undefined;
+    var layered_materials: [2]LayeredMaterial = undefined;
+    var ground_contacts: [3]GroundContact = undefined;
+    var joint_matrices: [1]Mat4 = undefined;
+    var skin_poses: [2]SkinPoseSpan = undefined;
+    var overlay: CommandBuffer = .{
+        .commands = try std.ArrayList(Command).initCapacity(std.testing.allocator, 1),
+    };
+    defer overlay.commands.deinit(std.testing.allocator);
+    var buffer: CommandBuffer3D = .{
+        .draws = &draws,
+        .skinned_draws = &skinned_draws,
+        .materials = &materials,
+        .layered_materials = &layered_materials,
+        .ground_contacts = &ground_contacts,
+        .joint_matrices = &joint_matrices,
+        .skin_poses = &skin_poses,
+    };
+    const view: View3D = .{
+        .view_matrix = Mat4.identity,
+        .projection_matrix = Mat4.identity,
+        .view_projection = Mat4.identity,
+        .camera_position = Vec3.zero,
+        .projection = .perspective,
+        .clip_near = 0.5,
+        .clip_far = 50.0,
+    };
+    buffer.reset(640, 360, .black, view, &.{2}, &.{}, &overlay);
+    const rock = buffer.pushMaterial(.{});
+    const ground = buffer.pushLayeredMaterial(.{});
+    const flat = buffer.pushGroundContact(.{ .ground = ground });
+    const ramp = buffer.pushGroundContact(.{
+        .ground = ground,
+        .floor_normal = Vec3.init(0.6, 0.8, 0.0),
+        .fade_meters = 0.1,
+    });
+    try std.testing.expectEqual(@as(u32, 1), flat.slotIndex());
+    try std.testing.expectEqual(@as(u32, 2), ramp.slotIndex());
+    const stored = buffer.groundContactSlice();
+    try std.testing.expectEqual(@as(usize, 3), stored.len);
+    try std.testing.expectEqual(Vec3.unit_y, stored[1].floor_normal);
+    try std.testing.expectEqual(ground, stored[2].ground);
+    try std.testing.expectEqual(@as(f32, 0.1), stored[2].fade_meters);
+
+    const mesh: MeshHandle = @fromBackingInt(0);
+    const model: ModelHandle = @fromBackingInt(0);
+    buffer.pushMeshGrounded(mesh, Transform.identity, rock, flat);
+    buffer.pushMeshGrounded(mesh, Transform.identity, rock, .none);
+    buffer.pushModelGrounded(model, Transform.identity, ramp);
+    buffer.pushModel(model, Transform.identity);
+    const pushed = buffer.drawSlice();
+    try std.testing.expectEqual(@as(usize, 4), pushed.len);
+    try std.testing.expectEqual(rock.slotIndex(), pushed[0].mesh.material_index);
+    try std.testing.expectEqual(DrawCommand3D.Shading{ .grounded = 1 }, pushed[0].mesh.shading);
+    try std.testing.expectEqual(DrawCommand3D.Shading.ordinary, pushed[1].mesh.shading);
+    try std.testing.expectEqual(@as(?u32, 2), pushed[2].model.ground_contact_index);
+    try std.testing.expectEqual(@as(?u32, null), pushed[3].model.ground_contact_index);
+    // Nothing to fade into, which takes up no slot either.
+    const groundless = buffer.pushGroundContact(.{ .ground = .default });
+    try std.testing.expectEqual(GroundContactHandle.none, groundless);
+    try std.testing.expectEqual(@as(usize, 3), buffer.groundContactSlice().len);
+    try std.testing.expectEqual(@as(u32, 0), buffer.dropped_ground_contact_count);
+
+    // Debug builds panic when the table is full.
+    if (builtin.mode != .debug) {
+        const dropped = buffer.pushGroundContact(.{ .ground = ground });
+        try std.testing.expectEqual(GroundContactHandle.none, dropped);
+        try std.testing.expectEqual(@as(u32, 1), buffer.dropped_ground_contact_count);
+    }
+
+    buffer.reset(640, 360, .black, view, &.{2}, &.{}, &overlay);
+    try std.testing.expectEqual(@as(usize, 1), buffer.groundContactSlice().len);
+    try std.testing.expectEqual(@as(u32, 0), buffer.dropped_ground_contact_count);
+}
+
 test "CommandBuffer3D replaces handles from another frame with the defaults" {
     var draws: [8]DrawCommand3D = undefined;
     var skinned_draws: [4]SkinnedDrawCommand3D = undefined;
     var materials: [4]Material = undefined;
     var layered_materials: [8]LayeredMaterial = undefined;
+    var ground_contacts: [3]GroundContact = undefined;
     var joint_matrices: [4]Mat4 = undefined;
     var skin_poses: [4]SkinPoseSpan = undefined;
     var overlay: CommandBuffer = .{
@@ -2728,6 +2998,7 @@ test "CommandBuffer3D replaces handles from another frame with the defaults" {
         .skinned_draws = &skinned_draws,
         .materials = &materials,
         .layered_materials = &layered_materials,
+        .ground_contacts = &ground_contacts,
         .joint_matrices = &joint_matrices,
         .skin_poses = &skin_poses,
     };
@@ -2743,6 +3014,7 @@ test "CommandBuffer3D replaces handles from another frame with the defaults" {
     buffer.reset(640, 360, .black, view, &.{}, &.{}, &overlay);
     const old_material = buffer.pushMaterial(.{});
     const old_layered = buffer.pushLayeredMaterial(.{});
+    const old_contact = buffer.pushGroundContact(.{ .ground = old_layered });
     const old_skin = buffer.pushSkinPose(&.{Mat4.identity});
 
     // The same slots are taken again, so only the frame tells the handles apart.
@@ -2758,6 +3030,9 @@ test "CommandBuffer3D replaces handles from another frame with the defaults" {
         .mask = mask,
         .mask_alpha = .{ .layer = .{ .material = material } },
     });
+    const contact = buffer.pushGroundContact(.{ .ground = .pack(1, buffer.material_generation) });
+    try std.testing.expectEqual(contact.slotIndex(), old_contact.slotIndex());
+    try std.testing.expect(contact != old_contact);
     const kept = buffer.layeredMaterialSlice()[1];
     try std.testing.expectEqual(material, kept.base.material);
     try std.testing.expectEqual(material, kept.mask_alpha.layer.material);
@@ -2788,7 +3063,17 @@ test "CommandBuffer3D replaces handles from another frame with the defaults" {
     for (old_and_out_of_range) |bad| {
         buffer.pushMeshLayered(mesh, Transform.identity, bad);
         const draw = buffer.drawSlice()[buffer.drawSlice().len - 1];
-        try std.testing.expectEqual(@as(?u32, 0), draw.mesh.layered_material_index);
+        try std.testing.expectEqual(DrawCommand3D.Shading{ .layered = 0 }, draw.mesh.shading);
+    }
+    for (old_and_out_of_range) |bad| {
+        const groundless = buffer.pushGroundContact(.{ .ground = bad });
+        try std.testing.expectEqual(GroundContactHandle.none, groundless);
+    }
+    for ([_]GroundContactHandle{ old_contact, GroundContactHandle.pack(99, generation) }) |bad| {
+        buffer.pushMeshGrounded(mesh, Transform.identity, material, bad);
+        const draw = buffer.drawSlice()[buffer.drawSlice().len - 1];
+        try std.testing.expectEqual(material.slotIndex(), draw.mesh.material_index);
+        try std.testing.expectEqual(DrawCommand3D.Shading.ordinary, draw.mesh.shading);
     }
     const skinned_mesh: SkinnedMeshHandle = @fromBackingInt(0);
     for ([_]SkinHandle{ old_skin, SkinHandle.pack(99, buffer.skin_generation) }) |bad| {
@@ -2803,6 +3088,7 @@ test "CommandBuffer3D.pushMaterial reserves default slot 0 and pairs with pushMe
     var skinned_draws: [8]SkinnedDrawCommand3D = undefined;
     var materials: [4]Material = undefined;
     var layered_materials: [3]LayeredMaterial = undefined;
+    var ground_contacts: [3]GroundContact = undefined;
     var joint_matrices: [16]Mat4 = undefined;
     var skin_poses: [4]SkinPoseSpan = undefined;
     var overlay: CommandBuffer = .{
@@ -2815,6 +3101,7 @@ test "CommandBuffer3D.pushMaterial reserves default slot 0 and pairs with pushMe
         .skinned_draws = &skinned_draws,
         .materials = &materials,
         .layered_materials = &layered_materials,
+        .ground_contacts = &ground_contacts,
         .joint_matrices = &joint_matrices,
         .skin_poses = &skin_poses,
     };
@@ -2936,6 +3223,7 @@ test "CommandBuffer3D.pushPointLight culls, keeps the closest lights, and downgr
     var skinned_draws: [4]SkinnedDrawCommand3D = undefined;
     var materials: [4]Material = undefined;
     var layered_materials: [3]LayeredMaterial = undefined;
+    var ground_contacts: [3]GroundContact = undefined;
     var joint_matrices: [16]Mat4 = undefined;
     var skin_poses: [4]SkinPoseSpan = undefined;
     var unshadowed_lights: [2]PointLightEntry = undefined;
@@ -2950,6 +3238,7 @@ test "CommandBuffer3D.pushPointLight culls, keeps the closest lights, and downgr
         .skinned_draws = &skinned_draws,
         .materials = &materials,
         .layered_materials = &layered_materials,
+        .ground_contacts = &ground_contacts,
         .joint_matrices = &joint_matrices,
         .skin_poses = &skin_poses,
         .unshadowed_point_lights = &unshadowed_lights,

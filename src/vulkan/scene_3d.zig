@@ -38,6 +38,7 @@ const SkinPoseSpan = Renderer.SkinPoseSpan;
 const PointLightEntry = Renderer.PointLightEntry;
 const Material = Renderer.Material;
 const LayeredMaterial = Renderer.LayeredMaterial;
+const GroundContact = Renderer.GroundContact;
 const View3D = Renderer.View3D;
 const Lighting3D = Renderer.Lighting3D;
 const Shadow3D = Renderer.Shadow3D;
@@ -65,9 +66,10 @@ pub const metallic_format: vk.Format = .r8g8_unorm;
 const mesh_shader_bytes align(@alignOf(u32)) = @embedFile("mesh_shader").*;
 const glb_texture_dedup_max: u32 = 64;
 const unassigned_material_slot: u32 = std.math.maxInt(u32);
-/// Meshes drawn with ordinary materials and with layered ones go to different pipelines, so a mesh
-/// can need one draw for each.
-const static_batches_per_mesh: u32 = 2;
+/// Static meshes go to one of these pipelines, in this order.
+const StaticPipeline = std.meta.Tag(DrawCommand3D.Shading);
+/// A mesh can need one draw for each pipeline.
+const static_batches_per_mesh: u32 = std.enums.values(StaticPipeline).len;
 /// `GPUMaterialLayer.material_index` of a layer that is not there. Matches `material_layer_none` in
 /// `mesh.slang`.
 const material_layer_none: u32 = std.math.maxInt(u32);
@@ -75,9 +77,18 @@ const material_layer_none: u32 = std.math.maxInt(u32);
 // Scalar-layout match for `struct GPUInstance` in `assets/shaders/mesh.slang` and `shadow.slang`.
 const GPUInstance = extern struct {
     transform: Transform,
-    /// Counts into the layered materials in instances drawn by `MeshPipeline.layered_handle`.
+    /// Counts into the layered materials in instances drawn by `MeshPipeline.layered_handle`, and
+    /// holds `GPUGroundedIndices` in those drawn by `MeshPipeline.grounded_handle`.
     material_index: u32,
 };
+
+/// Both indices of an object that fades into the ground share one number, so that other instances
+/// do not get larger. `init` makes sure that they fit.
+const GPUGroundedIndices = bitpack struct(u32) {
+    material_index: u16,
+    contact_index: u16,
+};
+const grounded_index_count_max: u32 = std.math.maxInt(u16) + 1;
 
 // Scalar-layout match for `struct GPUSkinnedInstance` in `mesh.slang` and `shadow.slang`.
 const GPUSkinnedInstance = extern struct {
@@ -101,6 +112,7 @@ const GPUMaterial = extern struct {
     flags: Flags,
     brightness_variation: f32 = 0.0,
     brightness_patches_per_repeat: f32 = 0.0,
+    height_meters: f32 = 0.0,
 
     const Flags = bitpack struct(u32) {
         cast_shadows: bool,
@@ -135,6 +147,16 @@ const GPULayeredMaterial = extern struct {
     mask_texture_index: u32,
     water_depth_meters: f32,
     water_murkiness_per_meter: f32,
+};
+
+// Scalar-layout match for `struct GPUGroundContact` in `assets/shaders/mesh.slang`.
+const GPUGroundContact = extern struct {
+    layered_material_index: u32,
+    floor_normal: [3]f32,
+    floor_offset_meters: f32,
+    ground_height_meters_max: f32,
+    fade_meters: f32,
+    surface_wetness: f32,
 };
 
 // 16-byte-aligned scalar-layout match for `struct FrameUniforms` in `mesh.slang` & `shadow.slang`.
@@ -256,6 +278,7 @@ const FrameBuffers = struct {
     skinned_instance_buffer: HostBuffer = .{},
     material_buffer: HostBuffer = .{},
     layered_material_buffer: HostBuffer = .{},
+    ground_contact_buffer: HostBuffer = .{},
     indirect_buffer: HostBuffer = .{},
     skinned_indirect_buffer: HostBuffer = .{},
     joint_buffer: HostBuffer = .{},
@@ -267,6 +290,7 @@ const FrameBuffers = struct {
         skinned_instance_capacity: u32,
         material_capacity_total: u32,
         layered_material_capacity: u32,
+        ground_contact_capacity: u32,
         mesh_capacity: u32,
         skinned_mesh_capacity: u32,
         joint_buffer_matrix_capacity: u32,
@@ -275,6 +299,7 @@ const FrameBuffers = struct {
         assert(skinned_instance_capacity > 0);
         assert(material_capacity_total >= 2);
         assert(layered_material_capacity >= 2);
+        assert(ground_contact_capacity >= 2);
         assert(mesh_capacity > 0);
         assert(skinned_mesh_capacity > 0);
         assert(joint_buffer_matrix_capacity > skin_joint_count_max);
@@ -318,6 +343,16 @@ const FrameBuffers = struct {
             .prefer_device_local,
         );
         errdefer layered_material_buffer.deinit(device);
+
+        const ground_contact_size_bytes: vk.DeviceSize =
+            @as(vk.DeviceSize, ground_contact_capacity) * @sizeOf(GPUGroundContact);
+        var ground_contact_buffer = try HostBuffer.init(
+            device,
+            ground_contact_size_bytes,
+            .{ .storage_buffer = true },
+            .prefer_device_local,
+        );
+        errdefer ground_contact_buffer.deinit(device);
 
         // First half stores main-pass indirect commands; second half stores shadow-pass commands.
         const indirect_size_bytes: vk.DeviceSize =
@@ -369,6 +404,7 @@ const FrameBuffers = struct {
             .skinned_instance_buffer = skinned_instance_buffer,
             .material_buffer = material_buffer,
             .layered_material_buffer = layered_material_buffer,
+            .ground_contact_buffer = ground_contact_buffer,
             .indirect_buffer = indirect_buffer,
             .skinned_indirect_buffer = skinned_indirect_buffer,
             .joint_buffer = joint_buffer,
@@ -381,6 +417,7 @@ const FrameBuffers = struct {
         assert(self.skinned_instance_buffer.handle != .null);
         assert(self.material_buffer.handle != .null);
         assert(self.layered_material_buffer.handle != .null);
+        assert(self.ground_contact_buffer.handle != .null);
         assert(self.indirect_buffer.handle != .null);
         assert(self.skinned_indirect_buffer.handle != .null);
         assert(self.joint_buffer.handle != .null);
@@ -390,6 +427,7 @@ const FrameBuffers = struct {
         self.joint_buffer.deinit(device);
         self.skinned_indirect_buffer.deinit(device);
         self.indirect_buffer.deinit(device);
+        self.ground_contact_buffer.deinit(device);
         self.layered_material_buffer.deinit(device);
         self.material_buffer.deinit(device);
         self.skinned_instance_buffer.deinit(device);
@@ -462,6 +500,8 @@ const MeshPipeline = struct {
     /// `static_handle` for layered materials. As a branch in the same shader, they made every
     /// ordinary surface 5% slower.
     layered_handle: vk.Pipeline = .null,
+    /// `static_handle` for objects that fade into layered ground.
+    grounded_handle: vk.Pipeline = .null,
     color_format: vk.Format = .undefined,
 
     const InitError =
@@ -556,6 +596,12 @@ const MeshPipeline = struct {
                 .descriptor_count = 1,
                 .stage_flags = .{ .fragment = true },
             },
+            .{
+                .binding = 11,
+                .descriptor_type = .storage_buffer,
+                .descriptor_count = 1,
+                .stage_flags = .{ .fragment = true },
+            },
         };
         const descriptor_set_layout = try vk_device.createDescriptorSetLayout(logical_device, &.{
             .flags = .{ .push_descriptor = true },
@@ -600,6 +646,18 @@ const MeshPipeline = struct {
                 .stage = .{ .fragment = true },
                 .module = shader_module,
                 .p_name = "fragmentMainLayered",
+            },
+        };
+        const grounded_shader_stages = [_]vk.PipelineShaderStageCreateInfo{
+            .{
+                .stage = .{ .vertex = true },
+                .module = shader_module,
+                .p_name = "vertexMainStatic",
+            },
+            .{
+                .stage = .{ .fragment = true },
+                .module = shader_module,
+                .p_name = "fragmentMainGrounded",
             },
         };
         const skinned_shader_stages = [_]vk.PipelineShaderStageCreateInfo{
@@ -850,8 +908,26 @@ const MeshPipeline = struct {
                 .base_pipeline_handle = .null,
                 .base_pipeline_index = -1,
             },
+            .{
+                .p_next = &rendering_info,
+                .stage_count = grounded_shader_stages.len,
+                .p_stages = &grounded_shader_stages,
+                .p_vertex_input_state = &static_vertex_input_state,
+                .p_input_assembly_state = &input_assembly_state,
+                .p_viewport_state = &viewport_state,
+                .p_rasterization_state = &rasterization_state,
+                .p_multisample_state = &multisample_state,
+                .p_depth_stencil_state = &depth_stencil_state,
+                .p_color_blend_state = &color_blend_state,
+                .p_dynamic_state = &dynamic_state,
+                .layout = layout,
+                .render_pass = .null,
+                .subpass = 0,
+                .base_pipeline_handle = .null,
+                .base_pipeline_index = -1,
+            },
         };
-        var pipelines = [_]vk.Pipeline{ .null, .null, .null };
+        var pipelines: [create_infos.len]vk.Pipeline = @splat(.null);
         errdefer {
             for (pipelines) |handle| {
                 if (handle != .null) vk_device.destroyPipeline(logical_device, handle, null);
@@ -865,9 +941,7 @@ const MeshPipeline = struct {
             &pipelines,
         );
         assert(result == .success);
-        assert(pipelines[0] != .null);
-        assert(pipelines[1] != .null);
-        assert(pipelines[2] != .null);
+        for (pipelines) |handle| assert(handle != .null);
 
         return .{
             .descriptor_set_layout = descriptor_set_layout,
@@ -875,6 +949,7 @@ const MeshPipeline = struct {
             .static_handle = pipelines[0],
             .skinned_handle = pipelines[1],
             .layered_handle = pipelines[2],
+            .grounded_handle = pipelines[3],
             .color_format = color_format,
         };
     }
@@ -883,11 +958,13 @@ const MeshPipeline = struct {
         assert(self.static_handle != .null);
         assert(self.skinned_handle != .null);
         assert(self.layered_handle != .null);
+        assert(self.grounded_handle != .null);
         assert(self.layout != .null);
         assert(self.descriptor_set_layout != .null);
 
         const vk_device = device.vk_device;
         const logical_device = device.logical_device;
+        vk_device.destroyPipeline(logical_device, self.grounded_handle, null);
         vk_device.destroyPipeline(logical_device, self.layered_handle, null);
         vk_device.destroyPipeline(logical_device, self.skinned_handle, null);
         vk_device.destroyPipeline(logical_device, self.static_handle, null);
@@ -898,6 +975,7 @@ const MeshPipeline = struct {
         assert(self.static_handle == .null);
         assert(self.skinned_handle == .null);
         assert(self.layered_handle == .null);
+        assert(self.grounded_handle == .null);
         assert(self.layout == .null);
         assert(self.descriptor_set_layout == .null);
     }
@@ -913,7 +991,7 @@ comptime {
     assert(@offsetOf(GPUSkinnedInstance, "transform") == 0);
     assert(@offsetOf(GPUSkinnedInstance, "material_index") == 40);
     assert(@offsetOf(GPUSkinnedInstance, "skin_offset") == 44);
-    assert(@sizeOf(GPUMaterial) == 72);
+    assert(@sizeOf(GPUMaterial) == 76);
     assert(@offsetOf(GPUMaterial, "base_color") == 0);
     assert(@offsetOf(GPUMaterial, "emissive_factor") == 16);
     assert(@offsetOf(GPUMaterial, "roughness") == 28);
@@ -927,6 +1005,7 @@ comptime {
     assert(@offsetOf(GPUMaterial, "flags") == 60);
     assert(@offsetOf(GPUMaterial, "brightness_variation") == 64);
     assert(@offsetOf(GPUMaterial, "brightness_patches_per_repeat") == 68);
+    assert(@offsetOf(GPUMaterial, "height_meters") == 72);
     assert(@sizeOf(GPUMaterialLayer) == 16);
     assert(@offsetOf(GPUMaterialLayer, "material_index") == 0);
     assert(@offsetOf(GPUMaterialLayer, "repeats_per_meter") == 4);
@@ -941,6 +1020,13 @@ comptime {
     assert(@offsetOf(GPULayeredMaterial, "mask_texture_index") == 96);
     assert(@offsetOf(GPULayeredMaterial, "water_depth_meters") == 100);
     assert(@offsetOf(GPULayeredMaterial, "water_murkiness_per_meter") == 104);
+    assert(@sizeOf(GPUGroundContact) == 32);
+    assert(@offsetOf(GPUGroundContact, "layered_material_index") == 0);
+    assert(@offsetOf(GPUGroundContact, "floor_normal") == 4);
+    assert(@offsetOf(GPUGroundContact, "floor_offset_meters") == 16);
+    assert(@offsetOf(GPUGroundContact, "ground_height_meters_max") == 20);
+    assert(@offsetOf(GPUGroundContact, "fade_meters") == 24);
+    assert(@offsetOf(GPUGroundContact, "surface_wetness") == 28);
     assert(@sizeOf(vk.DrawIndexedIndirectCommand) == 20);
     assert(@sizeOf(FrameUniforms) == 240);
     assert(@offsetOf(FrameUniforms, "view_projection") == 0);
@@ -1058,6 +1144,8 @@ pub fn init(
         config.skinned_model_primitive_capacity == 0 or
         config.material_capacity < 2 or
         config.layered_material_capacity < 2 or
+        config.ground_contact_capacity < 2 or
+        config.ground_contact_capacity > grounded_index_count_max or
         config.instance_capacity == 0 or
         config.skinned_instance_capacity == 0 or
         config.joint_matrix_capacity == 0 or
@@ -1086,6 +1174,8 @@ pub fn init(
         rigid_material_capacity,
         config.skinned_model_primitive_capacity,
     ) catch return error.InvalidScene3DConfig;
+    // Static meshes never use the materials of skinned models, which come last.
+    if (rigid_material_capacity > grounded_index_count_max) return error.InvalidScene3DConfig;
 
     var pipeline = try MeshPipeline.init(device, color_format, textures.bindless_set_layout);
     errdefer pipeline.deinit(device);
@@ -1204,6 +1294,7 @@ pub fn init(
             config.skinned_instance_capacity,
             material_capacity_total,
             config.layered_material_capacity,
+            config.ground_contact_capacity,
             config.mesh_capacity,
             config.skinned_mesh_capacity,
             joint_buffer_matrix_capacity,
@@ -1270,6 +1361,12 @@ pub fn init(
         @as(usize, config.layered_material_capacity),
     );
     errdefer gpa.free(layered_materials);
+
+    const ground_contacts = try gpa.alloc(
+        GroundContact,
+        @as(usize, config.ground_contact_capacity),
+    );
+    errdefer gpa.free(ground_contacts);
 
     const joint_matrices = try gpa.alloc(Mat4, @as(usize, config.joint_matrix_capacity));
     errdefer gpa.free(joint_matrices);
@@ -1434,6 +1531,7 @@ pub fn init(
             .skinned_draws = skinned_draw_commands,
             .materials = materials,
             .layered_materials = layered_materials,
+            .ground_contacts = ground_contacts,
             .joint_matrices = joint_matrices,
             .skin_poses = skin_poses,
             .unshadowed_point_lights = unshadowed_point_lights,
@@ -1486,6 +1584,7 @@ pub fn deinit(self: *Self, gpa: std.mem.Allocator, device: *const Device) void {
     gpa.free(self.command_buffer.unshadowed_point_lights);
     gpa.free(self.command_buffer.skin_poses);
     gpa.free(self.command_buffer.joint_matrices);
+    gpa.free(self.command_buffer.ground_contacts);
     gpa.free(self.command_buffer.layered_materials);
     gpa.free(self.command_buffer.materials);
     gpa.free(self.command_buffer.skinned_draws);
@@ -2953,7 +3052,6 @@ pub fn recordMeshPass(
     assert(batch_result.emitted_instance_count <= commands.instance_count);
     assert(batch_result.camera_instance_count <= batch_result.emitted_instance_count);
     assert(batch_result.main_command_count <= static_batch_count);
-    assert(batch_result.main_command_ordinary_count <= batch_result.main_command_count);
     assert(batch_result.shadow_command_count <= static_batch_count);
 
     const skinned_batch_result = buildSkinnedIndirectBatches(
@@ -3037,6 +3135,17 @@ pub fn recordMeshPass(
             layered_material,
             @intCast(user_materials.len),
         );
+    }
+    const ground_contacts = commands.groundContactSlice();
+    const frame_ground_contacts = frame.ground_contact_buffer.mappedSlice(
+        GPUGroundContact,
+        @intCast(commands.ground_contacts.len),
+    );
+    for (
+        ground_contacts,
+        frame_ground_contacts[0..ground_contacts.len],
+    ) |contact, *gpu_contact| {
+        gpu_contact.* = packGPUGroundContact(contact, layered_materials);
     }
     for (self.model_primitives[0..@as(usize, self.model_primitive_count)], 0..) |primitive, index| {
         const gpu_slot = self.model_primitive_material_slots[index];
@@ -3269,6 +3378,11 @@ pub fn recordMeshPass(
             .offset = 0,
             .range = frame.layered_material_buffer.size_bytes,
         }};
+        const ground_contact_buffer_infos = [_]vk.DescriptorBufferInfo{.{
+            .buffer = frame.ground_contact_buffer.handle,
+            .offset = 0,
+            .range = frame.ground_contact_buffer.size_bytes,
+        }};
         const sampler_infos = [_]vk.DescriptorImageInfo{.{
             .sampler = self.material_sampler.handle,
             .image_view = .null,
@@ -3393,6 +3507,14 @@ pub fn recordMeshPass(
                 .descriptor_type = .storage_buffer,
                 .p_buffer_info = &layered_material_buffer_infos,
             },
+            .{
+                .dst_set = .null,
+                .dst_binding = 11,
+                .dst_array_element = 0,
+                .descriptor_count = 1,
+                .descriptor_type = .storage_buffer,
+                .p_buffer_info = &ground_contact_buffer_infos,
+            },
         });
         vk_device.cmdBindDescriptorSets(
             command_buffer,
@@ -3403,39 +3525,31 @@ pub fn recordMeshPass(
             null,
         );
 
-        const ordinary_commands =
-            main_commands[0..@as(usize, batch_result.main_command_ordinary_count)];
-        const layered_commands = main_commands[ordinary_commands.len..];
-        if (ordinary_commands.len > 0) {
+        var recorded_count: usize = 0;
+        const static_pipelines = std.enums.values(StaticPipeline);
+        for (static_pipelines, batch_result.main_command_counts) |static_pipeline, command_count| {
+            if (command_count == 0) continue;
+            const pipeline = switch (static_pipeline) {
+                .ordinary => self.pipeline.static_handle,
+                .layered => self.pipeline.layered_handle,
+                .grounded => self.pipeline.grounded_handle,
+            };
             draw_call_count += recordMainBatch(
                 device,
                 command_buffer,
-                self.pipeline.static_handle,
+                pipeline,
                 &self.vertex_buffer,
                 &self.index_buffer,
                 &frame.indirect_buffer,
-                0,
-                ordinary_commands,
+                recorded_count * @sizeOf(vk.DrawIndexedIndirectCommand),
+                main_commands[recorded_count..][0..@as(usize, command_count)],
                 self.vertex_count,
                 self.index_count,
                 batch_result.emitted_instance_count,
             );
+            recorded_count += command_count;
         }
-        if (layered_commands.len > 0) {
-            draw_call_count += recordMainBatch(
-                device,
-                command_buffer,
-                self.pipeline.layered_handle,
-                &self.vertex_buffer,
-                &self.index_buffer,
-                &frame.indirect_buffer,
-                ordinary_commands.len * @sizeOf(vk.DrawIndexedIndirectCommand),
-                layered_commands,
-                self.vertex_count,
-                self.index_count,
-                batch_result.emitted_instance_count,
-            );
-        }
+        assert(recorded_count == main_commands.len);
         if (skinned_main_commands.len > 0) {
             draw_call_count += recordMainBatch(
                 device,
@@ -3581,8 +3695,8 @@ const IndirectBatchInput = struct {
     shadow_frustums: []const Frustum,
 };
 
-/// Counts and cursors have one entry per mesh. Static meshes have a second set of entries behind
-/// the first, for draws with layered materials.
+/// Counts and cursors have one entry per mesh. Static meshes have one set of entries for each
+/// `StaticPipeline`, one behind the other.
 const IndirectBatchScratch = struct {
     mesh_shadow_only_counts: []u32,
     mesh_both_counts: []u32,
@@ -3604,8 +3718,9 @@ const IndirectBatchResult = struct {
     emitted_instance_count: u32,
     camera_instance_count: u32,
     main_command_count: u32,
-    /// The first commands, for ordinary materials. The rest are for layered ones.
-    main_command_ordinary_count: u32,
+    /// The commands for each `StaticPipeline`, which lie one behind the other. They add up to
+    /// `main_command_count`.
+    main_command_counts: [static_batches_per_mesh]u32,
     shadow_command_count: u32,
     gpu_material_count: u32,
 };
@@ -3706,7 +3821,11 @@ fn buildIndirectBatches(
                 const material_usize: usize = @intCast(entry.material_index);
                 assert(mesh_usize < mesh_count);
                 assert(material_usize < input.user_materials.len);
-                const batch_usize = staticBatchIndex(entry, mesh_count);
+                const batch_usize = staticBatchIndex(
+                    entry.mesh,
+                    std.meta.activeTag(entry.shading),
+                    mesh_count,
+                );
                 assert(expanded_index < scratch.instance_visibility.len);
 
                 const basis = ScaledBasis.fromTransform(entry.transform);
@@ -3754,10 +3873,12 @@ fn buildIndirectBatches(
                 assert(primitive_start + primitive_len <= input.model_primitives.len);
 
                 const basis = ScaledBasis.fromTransform(entry.transform);
+                const pipeline = modelPipeline(entry.ground_contact_index);
                 for (primitive_start..primitive_start + primitive_len) |primitive_usize| {
                     const primitive = input.model_primitives[primitive_usize];
                     const mesh_usize: usize = @intCast(@backingInt(primitive.mesh));
                     assert(mesh_usize < mesh_count);
+                    const batch_usize = staticBatchIndex(primitive.mesh, pipeline, mesh_count);
                     assert(expanded_index < scratch.instance_visibility.len);
 
                     const frustum_visibility = classifyInstanceVisibility(
@@ -3786,16 +3907,16 @@ fn buildIndirectBatches(
                     switch (visibility) {
                         .culled => unreachable,
                         .shadow_only => {
-                            scratch.mesh_shadow_only_counts[mesh_usize] += 1;
+                            scratch.mesh_shadow_only_counts[batch_usize] += 1;
                             emitted_instance_count += 1;
                         },
                         .both => {
-                            scratch.mesh_both_counts[mesh_usize] += 1;
+                            scratch.mesh_both_counts[batch_usize] += 1;
                             emitted_instance_count += 1;
                             camera_instance_count += 1;
                         },
                         .camera_only => {
-                            scratch.mesh_camera_only_counts[mesh_usize] += 1;
+                            scratch.mesh_camera_only_counts[batch_usize] += 1;
                             emitted_instance_count += 1;
                             camera_instance_count += 1;
                         },
@@ -3810,9 +3931,9 @@ fn buildIndirectBatches(
     // emit main-pass (`both + camera_only`) and shadow-pass (`shadow_only + both`) commands.
     var running_instance_offset: u32 = 0;
     var main_command_count: u32 = 0;
-    var main_command_ordinary_count: u32 = 0;
+    var main_command_counts: [static_batches_per_mesh]u32 = @splat(0);
     var shadow_command_count: u32 = 0;
-    for (0..static_batches_per_mesh) |batches_index| {
+    for (&main_command_counts, 0..) |*pipeline_command_count, batches_index| {
         for (input.meshes, 0..) |mesh_range, mesh_usize| {
             const batch_usize = batches_index * mesh_count + mesh_usize;
             const shadow_only = scratch.mesh_shadow_only_counts[batch_usize];
@@ -3839,6 +3960,7 @@ fn buildIndirectBatches(
                     .first_instance = running_instance_offset + shadow_only,
                 };
                 main_command_count += 1;
+                pipeline_command_count.* += 1;
             }
 
             const shadow_count = shadow_only + both;
@@ -3854,7 +3976,6 @@ fn buildIndirectBatches(
             }
             running_instance_offset += total;
         }
-        if (batches_index == 0) main_command_ordinary_count = main_command_count;
     }
     assert(running_instance_offset == emitted_instance_count);
 
@@ -3867,7 +3988,8 @@ fn buildIndirectBatches(
                 scatter_index += 1;
                 if (visibility == .culled) continue;
 
-                const batch_usize = staticBatchIndex(entry, mesh_count);
+                const batch_usize =
+                    staticBatchIndex(entry.mesh, std.meta.activeTag(entry.shading), mesh_count);
                 const cursor = switch (visibility) {
                     .culled => unreachable,
                     .shadow_only => &scratch.mesh_shadow_only_cursors[batch_usize],
@@ -3878,7 +4000,14 @@ fn buildIndirectBatches(
                 cursor.* += 1;
                 output.frame_instances[@as(usize, slot)] = .{
                     .transform = entry.transform,
-                    .material_index = entry.layered_material_index orelse entry.material_index,
+                    .material_index = switch (entry.shading) {
+                        .ordinary => entry.material_index,
+                        .layered => |layered_index| layered_index,
+                        .grounded => |contact_index| packGroundedIndices(
+                            entry.material_index,
+                            contact_index,
+                        ),
+                    },
                 };
             },
             .model => |entry| {
@@ -3887,26 +4016,30 @@ fn buildIndirectBatches(
                 const primitive_count = input.model_primitive_counts[model_usize];
                 const primitive_start: usize = @intCast(record.first_primitive);
                 const primitive_len: usize = @intCast(primitive_count);
+                const pipeline = modelPipeline(entry.ground_contact_index);
                 for (primitive_start..primitive_start + primitive_len) |primitive_usize| {
                     const visibility = scratch.instance_visibility[scatter_index];
                     scatter_index += 1;
                     if (visibility == .culled) continue;
 
                     const primitive = input.model_primitives[primitive_usize];
-                    const mesh_usize: usize = @intCast(@backingInt(primitive.mesh));
+                    const batch_usize = staticBatchIndex(primitive.mesh, pipeline, mesh_count);
                     const material_index = scratch.model_primitive_material_slots[primitive_usize];
                     assert(material_index < gpu_material_count);
                     const cursor = switch (visibility) {
                         .culled => unreachable,
-                        .shadow_only => &scratch.mesh_shadow_only_cursors[mesh_usize],
-                        .both => &scratch.mesh_both_cursors[mesh_usize],
-                        .camera_only => &scratch.mesh_camera_only_cursors[mesh_usize],
+                        .shadow_only => &scratch.mesh_shadow_only_cursors[batch_usize],
+                        .both => &scratch.mesh_both_cursors[batch_usize],
+                        .camera_only => &scratch.mesh_camera_only_cursors[batch_usize],
                     };
                     const slot = cursor.*;
                     cursor.* += 1;
                     output.frame_instances[@as(usize, slot)] = .{
                         .transform = entry.transform,
-                        .material_index = material_index,
+                        .material_index = if (entry.ground_contact_index) |contact_index|
+                            packGroundedIndices(material_index, contact_index)
+                        else
+                            material_index,
                     };
                 }
             },
@@ -3932,20 +4065,31 @@ fn buildIndirectBatches(
         .emitted_instance_count = emitted_instance_count,
         .camera_instance_count = camera_instance_count,
         .main_command_count = main_command_count,
-        .main_command_ordinary_count = main_command_ordinary_count,
+        .main_command_counts = main_command_counts,
         .shadow_command_count = shadow_command_count,
         .gpu_material_count = gpu_material_count,
     };
 }
 
-/// Draws with layered materials count behind those with ordinary ones.
-fn staticBatchIndex(
-    entry: @FieldType(DrawCommand3D, "mesh"),
-    mesh_count: usize,
-) usize {
-    const mesh_index: usize = @intCast(@backingInt(entry.mesh));
+fn modelPipeline(ground_contact_index: ?u32) StaticPipeline {
+    return if (ground_contact_index == null) .ordinary else .grounded;
+}
+
+/// Batches of one pipeline lie behind those of the one before it.
+fn staticBatchIndex(mesh: Renderer.MeshHandle, pipeline: StaticPipeline, mesh_count: usize) usize {
+    const mesh_index: usize = @intCast(@backingInt(mesh));
     assert(mesh_index < mesh_count);
-    return if (entry.layered_material_index == null) mesh_index else mesh_count + mesh_index;
+    return @as(usize, @backingInt(pipeline)) * mesh_count + mesh_index;
+}
+
+fn packGroundedIndices(material_index: u32, contact_index: u32) u32 {
+    assert(material_index < grounded_index_count_max);
+    assert(contact_index > 0);
+    assert(contact_index < grounded_index_count_max);
+    return @bitCast(GPUGroundedIndices{
+        .material_index = @intCast(material_index),
+        .contact_index = @intCast(contact_index),
+    });
 }
 
 const SkinnedIndirectBatchInput = struct {
@@ -4257,7 +4401,7 @@ fn buildSkinnedIndirectBatches(
         .emitted_instance_count = emitted_instance_count,
         .camera_instance_count = camera_instance_count,
         .main_command_count = main_command_count,
-        .main_command_ordinary_count = main_command_count,
+        .main_command_counts = .{ main_command_count, 0, 0 }, // There is one skinned pipeline.
         .shadow_command_count = shadow_command_count,
         .gpu_material_count = gpu_material_count,
     };
@@ -4307,6 +4451,7 @@ fn packGPUMaterial(
         },
         .brightness_variation = material.brightness_variation,
         .brightness_patches_per_repeat = 1.0 / material.brightness_variation_repeats,
+        .height_meters = material.height_meters,
     };
 }
 
@@ -4366,6 +4511,38 @@ fn packGPUMaterialLayer(layer: Renderer.MaterialLayer, material_count: u32) GPUM
         .repeats_per_meter = 1.0 / layer.meters_per_repeat,
         .height_meters = layer.height_meters,
         .surface_wetness = layer.surface_wetness,
+    };
+}
+
+/// `CommandBuffer3D.pushGroundContact` made sure that the ground is in the frame's table.
+fn packGPUGroundContact(
+    contact: GroundContact,
+    layered_materials: []const LayeredMaterial,
+) GPUGroundContact {
+    const layered_material_index = contact.ground.slotIndex();
+    assert(layered_material_index < layered_materials.len);
+    const ground = layered_materials[@as(usize, layered_material_index)];
+
+    // Tells the shader how far up an object the ground can matter.
+    var ground_height_meters_max = ground.base.height_meters;
+    for (ground.layers) |slot| {
+        const layer = slot orelse continue;
+        ground_height_meters_max = @max(ground_height_meters_max, layer.height_meters);
+    }
+    switch (ground.mask_alpha) {
+        .unused, .wetness => {}, // The shader knows how high the water can stand.
+        .layer => |layer| {
+            ground_height_meters_max = @max(ground_height_meters_max, layer.height_meters);
+        },
+    }
+    assert(ground_height_meters_max >= 0.0);
+    return .{
+        .layered_material_index = layered_material_index,
+        .floor_normal = contact.floor_normal.toArray(),
+        .floor_offset_meters = contact.floor_normal.dot(contact.floor_position),
+        .ground_height_meters_max = ground_height_meters_max,
+        .fade_meters = contact.fade_meters,
+        .surface_wetness = contact.surface_wetness,
     };
 }
 
@@ -5484,17 +5661,18 @@ test "buildIndirectBatches groups by mesh, prefixes shadows, and deduplicates mo
     const wide_projection = Mat4.orthographicVulkan(-20.0, 20.0, -20.0, 20.0, -20.0, 20.0);
     const wide_frustum = Frustum.fromViewProjection(wide_projection, true);
 
-    var mesh_shadow_only_counts: [6]u32 = undefined;
-    var mesh_both_counts: [6]u32 = undefined;
-    var mesh_camera_only_counts: [6]u32 = undefined;
-    var mesh_shadow_only_cursors: [6]u32 = undefined;
-    var mesh_both_cursors: [6]u32 = undefined;
-    var mesh_camera_only_cursors: [6]u32 = undefined;
+    const batch_count_max = meshes.len * static_batches_per_mesh;
+    var mesh_shadow_only_counts: [batch_count_max]u32 = undefined;
+    var mesh_both_counts: [batch_count_max]u32 = undefined;
+    var mesh_camera_only_counts: [batch_count_max]u32 = undefined;
+    var mesh_shadow_only_cursors: [batch_count_max]u32 = undefined;
+    var mesh_both_cursors: [batch_count_max]u32 = undefined;
+    var mesh_camera_only_cursors: [batch_count_max]u32 = undefined;
     var instance_visibility: [8]InstanceVisibility = undefined;
     var model_primitive_material_slots: [2]u32 = undefined;
     var frame_instances: [8]GPUInstance = undefined;
-    var main_commands: [6]vk.DrawIndexedIndirectCommand = undefined;
-    var shadow_commands: [6]vk.DrawIndexedIndirectCommand = undefined;
+    var main_commands: [batch_count_max]vk.DrawIndexedIndirectCommand = undefined;
+    var shadow_commands: [batch_count_max]vk.DrawIndexedIndirectCommand = undefined;
 
     var input: IndirectBatchInput = .{
         .meshes = &meshes,
@@ -5555,15 +5733,15 @@ test "buildIndirectBatches groups by mesh, prefixes shadows, and deduplicates mo
 
     // Layered draws of mesh 0 get their own commands, after all ordinary ones. They cast shadows
     // like their base material, and count into the layered materials.
-    try std.testing.expectEqual(@as(u32, 2), result.main_command_ordinary_count);
+    try std.testing.expectEqual([_]u32{ 2, 0, 0 }, result.main_command_counts);
     var layered_draws = draws;
-    layered_draws[1].mesh.layered_material_index = 7;
-    layered_draws[3].mesh.layered_material_index = 5;
+    layered_draws[1].mesh.shading = .{ .layered = 7 };
+    layered_draws[3].mesh.shading = .{ .layered = 5 };
     input.draws = &layered_draws;
     const layered_result = buildIndirectBatches(input, scratch, output);
     try std.testing.expectEqual(@as(u32, 8), layered_result.emitted_instance_count);
     try std.testing.expectEqual(@as(u32, 3), layered_result.main_command_count);
-    try std.testing.expectEqual(@as(u32, 2), layered_result.main_command_ordinary_count);
+    try std.testing.expectEqual([_]u32{ 2, 1, 0 }, layered_result.main_command_counts);
     try std.testing.expectEqual(@as(u32, 3), layered_result.shadow_command_count);
     try std.testing.expectEqual(@as(u32, 2), main_commands[0].instance_count);
     try std.testing.expectEqual(@as(u32, 4), main_commands[1].instance_count);
@@ -5574,6 +5752,34 @@ test "buildIndirectBatches groups by mesh, prefixes shadows, and deduplicates mo
     try std.testing.expectEqual(@as(u32, 1), shadow_commands[2].instance_count);
     try std.testing.expectEqual(@as(u32, 5), frame_instances[6].material_index);
     try std.testing.expectEqual(@as(u32, 7), frame_instances[7].material_index);
+
+    // Grounded draws come last. They cast shadows like their own material, and carry both indices.
+    var grounded_draws = draws;
+    grounded_draws[1].mesh.shading = .{ .layered = 7 };
+    grounded_draws[3].mesh.shading = .{ .grounded = 3 };
+    grounded_draws[5].model.ground_contact_index = 9;
+    input.draws = &grounded_draws;
+    const grounded_result = buildIndirectBatches(input, scratch, output);
+    try std.testing.expectEqual(@as(u32, 8), grounded_result.emitted_instance_count);
+    try std.testing.expectEqual(@as(u32, 5), grounded_result.main_command_count);
+    try std.testing.expectEqual([_]u32{ 2, 1, 2 }, grounded_result.main_command_counts);
+    try std.testing.expectEqual(@as(u32, 5), grounded_result.gpu_material_count);
+    // Mesh 0: the pushed mesh, then the model's first primitive. Both cast shadows.
+    try std.testing.expectEqual(@as(u32, 36), main_commands[3].index_count);
+    try std.testing.expectEqual(@as(u32, 5), main_commands[3].first_instance);
+    try std.testing.expectEqual(@as(u32, 2), main_commands[3].instance_count);
+    try std.testing.expectEqual(packGroundedIndices(2, 3), frame_instances[5].material_index);
+    try std.testing.expectEqual(packGroundedIndices(3, 9), frame_instances[6].material_index);
+    // Mesh 2: the model's second primitive, which casts none.
+    try std.testing.expectEqual(@as(u32, 18), main_commands[4].index_count);
+    try std.testing.expectEqual(@as(u32, 7), main_commands[4].first_instance);
+    try std.testing.expectEqual(@as(u32, 1), main_commands[4].instance_count);
+    try std.testing.expectEqual(packGroundedIndices(4, 9), frame_instances[7].material_index);
+    var grounded_shadow_instance_count: u32 = 0;
+    for (shadow_commands[0..@as(usize, grounded_result.shadow_command_count)]) |command| {
+        grounded_shadow_instance_count += command.instance_count;
+    }
+    try std.testing.expectEqual(@as(u32, 4), grounded_shadow_instance_count);
 
     // Hidden from the camera, meshes and models keep their shadows and nothing else.
     var hidden_draws = draws;
@@ -5590,6 +5796,67 @@ test "buildIndirectBatches groups by mesh, prefixes shadows, and deduplicates mo
     try std.testing.expectEqual(@as(u32, 2), hidden_result.shadow_command_count);
     try std.testing.expectEqual(@as(u32, 3), shadow_commands[0].instance_count);
     try std.testing.expectEqual(@as(u32, 1), shadow_commands[1].instance_count);
+}
+
+test "packGroundedIndices matches how the shader takes the indices apart" {
+    const indices = [_][2]u32{ .{ 0, 1 }, .{ 1151, 63 }, .{ 65_535, 65_535 } };
+    for (indices) |pair| {
+        const both = packGroundedIndices(pair[0], pair[1]);
+        try std.testing.expectEqual(pair[0], both & 0xFFFF);
+        try std.testing.expectEqual(pair[1], both >> 16);
+    }
+}
+
+test "packGPUGroundContact measures from the floor and finds the highest ground" {
+    const mask: Renderer.LayerMask = .{
+        .texture = .missing_texture,
+        .bounds = .{ .min_x = 0.0, .min_z = 0.0, .max_x = 1.0, .max_z = 1.0 },
+    };
+    const material: Renderer.MaterialHandle = .default;
+    const layered_materials = [_]LayeredMaterial{
+        .{},
+        .{
+            .base = .{ .material = material, .height_meters = 0.03 },
+            .layers = .{ null, .{ .material = material, .height_meters = 0.06 }, null },
+            .mask = mask,
+            .mask_alpha = .{ .wetness = .{ .water_depth_meters = 0.5 } },
+        },
+        .{
+            .base = .{ .material = material, .height_meters = 0.03 },
+            .mask = mask,
+            .mask_alpha = .{ .layer = .{ .material = material, .height_meters = 0.09 } },
+        },
+    };
+    const flat = packGPUGroundContact(.{
+        .ground = .pack(1, 1),
+        .floor_position = Vec3.init(12.0, 3.0, -7.0),
+        .surface_wetness = 0.5,
+    }, &layered_materials);
+    try std.testing.expectEqual(@as(u32, 1), flat.layered_material_index);
+    try std.testing.expectEqual(@as(f32, 3.0), flat.floor_offset_meters);
+    try std.testing.expectEqual(@as(f32, 0.06), flat.ground_height_meters_max);
+    try std.testing.expectEqual(@as(f32, 0.5), flat.surface_wetness);
+
+    // Any point on a ramp describes the same floor.
+    const normal = Vec3.init(0.0, 0.8, 0.6);
+    const along = Vec3.init(5.0, -3.0, 4.0);
+    const start = Vec3.init(1.0, 2.0, 3.0);
+    const first = packGPUGroundContact(.{
+        .ground = .pack(2, 1),
+        .floor_position = start,
+        .floor_normal = normal,
+    }, &layered_materials);
+    const second = packGPUGroundContact(.{
+        .ground = .pack(2, 1),
+        .floor_position = start.add(along),
+        .floor_normal = normal,
+    }, &layered_materials);
+    try std.testing.expectApproxEqAbs(first.floor_offset_meters, second.floor_offset_meters, 1e-5);
+    try std.testing.expectEqual(@as(f32, 0.09), first.ground_height_meters_max);
+
+    const plain = packGPUGroundContact(.{ .ground = .default }, &layered_materials);
+    try std.testing.expectEqual(@as(u32, 0), plain.layered_material_index);
+    try std.testing.expectEqual(@as(f32, 0.0), plain.ground_height_meters_max);
 }
 
 test "buildIndirectBatches 3-way frustum culling splits shadow_only, both, and camera_only" {
@@ -5733,16 +6000,16 @@ test "buildIndirectBatches 3-way frustum culling splits shadow_only, both, and c
         },
     };
 
-    var mesh_shadow_only_counts: [2]u32 = undefined;
-    var mesh_both_counts: [2]u32 = undefined;
-    var mesh_camera_only_counts: [2]u32 = undefined;
-    var mesh_shadow_only_cursors: [2]u32 = undefined;
-    var mesh_both_cursors: [2]u32 = undefined;
-    var mesh_camera_only_cursors: [2]u32 = undefined;
+    var mesh_shadow_only_counts: [static_batches_per_mesh]u32 = undefined;
+    var mesh_both_counts: [static_batches_per_mesh]u32 = undefined;
+    var mesh_camera_only_counts: [static_batches_per_mesh]u32 = undefined;
+    var mesh_shadow_only_cursors: [static_batches_per_mesh]u32 = undefined;
+    var mesh_both_cursors: [static_batches_per_mesh]u32 = undefined;
+    var mesh_camera_only_cursors: [static_batches_per_mesh]u32 = undefined;
     var instance_visibility: [5]InstanceVisibility = undefined;
     var frame_instances: [5]GPUInstance = undefined;
-    var main_commands: [2]vk.DrawIndexedIndirectCommand = undefined;
-    var shadow_commands: [2]vk.DrawIndexedIndirectCommand = undefined;
+    var main_commands: [static_batches_per_mesh]vk.DrawIndexedIndirectCommand = undefined;
+    var shadow_commands: [static_batches_per_mesh]vk.DrawIndexedIndirectCommand = undefined;
 
     const result = buildIndirectBatches(
         .{
