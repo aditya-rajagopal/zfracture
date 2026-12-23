@@ -631,11 +631,123 @@ pub const Material = struct {
     // Parallax Occlusion Mapping on flat ARPG floors.
     /// When false, geometry using this material casts neither sun nor point-light shadows.
     cast_shadows: bool = true,
+    /// Hides the repeats of the textures by reading them at a random offset per hexagon. Takes up
+    /// to three times the texture reads where hexagons meet. The higher one shows there, so this
+    /// needs height in the alpha of `orm_texture`: without it, the borders are straight lines. Only
+    /// for textures without distinct shapes, such as mud or moss: cobblestones and bricks would be
+    /// cut in half, and textures laid out for one mesh, such as a character's, would be scrambled.
+    hex_tiling: bool = false,
+    /// Largest share by which slow noise brightens or darkens `base_color`, in `[0, 1)`. Breaks up
+    /// large surfaces that would otherwise have one even tone.
+    brightness_variation: f32 = 0.0,
+    /// Size of the light and dark patches, in repeats of the texture.
+    brightness_variation_repeats: f32 = 2.5,
     /// When false, global illumination ignores the light this surface gives off, though the surface
     /// still blocks light. For small emitters with their own `PointLight3D`, whose exact light and
     /// highlight would otherwise be doubled by GI's approximate ones.
     lights_indirect: bool = true,
 };
+
+/// Opaque handle to a per-frame layered material pushed via `CommandBuffer3D.pushLayeredMaterial`.
+/// Packed like `MaterialHandle`, but a type of its own: layers cannot nest, and characters would
+/// drag the ground's mask along as they walk.
+pub const LayeredMaterialHandle = enum(u64) {
+    /// The default material without any layers.
+    default = 0,
+    _,
+
+    pub fn pack(slot_index: u32, frame_generation: u32) LayeredMaterialHandle {
+        assert(slot_index > 0);
+        assert(frame_generation > 0);
+        const raw: u64 = (@as(u64, frame_generation) << 32) | @as(u64, slot_index);
+        const handle: LayeredMaterialHandle = @fromBackingInt(raw);
+        assert(handle != .default);
+        return handle;
+    }
+
+    pub fn slotIndex(self: LayeredMaterialHandle) u32 {
+        return @truncate(@backingInt(self));
+    }
+
+    pub fn frameGeneration(self: LayeredMaterialHandle) u32 {
+        return @truncate(@backingInt(self) >> 32);
+    }
+};
+
+/// A rectangle on the ground, in world meters.
+pub const BoundsXZ = struct {
+    min_x: f32,
+    min_z: f32,
+    max_x: f32,
+    max_z: f32,
+};
+
+/// How much of each layer lies where, for one stretch of the world, seen from above. One mask can
+/// serve a whole level: every `LayeredMaterial` decides which materials its channels stand for.
+pub const LayerMask = struct {
+    /// Red, green and blue hold the amounts of layers 0, 1 and 2, from 0 (none) to 1 (covers
+    /// everything below it). `LayeredMaterial.mask_alpha` decides what alpha holds. A texel can
+    /// span 20 cm or more, because the height maps of the layers supply the detail along the edges.
+    /// Its edge continues outward.
+    texture: TextureLinear,
+    /// The part of the world the texture covers, whatever is drawn with it.
+    bounds: BoundsXZ,
+};
+
+/// A material and how it lies on the ground. Its textures are projected from above onto the world's
+/// X and Z axes, so they continue across meshes and ignore mesh UVs. Steep faces smear.
+pub const MaterialLayer = struct {
+    /// Reads the alpha of `orm_texture` as height: 0 is the lowest point, 1 the highest.
+    material: MaterialHandle = .default,
+    meters_per_repeat: f32 = 1.0,
+    /// Height between the lowest and the highest point. Taller layers poke further out of others.
+    height_meters: f32 = 0.0,
+    /// How wet rain leaves the surface, however high above the water it is: 0 is dry and 1 is
+    /// soaked. Makes it darker, shinier and less bumpy, which suits stone better than moss.
+    surface_wetness: f32 = 0.0,
+};
+
+/// Ground made of a base and up to three layers on top of it, blended by height: stones rise out
+/// of mud one by one instead of fading in. Either water or a fourth layer comes on top.
+/// Draw with `CommandBuffer3D.pushMeshLayered`.
+/// Shadows and `lights_indirect` follow the base material.
+pub const LayeredMaterial = struct {
+    pub const layer_count_max: u32 = 3;
+
+    /// What the mask's alpha stands for. The mask has no room for both water and a fourth layer.
+    /// Materials that share a mask can differ in this, but keep a wall between them: where the mask
+    /// fades from one to the other, wetness would show up as a texture.
+    pub const MaskAlpha = union(enum) {
+        unused,
+        /// The water level, from 0 (dry) over damp ground to 1 (deepest).
+        wetness: struct {
+            /// How far water reaches above the lowest point of the ground where wetness is 1.
+            water_depth_meters: f32,
+            /// How fast mud in the water hides the ground below it. At 25, water of 16 mm hides a
+            /// third of it, and water of 40 mm almost two thirds.
+            water_murkiness_per_meter: f32 = 25.0,
+        },
+        /// The amount of a fourth layer, which covers the others.
+        layer: MaterialLayer,
+    };
+
+    base: MaterialLayer = .{},
+    /// Applied in order: a later layer covers earlier ones.
+    layers: [layer_count_max]?MaterialLayer = @splat(null),
+    /// Required by `layers` and `mask_alpha`.
+    mask: ?LayerMask = null,
+    mask_alpha: MaskAlpha = .unused,
+};
+
+// @TODO(adi): Add flowing water. It needs its own material and its own mesh.
+// Start with a mesh strip that follows the stream and scroll the ripple normal map along it.
+// If water has to go around rocks or two streams have to join, use a flow map instead:
+// - Small texture over the water. R and G are the flow direction in X and Z. Length is the speed.
+// - Split the water into hexagons. Each one reads the flow map once at its center and scrolls its
+//   ripples that way. Blend the 3 nearest hexagons.
+// - Hexagons should be bigger than a ripple and smaller than a bend. Try 0.5 to 1 m.
+// - Fill the flow map when the level loads. If a level tile is rotated, rotate its directions too.
+// Talk: https://www.youtube.com/watch?v=Qxn7p2Hdqy0&t=602
 
 pub const ProjectionKind = enum(u32) {
     perspective = 0,
@@ -1290,6 +1402,7 @@ pub const FrameReport = struct {
     dropped_instance_count: u32 = 0,
     dropped_skinned_instance_count: u32 = 0,
     dropped_material_count: u32 = 0,
+    dropped_layered_material_count: u32 = 0,
     dropped_skin_pose_count: u32 = 0,
     dropped_point_light_count: u32 = 0,
     shadow_rejected: ?ShadowRejection = null,
@@ -1339,6 +1452,10 @@ pub const Scene3DConfig = struct {
     /// `.default`). Exceeding this limit panics in debug builds and falls back to `.default` in
     /// release builds.
     material_capacity: u32 = 512,
+    /// Maximum per-frame layered materials pushed via `CommandBuffer3D.pushLayeredMaterial`
+    /// (including slot 0 `.default`). Exceeding this limit panics in debug builds and falls back to
+    /// `.default` in release builds.
+    layered_material_capacity: u32 = 32,
     /// Maximum expanded rigid 3D mesh instances emitted per frame (each `pushModel` expands into
     /// `modelPrimitiveCount(model)` instances). Exceeding this limit panics in debug builds and
     /// drops excess instances in release builds.
@@ -1371,7 +1488,9 @@ pub const DrawCommand3D = union(enum) {
     mesh: struct {
         mesh: MeshHandle,
         transform: Transform,
+        /// For a layered material, the base, which decides about shadows.
         material_index: u32,
+        layered_material_index: ?u32 = null,
         is_hidden_from_camera: bool = false,
     },
     model: struct {
@@ -1406,6 +1525,9 @@ pub const CommandBuffer3D = struct {
     material_count: u32 = 0,
     material_generation: u32 = 0,
     dropped_material_count: u32 = 0,
+    layered_materials: []LayeredMaterial = &.{},
+    layered_material_count: u32 = 0,
+    dropped_layered_material_count: u32 = 0,
     instance_capacity: u32 = 0,
     instance_count: u32 = 0,
     dropped_instance_count: u32 = 0,
@@ -1457,6 +1579,8 @@ pub const CommandBuffer3D = struct {
         assert(self.skinned_draws.len <= std.math.maxInt(u32));
         assert(self.materials.len >= 2);
         assert(self.materials.len <= std.math.maxInt(u32));
+        assert(self.layered_materials.len >= 2);
+        assert(self.layered_materials.len <= std.math.maxInt(u32));
         assert(self.joint_matrices.len > 0);
         assert(self.joint_matrices.len <= std.math.maxInt(u32) - skin_joint_count_max);
         assert(self.skin_poses.len >= 2);
@@ -1480,6 +1604,9 @@ pub const CommandBuffer3D = struct {
         self.material_generation +%= 1;
         if (self.material_generation == 0) self.material_generation = 1;
         self.dropped_material_count = 0;
+        self.layered_materials[0] = .{};
+        self.layered_material_count = 1;
+        self.dropped_layered_material_count = 0;
         self.instance_capacity = @intCast(self.draws.len);
         self.instance_count = 0;
         self.dropped_instance_count = 0;
@@ -1544,6 +1671,42 @@ pub const CommandBuffer3D = struct {
         self.materials[@as(usize, slot_index)] = material;
         self.material_count += 1;
         return MaterialHandle.pack(slot_index, self.material_generation);
+    }
+
+    /// Registers a per-frame layered material, made of materials pushed this frame, and returns its
+    /// handle for `pushMeshLayered`.
+    pub fn pushLayeredMaterial(
+        self: *CommandBuffer3D,
+        layered_material: LayeredMaterial,
+    ) LayeredMaterialHandle {
+        assert(self.width > 0);
+        assert(self.height > 0);
+        assert(self.layered_material_count >= 1);
+        assert(self.layered_material_count <= self.layered_materials.len);
+        assert(self.material_generation > 0);
+        assertLayeredMaterialValid(layered_material);
+
+        if (self.layered_material_count >= self.layered_materials.len) {
+            if (builtin.mode == .debug) @panic("3D layered material capacity exceeded");
+            self.dropped_layered_material_count +|= 1;
+            return .default;
+        }
+
+        // The renderer reads slots straight from the stored handles, so stale ones end here.
+        var stored = layered_material;
+        stored.base.material = self.resolveMaterialHandle(layered_material.base.material);
+        for (&stored.layers) |*slot| {
+            if (slot.*) |*layer| layer.material = self.resolveMaterialHandle(layer.material);
+        }
+        switch (stored.mask_alpha) {
+            .unused, .wetness => {},
+            .layer => |*layer| layer.material = self.resolveMaterialHandle(layer.material),
+        }
+
+        const slot_index = self.layered_material_count;
+        self.layered_materials[@as(usize, slot_index)] = stored;
+        self.layered_material_count += 1;
+        return LayeredMaterialHandle.pack(slot_index, self.material_generation);
     }
 
     /// Uploads a per-frame posed joint palette and returns its handle for subsequent
@@ -1641,7 +1804,26 @@ pub const CommandBuffer3D = struct {
     ) void {
         assert(self.material_count >= 1);
         assert(self.material_generation > 0);
-        self.appendMeshDraw(mesh, transform, self.resolveMaterialIndex(material), false);
+        self.appendMeshDraw(mesh, transform, .{
+            .material_index = self.resolveMaterialIndex(material),
+        });
+    }
+
+    /// `pushMesh` for ground made of several materials.
+    pub fn pushMeshLayered(
+        self: *CommandBuffer3D,
+        mesh: MeshHandle,
+        transform: Transform,
+        layered_material: LayeredMaterialHandle,
+    ) void {
+        assert(self.layered_material_count >= 1);
+        assert(self.material_generation > 0);
+        const layered_material_index = self.resolveLayeredMaterialIndex(layered_material);
+        const base = self.layered_materials[@as(usize, layered_material_index)].base;
+        self.appendMeshDraw(mesh, transform, .{
+            .material_index = base.material.slotIndex(),
+            .layered_material_index = layered_material_index,
+        });
     }
 
     /// Submits a mesh that blocks sunlight but that the camera does not see, such as the roof over
@@ -1655,19 +1837,28 @@ pub const CommandBuffer3D = struct {
         assert(self.material_generation > 0);
         const default_material_index = self.resolveMaterialIndex(.default);
         assert(self.materials[@as(usize, default_material_index)].cast_shadows);
-        self.appendMeshDraw(mesh, transform, default_material_index, true);
+        self.appendMeshDraw(mesh, transform, .{
+            .material_index = default_material_index,
+            .is_hidden_from_camera = true,
+        });
     }
+
+    const MeshDrawOptions = struct {
+        material_index: u32,
+        layered_material_index: ?u32 = null,
+        is_hidden_from_camera: bool = false,
+    };
 
     fn appendMeshDraw(
         self: *CommandBuffer3D,
         mesh: MeshHandle,
         transform: Transform,
-        material_index: u32,
-        is_hidden_from_camera: bool,
+        options: MeshDrawOptions,
     ) void {
         assert(self.width > 0);
         assert(self.height > 0);
-        assert(material_index < self.material_count);
+        assert(options.material_index < self.material_count);
+        if (options.layered_material_index) |index| assert(index < self.layered_material_count);
         assertTransformValid(transform);
 
         if (self.instance_count >= self.instance_capacity) {
@@ -1681,8 +1872,9 @@ pub const CommandBuffer3D = struct {
             .mesh = .{
                 .mesh = mesh,
                 .transform = transform,
-                .material_index = material_index,
-                .is_hidden_from_camera = is_hidden_from_camera,
+                .material_index = options.material_index,
+                .layered_material_index = options.layered_material_index,
+                .is_hidden_from_camera = options.is_hidden_from_camera,
             },
         };
         self.draw_count += 1;
@@ -1815,32 +2007,50 @@ pub const CommandBuffer3D = struct {
 
     fn resolveMaterialIndex(self: *const CommandBuffer3D, material: MaterialHandle) u32 {
         if (material == .default) return 0;
-        const slot_index = material.slotIndex();
-        assert(slot_index > 0);
-        assert(material.frameGeneration() == self.material_generation);
-        assert(slot_index < self.material_count);
-        // In release builds, reject stale or out-of-range handles cleanly back to `.default`.
-        return resolveFrameHandleSlot(
-            slot_index,
+        const slot_index = resolveFrameHandleSlot(
+            material.slotIndex(),
             material.frameGeneration(),
             self.material_count,
             self.material_generation,
         );
+        if (slot_index == 0 and builtin.mode == .debug) @panic("Stale or invalid MaterialHandle");
+        return slot_index;
+    }
+
+    fn resolveMaterialHandle(
+        self: *const CommandBuffer3D,
+        material: MaterialHandle,
+    ) MaterialHandle {
+        return if (self.resolveMaterialIndex(material) == 0) .default else material;
+    }
+
+    fn resolveLayeredMaterialIndex(
+        self: *const CommandBuffer3D,
+        layered_material: LayeredMaterialHandle,
+    ) u32 {
+        if (layered_material == .default) return 0;
+        const slot_index = resolveFrameHandleSlot(
+            layered_material.slotIndex(),
+            layered_material.frameGeneration(),
+            self.layered_material_count,
+            self.material_generation,
+        );
+        if (slot_index == 0 and builtin.mode == .debug) {
+            @panic("Stale or invalid LayeredMaterialHandle");
+        }
+        return slot_index;
     }
 
     fn resolveSkinSlot(self: *const CommandBuffer3D, skin: SkinHandle) u32 {
         if (skin == .bind_pose) return 0;
-        const slot_index = skin.slotIndex();
-        assert(slot_index > 0);
-        assert(skin.frameGeneration() == self.skin_generation);
-        assert(slot_index < self.skin_pose_count);
-        // In release builds, reject stale or out-of-range handles cleanly back to `.bind_pose`.
-        return resolveFrameHandleSlot(
-            slot_index,
+        const slot_index = resolveFrameHandleSlot(
+            skin.slotIndex(),
             skin.frameGeneration(),
             self.skin_pose_count,
             self.skin_generation,
         );
+        if (slot_index == 0 and builtin.mode == .debug) @panic("Stale or invalid SkinHandle");
+        return slot_index;
     }
 
     /// Switches into the 2D UI overlay pass rendered on top of the 3D scene and returns the
@@ -1886,6 +2096,12 @@ pub const CommandBuffer3D = struct {
         assert(self.material_count >= 1);
         assert(self.material_count <= self.materials.len);
         return self.materials[0..@as(usize, self.material_count)];
+    }
+
+    pub fn layeredMaterialSlice(self: *const CommandBuffer3D) []const LayeredMaterial {
+        assert(self.layered_material_count >= 1);
+        assert(self.layered_material_count <= self.layered_materials.len);
+        return self.layered_materials[0..@as(usize, self.layered_material_count)];
     }
 
     pub fn skinPoseSlice(self: *const CommandBuffer3D) []const SkinPoseSpan {
@@ -1985,6 +2201,9 @@ fn assertCharacterLightValid(light: CharacterLight3D) void {
     }
 }
 
+/// Returns slot 0, the fallback, for a handle from another frame or out of range. Callers must not
+/// `assert` first that the handle is valid: fast and small builds take an `assert` as a promise,
+/// and drop the check in here.
 fn resolveFrameHandleSlot(
     slot_index: u32,
     handle_generation: u32,
@@ -2005,6 +2224,43 @@ fn assertMaterialValid(material: Material) void {
     assert(std.math.isFinite(material.normal_scale));
     assert(material.occlusion_strength >= 0.0);
     assert(material.occlusion_strength <= 1.0);
+    assert(material.brightness_variation >= 0.0);
+    assert(material.brightness_variation < 1.0);
+    assertFinitePositive(material.brightness_variation_repeats);
+}
+
+fn assertLayeredMaterialValid(layered_material: LayeredMaterial) void {
+    assertMaterialLayerValid(layered_material.base);
+    for (layered_material.layers) |slot| {
+        const layer = slot orelse continue;
+        assertMaterialLayerValid(layer);
+        assert(layered_material.mask != null);
+    }
+    switch (layered_material.mask_alpha) {
+        .unused => {},
+        .wetness => |wetness| {
+            assertFinitePositive(wetness.water_depth_meters);
+            assertFiniteNonNegative(wetness.water_murkiness_per_meter);
+            assert(layered_material.mask != null);
+        },
+        .layer => |layer| {
+            assertMaterialLayerValid(layer);
+            assert(layered_material.mask != null);
+        },
+    }
+
+    const mask = layered_material.mask orelse return;
+    assert(std.math.isFinite(mask.bounds.min_x));
+    assert(std.math.isFinite(mask.bounds.min_z));
+    assertFinitePositive(mask.bounds.max_x - mask.bounds.min_x);
+    assertFinitePositive(mask.bounds.max_z - mask.bounds.min_z);
+}
+
+fn assertMaterialLayerValid(layer: MaterialLayer) void {
+    assertFinitePositive(layer.meters_per_repeat);
+    assertFiniteNonNegative(layer.height_meters);
+    assert(layer.surface_wetness >= 0.0);
+    assert(layer.surface_wetness <= 1.0);
 }
 
 fn assertFinitePositive(value: f32) void {
@@ -2360,10 +2616,193 @@ test "GIProbeSpacing.resolvePixels keeps auto at 8 px and honors explicit overri
     try std.testing.expectEqual(@as(u32, 16), GIProbeSpacing.coarse_16px.resolvePixels());
 }
 
+test "CommandBuffer3D.pushLayeredMaterial keeps its own slots and pairs with pushMeshLayered" {
+    var draws: [4]DrawCommand3D = undefined;
+    var skinned_draws: [1]SkinnedDrawCommand3D = undefined;
+    var materials: [4]Material = undefined;
+    var layered_materials: [3]LayeredMaterial = undefined;
+    var joint_matrices: [1]Mat4 = undefined;
+    var skin_poses: [2]SkinPoseSpan = undefined;
+    var overlay: CommandBuffer = .{
+        .commands = try std.ArrayList(Command).initCapacity(std.testing.allocator, 1),
+    };
+    defer overlay.commands.deinit(std.testing.allocator);
+    var buffer: CommandBuffer3D = .{
+        .draws = &draws,
+        .skinned_draws = &skinned_draws,
+        .materials = &materials,
+        .layered_materials = &layered_materials,
+        .joint_matrices = &joint_matrices,
+        .skin_poses = &skin_poses,
+    };
+    const view: View3D = .{
+        .view_matrix = Mat4.identity,
+        .projection_matrix = Mat4.identity,
+        .view_projection = Mat4.identity,
+        .camera_position = Vec3.zero,
+        .projection = .perspective,
+        .clip_near = 0.5,
+        .clip_far = 50.0,
+    };
+    buffer.reset(640, 360, .black, view, &.{}, &.{}, &overlay);
+    try std.testing.expectEqual(@as(usize, 1), buffer.layeredMaterialSlice().len);
+    try std.testing.expectEqual(LayeredMaterial{}, buffer.layeredMaterialSlice()[0]);
+
+    const mud = buffer.pushMaterial(.{ .hex_tiling = true, .cast_shadows = false });
+    const cobble = buffer.pushMaterial(.{ .roughness = 0.8 });
+    const mask: LayerMask = .{
+        .texture = .missing_texture,
+        .bounds = .{ .min_x = -5.0, .min_z = -5.0, .max_x = 5.0, .max_z = 5.0 },
+    };
+    const ground = buffer.pushLayeredMaterial(.{
+        .base = .{ .material = mud, .meters_per_repeat = 1.2, .height_meters = 0.03 },
+        .layers = .{ null, .{ .material = cobble, .height_meters = 0.05 }, null },
+        .mask = mask,
+        .mask_alpha = .{ .wetness = .{ .water_depth_meters = 0.02 } },
+    });
+    // Rain wets the ground without a mask. Only standing water needs one.
+    const plain = buffer.pushLayeredMaterial(.{
+        .base = .{ .material = cobble, .surface_wetness = 0.5 },
+    });
+    try std.testing.expectEqual(@as(u32, 1), ground.slotIndex());
+    try std.testing.expectEqual(@as(u32, 1), ground.frameGeneration());
+    try std.testing.expectEqual(@as(u32, 2), plain.slotIndex());
+    const stored = buffer.layeredMaterialSlice();
+    try std.testing.expectEqual(@as(usize, 3), stored.len);
+    try std.testing.expectEqual(mud, stored[1].base.material);
+    try std.testing.expectEqual(null, stored[1].layers[0]);
+    try std.testing.expectEqual(cobble, stored[1].layers[1].?.material);
+    try std.testing.expectEqual(@as(f32, 0.0), stored[1].base.surface_wetness);
+    try std.testing.expectEqual(@as(f32, 0.5), stored[2].base.surface_wetness);
+    try std.testing.expectEqual(null, stored[2].mask);
+    try std.testing.expectEqual(.unused, std.meta.activeTag(stored[2].mask_alpha));
+    try std.testing.expectEqual(@as(f32, 0.02), stored[1].mask_alpha.wetness.water_depth_meters);
+    // Ordinary materials are counted on their own.
+    try std.testing.expectEqual(@as(usize, 3), buffer.materialSlice().len);
+
+    // The draw keeps the base material's index, which decides about shadows.
+    const mesh_zero: MeshHandle = @fromBackingInt(0);
+    buffer.pushMeshLayered(mesh_zero, Transform.identity, ground);
+    buffer.pushMeshLayered(mesh_zero, Transform.identity, .default);
+    buffer.pushMesh(mesh_zero, Transform.identity, cobble);
+    const pushed = buffer.drawSlice();
+    try std.testing.expectEqual(@as(usize, 3), pushed.len);
+    try std.testing.expectEqual(mud.slotIndex(), pushed[0].mesh.material_index);
+    try std.testing.expectEqual(@as(?u32, 1), pushed[0].mesh.layered_material_index);
+    try std.testing.expectEqual(@as(u32, 0), pushed[1].mesh.material_index);
+    try std.testing.expectEqual(@as(?u32, 0), pushed[1].mesh.layered_material_index);
+    try std.testing.expectEqual(cobble.slotIndex(), pushed[2].mesh.material_index);
+    try std.testing.expectEqual(@as(?u32, null), pushed[2].mesh.layered_material_index);
+    try std.testing.expectEqual(@as(u32, 0), buffer.dropped_layered_material_count);
+
+    // Debug builds panic when the table is full, or when a handle comes from another frame.
+    if (builtin.mode != .debug) {
+        try std.testing.expectEqual(
+            LayeredMaterialHandle.default,
+            buffer.pushLayeredMaterial(.{}),
+        );
+        try std.testing.expectEqual(@as(u32, 1), buffer.dropped_layered_material_count);
+    }
+
+    buffer.reset(640, 360, .black, view, &.{}, &.{}, &overlay);
+    try std.testing.expectEqual(@as(usize, 1), buffer.layeredMaterialSlice().len);
+    try std.testing.expectEqual(@as(u32, 0), buffer.dropped_layered_material_count);
+    const next_frame = buffer.pushLayeredMaterial(.{});
+    try std.testing.expectEqual(@as(u32, 1), next_frame.slotIndex());
+    try std.testing.expect(next_frame != ground);
+}
+
+test "CommandBuffer3D replaces handles from another frame with the defaults" {
+    var draws: [8]DrawCommand3D = undefined;
+    var skinned_draws: [4]SkinnedDrawCommand3D = undefined;
+    var materials: [4]Material = undefined;
+    var layered_materials: [8]LayeredMaterial = undefined;
+    var joint_matrices: [4]Mat4 = undefined;
+    var skin_poses: [4]SkinPoseSpan = undefined;
+    var overlay: CommandBuffer = .{
+        .commands = try std.ArrayList(Command).initCapacity(std.testing.allocator, 1),
+    };
+    defer overlay.commands.deinit(std.testing.allocator);
+    var buffer: CommandBuffer3D = .{
+        .draws = &draws,
+        .skinned_draws = &skinned_draws,
+        .materials = &materials,
+        .layered_materials = &layered_materials,
+        .joint_matrices = &joint_matrices,
+        .skin_poses = &skin_poses,
+    };
+    const view: View3D = .{
+        .view_matrix = Mat4.identity,
+        .projection_matrix = Mat4.identity,
+        .view_projection = Mat4.identity,
+        .camera_position = Vec3.zero,
+        .projection = .perspective,
+        .clip_near = 0.5,
+        .clip_far = 50.0,
+    };
+    buffer.reset(640, 360, .black, view, &.{}, &.{}, &overlay);
+    const old_material = buffer.pushMaterial(.{});
+    const old_layered = buffer.pushLayeredMaterial(.{});
+    const old_skin = buffer.pushSkinPose(&.{Mat4.identity});
+
+    // The same slots are taken again, so only the frame tells the handles apart.
+    buffer.reset(640, 360, .black, view, &.{}, &.{}, &overlay);
+    const material = buffer.pushMaterial(.{});
+    _ = buffer.pushSkinPose(&.{Mat4.identity});
+    const mask: LayerMask = .{
+        .texture = .missing_texture,
+        .bounds = .{ .min_x = 0.0, .min_z = 0.0, .max_x = 1.0, .max_z = 1.0 },
+    };
+    _ = buffer.pushLayeredMaterial(.{
+        .base = .{ .material = material },
+        .mask = mask,
+        .mask_alpha = .{ .layer = .{ .material = material } },
+    });
+    const kept = buffer.layeredMaterialSlice()[1];
+    try std.testing.expectEqual(material, kept.base.material);
+    try std.testing.expectEqual(material, kept.mask_alpha.layer.material);
+
+    // Debug builds panic instead.
+    if (builtin.mode == .debug) return;
+
+    const mesh: MeshHandle = @fromBackingInt(0);
+    const generation = buffer.material_generation;
+    for ([_]MaterialHandle{ old_material, MaterialHandle.pack(99, generation) }) |bad| {
+        buffer.pushMesh(mesh, Transform.identity, bad);
+        const draw = buffer.drawSlice()[buffer.drawSlice().len - 1];
+        try std.testing.expectEqual(@as(u32, 0), draw.mesh.material_index);
+
+        const handle = buffer.pushLayeredMaterial(.{
+            .base = .{ .material = bad },
+            .layers = .{ .{ .material = bad }, null, null },
+            .mask = mask,
+            .mask_alpha = .{ .layer = .{ .material = bad } },
+        });
+        const stored = buffer.layeredMaterialSlice()[@as(usize, handle.slotIndex())];
+        try std.testing.expectEqual(MaterialHandle.default, stored.base.material);
+        try std.testing.expectEqual(MaterialHandle.default, stored.layers[0].?.material);
+        try std.testing.expectEqual(MaterialHandle.default, stored.mask_alpha.layer.material);
+    }
+    const old_and_out_of_range =
+        [_]LayeredMaterialHandle{ old_layered, LayeredMaterialHandle.pack(99, generation) };
+    for (old_and_out_of_range) |bad| {
+        buffer.pushMeshLayered(mesh, Transform.identity, bad);
+        const draw = buffer.drawSlice()[buffer.drawSlice().len - 1];
+        try std.testing.expectEqual(@as(?u32, 0), draw.mesh.layered_material_index);
+    }
+    const skinned_mesh: SkinnedMeshHandle = @fromBackingInt(0);
+    for ([_]SkinHandle{ old_skin, SkinHandle.pack(99, buffer.skin_generation) }) |bad| {
+        buffer.pushSkinnedMesh(skinned_mesh, Transform.identity, material, bad);
+        const draw = buffer.skinnedDrawSlice()[buffer.skinnedDrawSlice().len - 1];
+        try std.testing.expectEqual(@as(u32, 0), draw.mesh.skin_slot);
+    }
+}
+
 test "CommandBuffer3D.pushMaterial reserves default slot 0 and pairs with pushMesh" {
     var draws: [8]DrawCommand3D = undefined;
     var skinned_draws: [8]SkinnedDrawCommand3D = undefined;
     var materials: [4]Material = undefined;
+    var layered_materials: [3]LayeredMaterial = undefined;
     var joint_matrices: [16]Mat4 = undefined;
     var skin_poses: [4]SkinPoseSpan = undefined;
     var overlay: CommandBuffer = .{
@@ -2375,6 +2814,7 @@ test "CommandBuffer3D.pushMaterial reserves default slot 0 and pairs with pushMe
         .draws = &draws,
         .skinned_draws = &skinned_draws,
         .materials = &materials,
+        .layered_materials = &layered_materials,
         .joint_matrices = &joint_matrices,
         .skin_poses = &skin_poses,
     };
@@ -2495,6 +2935,7 @@ test "CommandBuffer3D.pushPointLight culls, keeps the closest lights, and downgr
     var draws: [4]DrawCommand3D = undefined;
     var skinned_draws: [4]SkinnedDrawCommand3D = undefined;
     var materials: [4]Material = undefined;
+    var layered_materials: [3]LayeredMaterial = undefined;
     var joint_matrices: [16]Mat4 = undefined;
     var skin_poses: [4]SkinPoseSpan = undefined;
     var unshadowed_lights: [2]PointLightEntry = undefined;
@@ -2508,6 +2949,7 @@ test "CommandBuffer3D.pushPointLight culls, keeps the closest lights, and downgr
         .draws = &draws,
         .skinned_draws = &skinned_draws,
         .materials = &materials,
+        .layered_materials = &layered_materials,
         .joint_matrices = &joint_matrices,
         .skin_poses = &skin_poses,
         .unshadowed_point_lights = &unshadowed_lights,

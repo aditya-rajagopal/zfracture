@@ -45,6 +45,9 @@ pub const DungeonAssets = struct {
     courtyard_wet_normal: fr.TextureLinear,
     bricks: PBRTextureSet,
     mud: PBRTextureSet,
+    stones: PBRTextureSet,
+    moss: PBRTextureSet,
+    garden_mask: Renderer.LayerMask,
     marble: PBRTextureSet,
     metal: PBRTextureSet,
     font: fr.TexturePremultipliedSRGB,
@@ -58,7 +61,14 @@ pub const metal_meters_per_tile: f32 = 2.2;
 pub const marble_meters_per_tile: f32 = 3.0;
 // The scan contains bootprints, which are life-size (~0.34 m) at this scale.
 pub const mud_meters_per_tile: f32 = 1.2;
+const stones_meters_per_tile: f32 = 2.8;
+const moss_meters_per_tile: f32 = 2.0;
 const garden_ground_size_meters: f32 = 100.0;
+const garden_ground_center_z: f32 = 10.0;
+/// The garden path starts here, below the courtyard floor.
+const garden_path_start_z: f32 = 6.0;
+/// Middle of the clearing next to the garden path, where people camp.
+pub const camp_center: Vec3 = .{ .x = -4.7, .y = 0.0, .z = 10.8 };
 
 pub const WallSegment = struct {
     center_x: f32,
@@ -155,7 +165,7 @@ const courtyard_floor_transform = floorTransform(0.0, 0.0, 14.0, 12.0);
 const shrine_floor_transform = floorTransform(0.0, -10.5, 14.0, 9.0);
 /// Open ground around the building and under it, a centimeter below the room floors that cover it.
 const garden_ground_transform = Transform.init(
-    Vec3.init(0.0, -0.21, 10.0),
+    Vec3.init(0.0, -0.21, garden_ground_center_z),
     Quaternion.identity,
     Vec3.init(garden_ground_size_meters, 0.4, garden_ground_size_meters),
 );
@@ -390,6 +400,25 @@ pub fn loadDungeonAssets(
         "assets/textures/pbr/mud_orm.png",
         "assets/textures/pbr/mud_normal.png",
     );
+    const stones = loadPBRTextureSet(
+        io,
+        gpa,
+        renderer,
+        &png_scratch_arena,
+        "assets/textures/pbr/stones_color.png",
+        "assets/textures/pbr/stones_orm.png",
+        "assets/textures/pbr/stones_normal.png",
+    );
+    const moss = loadPBRTextureSet(
+        io,
+        gpa,
+        renderer,
+        &png_scratch_arena,
+        "assets/textures/pbr/moss_color.png",
+        "assets/textures/pbr/moss_orm.png",
+        "assets/textures/pbr/moss_normal.png",
+    );
+    const garden_mask = try generateGardenMask(renderer, &png_scratch_arena);
     const marble = loadPBRTextureSet(
         io,
         gpa,
@@ -508,6 +537,9 @@ pub fn loadDungeonAssets(
         .courtyard_wet_normal = procedural_surface.courtyard_wet_normal,
         .bricks = bricks,
         .mud = mud,
+        .stones = stones,
+        .moss = moss,
+        .garden_mask = garden_mask,
         .marble = marble,
         .metal = metal,
         .font = font,
@@ -553,6 +585,82 @@ fn bakeBoxes(height_map: *HeightMap, transforms: []const Transform) void {
     }
 }
 
+/// Wet mud with a cobblestone path, moss over both, and puddles in the hollows.
+fn pushGardenGround(
+    command_buffer: *CommandBuffer3D,
+    assets: DungeonAssets,
+) Renderer.LayeredMaterialHandle {
+    const mud = command_buffer.pushMaterial(.{
+        .base_color = .{ 1.0, 1.0, 1.0, 1.0 },
+        .roughness = 0.95,
+        .metallic = 0.0,
+        .normal_scale = 0.60,
+        .occlusion_strength = 0.85,
+        .base_color_texture = assets.mud.base_color,
+        .orm_texture = assets.mud.orm,
+        .normal_texture = assets.mud.normal,
+        .hex_tiling = true,
+        .brightness_variation = 0.25,
+    });
+    const stones = command_buffer.pushMaterial(.{
+        .base_color = .{ 0.46, 0.39, 0.29, 1.0 },
+        .roughness = 1.0,
+        .metallic = 0.0,
+        // Twice the real bumps, because stones cast no shadows on each other.
+        .normal_scale = 2.0,
+        .occlusion_strength = 0.85,
+        .base_color_texture = assets.stones.base_color,
+        .orm_texture = assets.stones.orm,
+        .normal_texture = assets.stones.normal,
+        // No hex tiling: it would cut stones in half. The bends, the moss and the changes in
+        // brightness hide the repeats.
+        .brightness_variation = 0.15,
+    });
+    const moss = command_buffer.pushMaterial(.{
+        .base_color = .{ 0.80, 0.66, 0.55, 1.0 },
+        .roughness = 1.0,
+        .metallic = 0.0,
+        // From this camera, the texture's own bumps are five times as weak as the mud's.
+        .normal_scale = 2.8,
+        // The texture is dark all over, and point lights fade out where occlusion is strong: at 0.9
+        // the campfire does not light the moss at all.
+        .occlusion_strength = 0.5,
+        .base_color_texture = assets.moss.base_color,
+        .orm_texture = assets.moss.orm,
+        .normal_texture = assets.moss.normal,
+        .hex_tiling = true,
+        .brightness_variation = 0.30,
+    });
+    return command_buffer.pushLayeredMaterial(.{
+        .base = .{
+            .material = mud,
+            .meters_per_repeat = mud_meters_per_tile,
+            .height_meters = 0.03,
+            .surface_wetness = 0.4,
+        },
+        // The channels `generateGardenMask` fills.
+        .layers = .{
+            .{
+                .material = stones,
+                .meters_per_repeat = stones_meters_per_tile,
+                .height_meters = 0.06,
+                .surface_wetness = 0.9,
+            },
+            .{
+                .material = moss,
+                .meters_per_repeat = moss_meters_per_tile,
+                .height_meters = 0.03,
+                .surface_wetness = 0.2,
+            },
+            null,
+        },
+        .mask = assets.garden_mask,
+        .mask_alpha = .{ .wetness = .{
+            .water_depth_meters = 0.045,
+        } },
+    });
+}
+
 /// Records the five-room dungeon architecture (floors, brick/metal walls, pilasters, pillars,
 /// marble dais, bronze receiver columns, and optional courtyard GLB pedestals).
 pub fn recordDungeonArchitecture(
@@ -592,20 +700,10 @@ pub fn recordDungeonArchitecture(
         shrine_floor_material,
     );
 
-    const garden_ground_material = command_buffer.pushMaterial(.{
-        .base_color = .{ 1.0, 1.0, 1.0, 1.0 },
-        .roughness = 0.95,
-        .metallic = 0.0,
-        .normal_scale = 0.60,
-        .occlusion_strength = 0.85,
-        .base_color_texture = assets.mud.base_color,
-        .orm_texture = assets.mud.orm,
-        .normal_texture = assets.mud.normal,
-    });
-    command_buffer.pushMesh(
+    command_buffer.pushMeshLayered(
         assets.garden_ground,
         garden_ground_transform,
-        garden_ground_material,
+        pushGardenGround(command_buffer, assets),
     );
 
     const west_floor_material = command_buffer.pushMaterial(.{
@@ -1419,6 +1517,103 @@ fn generateProceduralSurfaceTextures(
         .courtyard_wet_orm = courtyard_wet_orm,
         .courtyard_wet_normal = courtyard_wet_normal,
     };
+}
+
+/// X of the middle of the garden path. It leaves the courtyard through its south entrance and
+/// winds more the farther it gets.
+fn gardenPathCenterX(z: f32) f32 {
+    const distance_z = @max(z - garden_path_start_z, 0.0);
+    return @min(distance_z * 0.22, 3.6) * @sin(distance_z * 0.27) +
+        @min(distance_z * 0.05, 2.0) * @sin(distance_z * 0.11);
+}
+
+/// Paints where the garden's layers lie: red is the path, green the moss and alpha the wetness.
+/// A shipped level would generate its mask from its room tiles when it loads.
+fn generateGardenMask(
+    renderer: *VulkanRenderer,
+    scratch_arena: *std.heap.ArenaAllocator,
+) !Renderer.LayerMask {
+    const size: u32 = 512; // Texels of 20 cm.
+    const size_f: f32 = @floatFromInt(size);
+    const half_size_meters = garden_ground_size_meters * 0.5;
+    const bounds: Renderer.BoundsXZ = .{
+        .min_x = -half_size_meters,
+        .min_z = garden_ground_center_z - half_size_meters,
+        .max_x = half_size_meters,
+        .max_z = garden_ground_center_z + half_size_meters,
+    };
+    defer _ = scratch_arena.reset(.retain_capacity);
+    const rgba_bytes = try scratch_arena.allocator().alloc(
+        u8,
+        @as(usize, size) * @as(usize, size) * 4,
+    );
+
+    for (0..@as(usize, size)) |row| {
+        const v = (@as(f32, @floatFromInt(row)) + 0.5) / size_f;
+        const z = bounds.min_z + v * garden_ground_size_meters;
+        const path_center_x = gardenPathCenterX(z);
+        const path_slope = (gardenPathCenterX(z + 0.1) - gardenPathCenterX(z - 0.1)) / 0.2;
+        const path_scale = 1.0 / @sqrt(1.0 + path_slope * path_slope);
+        for (0..@as(usize, size)) |column| {
+            const u = (@as(f32, @floatFromInt(column)) + 0.5) / size_f;
+            const x = bounds.min_x + u * garden_ground_size_meters;
+
+            // Noise in patches of 0.6 m, 1.4 m and 4 m, to fray every outline.
+            const fine_noise = tileFbm(u, v, 160, 293);
+            const small_noise = tileFbm(u, v, 70, 301);
+            const medium_noise = tileFbm(u, v, 25, 307);
+
+            const path_distance = @abs(x - path_center_x) * path_scale +
+                (small_noise - 0.5) * 1.1;
+            const path = if (z < garden_path_start_z)
+                0.0
+            else
+                1.0 - smoothstepFloat(0.9, 1.9, path_distance);
+
+            const camp_x = x - camp_center.x;
+            const camp_z = z - camp_center.z;
+            const camp_distance = @sqrt(camp_x * camp_x + camp_z * camp_z) +
+                (small_noise - 0.5) * 1.6;
+            const camp = 1.0 - smoothstepFloat(1.9, 3.3, camp_distance);
+
+            // Mostly half a meter long, and rarely two. The finer noise breaks up what would
+            // otherwise join into ponds.
+            const large_puddle =
+                smoothstepFloat(0.78, 0.83, small_noise + 0.7 * (fine_noise - 0.5));
+            const small_puddle = smoothstepFloat(0.72, 0.77, fine_noise) *
+                smoothstepFloat(0.45, 0.53, medium_noise);
+            const open_ground = (1.0 - camp) * (1.0 - path);
+            const puddle = @max(small_puddle, large_puddle) * open_ground;
+
+            // Worn stones keep a little moss in their gaps, and standing water drowns it.
+            const moss_open = 0.52 + 1.1 * (fine_noise - 0.5) + 0.9 * (medium_noise - 0.5);
+            const moss_path = 0.26 + 0.5 * (small_noise - 0.5);
+            const moss = (moss_open + (moss_path - moss_open) * path) *
+                (1.0 - camp) * (1.0 - 0.6 * puddle);
+
+            const damp = 0.40 + 0.20 * (medium_noise - 0.5);
+            const wetness_open = (damp + (1.0 - damp) * puddle) * (1.0 - 0.65 * camp);
+            // The path is damp, and only here and there a pool stands between its stones.
+            const pool = smoothstepFloat(0.60, 0.68, small_noise);
+            const wetness_path = 0.50 + 0.34 * pool;
+            const wetness = std.math.lerp(wetness_open, wetness_path, path);
+
+            const offset = (row * @as(usize, size) + column) * 4;
+            rgba_bytes[offset + 0] = encodeUnorm8(path * 0.92);
+            rgba_bytes[offset + 1] = encodeUnorm8(moss);
+            rgba_bytes[offset + 2] = 0;
+            rgba_bytes[offset + 3] = encodeUnorm8(wetness);
+        }
+    }
+    const texture = try renderer.createTextureLinear(
+        size,
+        size,
+        rgba_bytes,
+        "procedural:garden_mask",
+        .{ .generate_mipmaps = false },
+    );
+    assert(texture != .missing_texture);
+    return .{ .texture = texture, .bounds = bounds };
 }
 
 fn makeQuadFace(

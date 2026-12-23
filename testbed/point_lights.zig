@@ -57,6 +57,9 @@ const Sky = enum {
 
 const firefly_count_steps = [_]u32{ 64, 128, 200, 0, 24 };
 const character_light_intensity_steps = [_]f32{ 0.5, 0.6, 0.8, 1.0, 1.5, 0.4 };
+const sunlight_exposure_ev: f32 = 0.0;
+/// Exposure for rooms lit by flames, and for the garden at night: 8 times as bright as in sunlight.
+const firelight_exposure_ev: f32 = 3.0;
 const fire_radius_meters_steps = [_]f32{ 0.3, 0.45, 0.6, 0.75, 0.9 };
 const firefly_count_max: u32 = 200;
 
@@ -172,7 +175,7 @@ const wall_torches = [_]TorchSpec{
     },
 };
 
-const campfire_position: Vec3 = .{ .x = 0.0, .y = 0.0, .z = 11.0 };
+const campfire_position: Vec3 = dungeon.camp_center;
 const campfire_color: Vec3 = .{ .x = 1.0, .y = 0.47, .z = 0.14 };
 const campfire_stone_count: u32 = 9;
 
@@ -263,12 +266,12 @@ const brazier_studs: [8]Transform = blk: {
 
 const CampfireGuest = struct { x: f32, z: f32 };
 
-/// People standing around the campfire, facing it: two close enough to cast a shadow, and one
-/// too far away. The near side stays open, so the camera sees their lit fronts.
+/// People standing in the clearing around the campfire, facing it. The near side stays open, so
+/// the camera sees their lit fronts.
 const campfire_guests = [_]CampfireGuest{
-    .{ .x = -1.3, .z = 9.2 },
-    .{ .x = -2.0, .z = 12.1 },
-    .{ .x = 4.6, .z = 12.6 },
+    .{ .x = campfire_position.x - 1.3, .z = campfire_position.z - 1.8 },
+    .{ .x = campfire_position.x - 2.0, .z = campfire_position.z + 1.1 },
+    .{ .x = campfire_position.x + 1.9, .z = campfire_position.z - 0.9 },
 };
 
 /// The hero and the campfire's guests, as they stand this frame.
@@ -453,7 +456,7 @@ const Room = enum(u32) {
             .west => Vec3.init(-10.5, 0.0, 0.0),
             .east => Vec3.init(11.0, 0.0, -2.5),
             .shrine => Vec3.init(0.0, 0.0, -9.8),
-            .south => Vec3.init(3.2, 0.0, 9.0),
+            .south => Vec3.init(0.4, 0.0, 11.4),
         };
     }
 };
@@ -825,8 +828,9 @@ pub fn main(init: std.process.Init) !void {
     var bloom_enabled = true;
     var gpu_passes_enabled = renderer.gpuTimingMode() == .passes;
     var hud_visible = true;
-    // Interior torchlit dungeon baseline (+3.0 EV = 8x linear exposure vs. outdoor sunlight).
-    var exposure_ev: f32 = 3.0;
+    // Follows the hero in and out of the building. The keys adjust it on top.
+    var place_exposure_ev: f32 = firelight_exposure_ev;
+    var exposure_adjustment_ev: f32 = 0.0;
     var animation_paused = false;
     var elapsed_seconds: f32 = 0.0;
 
@@ -870,7 +874,7 @@ pub fn main(init: std.process.Init) !void {
         if (action.toggle_pause) animation_paused = !animation_paused;
         if (action.cycle_sky) {
             sky = sky.next();
-            exposure_ev = if (sky == .sun) 0.0 else 3.0;
+            exposure_adjustment_ev = 0.0;
         }
         if (action.toggle_character_light) character_light_enabled = !character_light_enabled;
         if (action.toggle_torches) torches_enabled = !torches_enabled;
@@ -907,10 +911,11 @@ pub fn main(init: std.process.Init) !void {
         }
         if (action.toggle_hud) hud_visible = !hud_visible;
         if (action.exposure_ev_steps != 0) {
-            exposure_ev = std.math.clamp(
-                exposure_ev + @as(f32, @floatFromInt(action.exposure_ev_steps)) * 0.25,
+            exposure_adjustment_ev = std.math.clamp(
+                exposure_adjustment_ev +
+                    @as(f32, @floatFromInt(action.exposure_ev_steps)) * 0.25,
                 -4.0,
-                8.0,
+                4.0,
             );
         }
         if (action.teleport_room) |room| {
@@ -976,6 +981,17 @@ pub fn main(init: std.process.Init) !void {
             .moon => dungeon.buildMoonLighting(),
             .sun => dungeon.buildSceneLighting(0.0, true),
         };
+        // The sun outshines every flame, so no single exposure suits both the garden and the rooms.
+        // It depends on where the hero is, not on how bright the image is: measuring the image
+        // would make it brighter or darker whenever a flame or a dark wall comes into view.
+        const outdoor_exposure_ev =
+            if (sky == .sun) sunlight_exposure_ev else firelight_exposure_ev;
+        const target_exposure_ev =
+            std.math.lerp(outdoor_exposure_ev, firelight_exposure_ev, roof_cover);
+        const exposure_ease_seconds: f32 = 0.4;
+        place_exposure_ev += (target_exposure_ev - place_exposure_ev) *
+            (1.0 - @exp(-delta_seconds / exposure_ease_seconds));
+        const exposure_ev = place_exposure_ev + exposure_adjustment_ev;
         // Sky light has no direction, so the shadow map cannot keep it out of the rooms.
         lighting.sky_ambient = lighting.sky_ambient.scale(1.0 - roof_cover);
         lighting.ground_ambient = lighting.ground_ambient.scale(1.0 - roof_cover);
@@ -987,7 +1003,7 @@ pub fn main(init: std.process.Init) !void {
             .specular_enabled = gi_specular_enabled,
             .multi_bounce_enabled = gi_multi_bounce_enabled,
             .probe_spacing = .auto,
-            .max_bounce_radiance = if (sky == .sun) 16.0 else 1.25,
+            .max_bounce_radiance = if (sky == .sun) std.math.lerp(16.0, 1.25, roof_cover) else 1.25,
         };
         const render_scale = render_scale_preset.resolveScale(drawable_size.height);
         const environment: Environment3D = .{

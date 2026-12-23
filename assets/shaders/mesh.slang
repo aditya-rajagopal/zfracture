@@ -8,7 +8,7 @@ struct Transform {
 
 struct GPUInstance {
     Transform transform;
-    uint material_index;
+    uint material_index; // Counts into `layered_materials` for `fragmentMainLayered`.
 };
 
 struct GPUSkinnedInstance {
@@ -29,10 +29,33 @@ struct GPUMaterial {
     uint normal_texture_index;
     uint emissive_texture_index;
     uint flags; // `material_flag_*` bits.
+    float brightness_variation; // Largest share by which noise changes the base color.
+    float brightness_patches_per_repeat;
 };
 
 static const uint material_flag_cast_shadows = 1u;
 static const uint material_flag_lights_indirect = 2u;
+static const uint material_flag_hex_tiling = 4u;
+
+struct GPUMaterialLayer {
+    uint material_index; // `material_layer_none` if there is no such layer.
+    float repeats_per_meter;
+    float height_meters; // Between the lowest and the highest point of the height map (ORM alpha).
+    float surface_wetness; // However high above the water.
+};
+
+static const uint material_layer_count = 5u;
+
+struct GPULayeredMaterial {
+    GPUMaterialLayer layers[material_layer_count]; // The base first, the one in mask alpha last.
+    float2 mask_min; // World X and Z.
+    float2 mask_inverse_size;
+    uint mask_texture_index; // RGB = amounts of layers 1 to 3, A = wetness or amount of layer 4.
+    float water_depth_meters; // 0 if alpha is not wetness.
+    float water_murkiness_per_meter;
+};
+
+static const uint material_layer_none = 0xFFFFFFFFu;
 
 // Added to the stored roughness of characters. Point lights read it back so that nobody is shadowed
 // by their own column in the character map.
@@ -93,6 +116,9 @@ StructuredBuffer<GPUSkinnedInstance> skinned_instances;
 
 [[vk::binding(9, 0)]]
 StructuredBuffer<column_major float4x4> joint_matrices;
+
+[[vk::binding(10, 0)]]
+StructuredBuffer<GPULayeredMaterial> layered_materials;
 
 [[vk::binding(0, 1)]]
 Texture2D<float4> bindless_textures[];
@@ -446,21 +472,23 @@ static const float specular_aa_variance_scale = 0.15;
 static const float specular_aa_kernel_max = 0.2;
 static const float specular_aa_toksvig_dead_zone = 0.02;
 
+float hiddenNormalVariance(float normal_map_length, float normal_scale) {
+    float shortening = max(1.0 - normal_map_length - specular_aa_toksvig_dead_zone, 0.0);
+    // `normal_scale` scales the tangent-plane slope, so it scales the slope variance squared.
+    return (shortening / max(normal_map_length, 1e-4)) * (normal_scale * normal_scale);
+}
+
 float filterSpecularRoughness(
     float roughness,
     float3 shaded_normal,
-    float normal_map_length,
-    float normal_scale
+    float hidden_normal_variance
 ) {
     float3 normal_dx = ddx(shaded_normal);
     float3 normal_dy = ddy(shaded_normal);
     float geometric_variance =
         specular_aa_variance_scale * (dot(normal_dx, normal_dx) + dot(normal_dy, normal_dy));
-    float shortening = max(1.0 - normal_map_length - specular_aa_toksvig_dead_zone, 0.0);
-    // `normal_scale` scales the tangent-plane slope, so it scales the slope variance squared.
-    float toksvig_variance =
-        (shortening / max(normal_map_length, 1e-4)) * (normal_scale * normal_scale);
-    float kernel = min(2.0 * (geometric_variance + toksvig_variance), specular_aa_kernel_max);
+    float kernel =
+        min(2.0 * (geometric_variance + hidden_normal_variance), specular_aa_kernel_max);
     float alpha = roughness * roughness;
     float filtered_alpha_sq = saturate(alpha * alpha + kernel);
     return sqrt(sqrt(filtered_alpha_sq));
@@ -475,48 +503,438 @@ FragmentOutput makeDebugOutput(float4 color) {
     return output;
 }
 
-[shader("fragment")]
-FragmentOutput fragmentMain(VertexOutput input) {
-    // TODO(pom): Once heightmaps are authored (`Renderer.Material`), raymarch `view_dir` in
-    // tangent space (`SampleGrad` with precomputed `ddx(uv)`/`ddy(uv)`) to offset `input.uv`
-    // before sampling normal/baseColor/ORM/emissive on flat ARPG floors (keep early-Z intact).
-    GPUMaterial material = materials[input.material_index];
-    // Re-normalize after rasterizer interpolation, then apply tangent-space normal mapping.
-    // When `normal_scale == 0.0` (no normal map), `tangent_normal` reduces to (0, 0, +1) -> N.
-    float3 geometric_normal = normalize(input.world_normal);
-    float3 normal = geometric_normal;
+// What the textures say about the surface under one pixel, before any light reaches it.
+struct Surface {
+    float3 normal; // World space.
+    float hidden_normal_variance; // Bumps the normal map's mips averaged away.
+    float unfiltered_shine; // Share of the specular anti-aliasing to skip.
+    float3 albedo;
+    float roughness; // Before specular anti-aliasing.
+    float metallic;
+    float occlusion;
+    float3 emissive;
+};
+
+// Hashes two integers to two evenly spread values in [0, 1) (Jarzynski & Olano 2020, `pcg2d`).
+float2 hashCell(int2 cell) {
+    uint2 state = uint2(cell) * 1664525u + 1013904223u;
+    state.x += state.y * 1664525u;
+    state.y += state.x * 1664525u;
+    state ^= state >> 16u;
+    state.x += state.y * 1664525u;
+    state.y += state.x * 1664525u;
+    state ^= state >> 16u;
+    return float2(state >> 8u) * (1.0 / 16777216.0);
+}
+
+float valueNoise(float2 position) {
+    int2 cell = int2(floor(position));
+    float2 local = frac(position);
+    float2 blend = local * local * (3.0 - 2.0 * local);
+    float near_row = lerp(hashCell(cell).x, hashCell(cell + int2(1, 0)).x, blend.x);
+    float far_row = lerp(hashCell(cell + int2(0, 1)).x, hashCell(cell + int2(1, 1)).x, blend.x);
+    return lerp(near_row, far_row, blend.y);
+}
+
+// Patches of about `1 / brightness_patches_per_repeat` repeats, with smaller ones on top, so that
+// their outlines look less round.
+float materialBrightness(GPUMaterial material, float2 uv) {
+    if (material.brightness_variation <= 0.0) {
+        return 1.0;
+    }
+    float2 position = uv * material.brightness_patches_per_repeat;
+    float noise = 0.68 * valueNoise(position) + 0.32 * valueNoise(position * 2.7 + 19.0);
+    return 1.0 + material.brightness_variation * (noise * 2.0 - 1.0);
+}
+
+// Hex tiling (Heitz & Neyret 2018, Mikkelsen 2022). Every hexagon shows the texture shifted by a
+// random offset, and every point blends the hexagons around the three nearest centers.
+struct TileSamples {
+    float2 uv[3];
+    float3 weights; // Add up to 1. Only the first one is set without hex tiling.
+};
+
+static const float hex_cells_per_repeat = 1.25;
+// Between two hexagons, the one with the higher surface shows, so a stone of one covers the stones
+// of the other. An average of both would look like see-through stones. This is how far, in weight,
+// the height can push the border, and how wide the border fades.
+static const float tile_height_influence = 0.4;
+static const float tile_fade = 0.06;
+
+TileSamples findTileSamples(float2 uv, bool hex_tiling) {
+    TileSamples tiles;
+    tiles.uv[0] = uv;
+    tiles.uv[1] = uv;
+    tiles.uv[2] = uv;
+    tiles.weights = float3(1.0, 0.0, 0.0);
+    if (!hex_tiling) {
+        return tiles;
+    }
+
+    // Skewed so that the hexagons' centers fall on whole numbers. Each unit square holds two
+    // triangles of three centers, and the weights are the position within the triangle.
+    float2 position = uv * hex_cells_per_repeat;
+    float2 skewed = float2(position.x - position.y * 0.57735027, position.y * 1.15470054);
+    int2 cell = int2(floor(skewed));
+    float2 local = frac(skewed);
+    float remainder = 1.0 - local.x - local.y;
+    int2 centers[3];
+    if (remainder > 0.0) {
+        tiles.weights = float3(remainder, local.y, local.x);
+        centers[0] = cell;
+        centers[1] = cell + int2(0, 1);
+        centers[2] = cell + int2(1, 0);
+    } else {
+        tiles.weights = float3(-remainder, 1.0 - local.y, 1.0 - local.x);
+        centers[0] = cell + int2(1, 1);
+        centers[1] = cell + int2(1, 0);
+        centers[2] = cell + int2(0, 1);
+    }
+    [unroll]
+    for (int index = 0; index < 3; index++) {
+        tiles.uv[index] = uv + hashCell(centers[index]);
+    }
+    return tiles;
+}
+
+// `uv_dx` and `uv_dy` describe the unshifted UV, because the shifts jump between hexagons.
+float4 sampleTiles(uint texture_index, TileSamples tiles, float2 uv_dx, float2 uv_dy) {
+    float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+    [unroll]
+    for (int index = 0; index < 3; index++) {
+        if (tiles.weights[index] > 0.0) {
+            sum += tiles.weights[index] * bindless_textures[
+                NonUniformResourceIndex(texture_index)
+            ].SampleGrad(material_sampler, tiles.uv[index], uv_dx, uv_dy);
+        }
+    }
+    return sum;
+}
+
+// Reads the ORM texture and lets its height, in alpha, decide where hexagons meet. Leaves weights
+// only for hexagons that show, which spares the other textures' reads: mostly just one is left.
+float4 sampleTilesByHeight(
+    uint orm_texture_index,
+    inout TileSamples tiles,
+    float2 uv_dx,
+    float2 uv_dy
+) {
+    float3 weights = tiles.weights;
+    // However high its surface, a hexagon below this weight cannot show.
+    float weight_min =
+        max(weights.x, max(weights.y, weights.z)) - tile_height_influence - tile_fade;
+    float4 samples[3];
+    float3 scores;
+    [unroll]
+    for (int index = 0; index < 3; index++) {
+        samples[index] = float4(0.0, 0.0, 0.0, 0.0);
+        scores[index] = -1.0;
+        if (weights[index] > max(weight_min, 0.0)) {
+            samples[index] = bindless_textures[
+                NonUniformResourceIndex(orm_texture_index)
+            ].SampleGrad(material_sampler, tiles.uv[index], uv_dx, uv_dy);
+            scores[index] = weights[index] + tile_height_influence * samples[index].a;
+        }
+    }
+    float score_max = max(scores.x, max(scores.y, scores.z));
+    float3 shares = max(scores - (score_max - tile_fade), 0.0);
+    tiles.weights = shares / (shares.x + shares.y + shares.z);
+    return samples[0] * tiles.weights.x + samples[1] * tiles.weights.y +
+        samples[2] * tiles.weights.z;
+}
+
+// Applies a tangent-space normal. Its X and Y are already scaled by the material's `normal_scale`.
+float3 perturbNormal(
+    float3 geometric_normal,
+    float3 tangent,
+    float handedness,
+    float3 tangent_normal
+) {
+    float3 bitangent = cross(geometric_normal, tangent) * handedness;
+    float3 perturbed =
+        tangent * tangent_normal.x +
+        bitangent * tangent_normal.y +
+        geometric_normal * tangent_normal.z;
+    float perturbed_length_sq = dot(perturbed, perturbed);
+    return perturbed_length_sq > 1e-12
+        ? perturbed * rsqrt(perturbed_length_sq)
+        : geometric_normal;
+}
+
+Surface evaluateMaterial(GPUMaterial material, VertexOutput input, float3 geometric_normal) {
+    // glTF 2.0 metallic-roughness + packed ORM: base_color and emissive are hardware sRGB-decoded;
+    // ORM is linear UNORM with R = ambient occlusion, G = roughness, B = metallic.
+    float3 map_sample;
+    float3 base_color_sample;
+    float3 orm_sample;
+    float3 emissive_sample;
+    // `material_index` is constant across a triangle, so all pixels of a quad take the same side
+    // and texture derivatives stay well-defined.
+    if ((material.flags & material_flag_hex_tiling) != 0u) {
+        float2 uv_dx = ddx(input.uv);
+        float2 uv_dy = ddy(input.uv);
+        TileSamples tiles = findTileSamples(input.uv, true);
+        orm_sample = sampleTilesByHeight(material.orm_texture_index, tiles, uv_dx, uv_dy).rgb;
+        map_sample = sampleTiles(material.normal_texture_index, tiles, uv_dx, uv_dy).rgb;
+        base_color_sample = sampleTiles(material.base_color_texture_index, tiles, uv_dx, uv_dy).rgb;
+        emissive_sample = sampleTiles(material.emissive_texture_index, tiles, uv_dx, uv_dy).rgb;
+    } else {
+        map_sample = bindless_textures[
+            NonUniformResourceIndex(material.normal_texture_index)
+        ].Sample(material_sampler, input.uv).rgb;
+        base_color_sample = bindless_textures[
+            NonUniformResourceIndex(material.base_color_texture_index)
+        ].Sample(material_sampler, input.uv).rgb;
+        orm_sample = bindless_textures[
+            NonUniformResourceIndex(material.orm_texture_index)
+        ].Sample(material_sampler, input.uv).rgb;
+        emissive_sample = bindless_textures[
+            NonUniformResourceIndex(material.emissive_texture_index)
+        ].Sample(material_sampler, input.uv).rgb;
+    }
+    map_sample = map_sample * 2.0 - 1.0;
+
+    Surface surface;
+    surface.normal = geometric_normal;
+    // Specular AA widens roughness by the normal map's hidden variance only where it is applied.
+    surface.hidden_normal_variance = 0.0;
+    surface.unfiltered_shine = 0.0;
     float normal_scale = material.normal_scale;
-    // Sample unconditionally so texture derivatives stay well-defined across the 2x2 pixel quad,
-    // then perturb only when `normal_scale != 0.0` and the interpolated tangent is non-degenerate.
-    float3 map_sample = bindless_textures[
-        NonUniformResourceIndex(material.normal_texture_index)
-    ].Sample(material_sampler, input.uv).rgb * 2.0 - 1.0;
     float3 orthogonal_tangent = input.world_tangent.xyz -
         geometric_normal * dot(geometric_normal, input.world_tangent.xyz);
     float tangent_length_sq = dot(orthogonal_tangent, orthogonal_tangent);
-    // Specular AA widens roughness by the normal map's hidden variance only where it is applied.
-    float applied_normal_scale = 0.0;
+    // Without a normal map (`normal_scale == 0.0`) or a usable tangent, keep the mesh's normal.
     if (normal_scale != 0.0 && tangent_length_sq > 1e-12) {
-        applied_normal_scale = normal_scale;
-        float3 tangent = orthogonal_tangent * rsqrt(tangent_length_sq);
-        // Use only the sign of `w`: interpolating mixed +/-1 across a triangle would otherwise
-        // shrink the bitangent toward zero.
-        float handedness = input.world_tangent.w < 0.0 ? -1.0 : 1.0;
-        float3 bitangent = cross(geometric_normal, tangent) * handedness;
-        float3 tangent_normal = float3(
-            map_sample.x * normal_scale,
-            map_sample.y * normal_scale,
-            map_sample.z
+        surface.normal = perturbNormal(
+            geometric_normal,
+            orthogonal_tangent * rsqrt(tangent_length_sq),
+            // Use only the sign of `w`: interpolating mixed +/-1 across a triangle would otherwise
+            // shrink the bitangent toward zero.
+            input.world_tangent.w < 0.0 ? -1.0 : 1.0,
+            float3(map_sample.xy * normal_scale, map_sample.z)
         );
-        float3 perturbed =
-            tangent * tangent_normal.x +
-            bitangent * tangent_normal.y +
-            geometric_normal * tangent_normal.z;
-        float perturbed_length_sq = dot(perturbed, perturbed);
-        if (perturbed_length_sq > 1e-12) {
-            normal = perturbed * rsqrt(perturbed_length_sq);
+        surface.hidden_normal_variance = hiddenNormalVariance(length(map_sample), normal_scale);
+    }
+    surface.albedo = material.base_color.rgb * base_color_sample *
+        materialBrightness(material, input.uv);
+    surface.roughness = clamp(material.roughness * orm_sample.g, 0.04, 1.0);
+    surface.metallic = saturate(material.metallic * orm_sample.b);
+    surface.occlusion = lerp(1.0, orm_sample.r, material.occlusion_strength);
+    surface.emissive = material.emissive_factor * emissive_sample;
+    return surface;
+}
+
+// Dirt and shade gather in the crease where two layers meet, up to this height difference on both
+// sides of it. The crease also darkens direct light, because layers cast no shadows on each other.
+static const float layer_contact_height_meters = 0.022;
+static const float layer_contact_brightness = 0.45;
+// Point lights fade out where occlusion is strong: at 0.4, low flames leave the creases black.
+static const float layer_contact_occlusion = 0.7;
+// Water creeps this far up from the puddles, and this deep into the ground before they form.
+static const float damp_height_meters = 0.045;
+static const float puddle_roughness = 0.07;
+// A film of water evens out part of the bumps on soaked surfaces.
+static const float wet_film_normal_scale = 0.7;
+// Soaked surfaces skip this share of the specular anti-aliasing, which would dull bumpy stones
+// until they look dry. More looks wetter, but flickers when the camera moves.
+static const float wet_film_shine = 0.8;
+// Shows instead of the ground where the water is murky.
+static const float3 puddle_albedo = float3(0.028, 0.023, 0.017);
+
+// Lays the layers over each other by height, then lets water rise from the lowest spots.
+Surface evaluateLayeredMaterial(
+    GPULayeredMaterial layered,
+    float3 world_position,
+    float3 geometric_normal
+) {
+    float2 position = world_position.xz;
+    float2 position_dx = ddx(position);
+    float2 position_dy = ddy(position);
+    // The clamp sampler lets the mask's edge continue outward. The mask needs no mips: from the
+    // game's camera its texels are larger than pixels.
+    float4 mask = bindless_textures[
+        NonUniformResourceIndex(layered.mask_texture_index)
+    ].SampleLevel(
+        brdf_lut_sampler,
+        (position - layered.mask_min) * layered.mask_inverse_size,
+        0.0
+    );
+    float amounts[material_layer_count] = { 1.0, mask.r, mask.g, mask.b, mask.a };
+
+    // Edges between layers blend over this much height: sharp, but never sharper than a pixel.
+    float pixel_size_meters = max(length(position_dx), length(position_dy));
+    float fade_meters = max(0.004, 0.4 * pixel_size_meters);
+
+    // First find out which layers show, from their heights alone, because the other textures are
+    // only worth reading for those.
+    float weights[material_layer_count] = { 0.0, 0.0, 0.0, 0.0, 0.0 };
+    // Only the weights, because keeping every layer's hexagons costs more than finding those of the
+    // few that show again: 0.4 ms for the garden on an M4.
+    float3 tile_weights[material_layer_count];
+    float3 orm_samples[material_layer_count];
+    float relief_meters = 0.0; // Of the topmost layer so far, above its own lowest point.
+    // Of all layers so far, even where their amount is 0: a limit that changes from place to place
+    // would leave a step in the layers above.
+    float relief_max_meters = 0.0;
+    float contact = 0.0;
+    [unroll]
+    for (uint index = 0; index < material_layer_count; index++) {
+        GPUMaterialLayer layer = layered.layers[index];
+        tile_weights[index] = float3(0.0, 0.0, 0.0);
+        orm_samples[index] = float3(1.0, 1.0, 0.0);
+        if (layer.material_index == material_layer_none) {
+            continue;
+        }
+        float relief_max_below_meters = relief_max_meters;
+        relief_max_meters = max(relief_max_meters, layer.height_meters);
+        if (amounts[index] <= 0.0) {
+            continue;
+        }
+        GPUMaterial material = materials[layer.material_index];
+        TileSamples tiles = findTileSamples(
+            position * layer.repeats_per_meter,
+            (material.flags & material_flag_hex_tiling) != 0u
+        );
+        float4 orm_sample = sampleTilesByHeight(
+            material.orm_texture_index,
+            tiles,
+            position_dx * layer.repeats_per_meter,
+            position_dy * layer.repeats_per_meter
+        );
+        tile_weights[index] = tiles.weights;
+        orm_samples[index] = orm_sample.rgb;
+
+        float layer_relief_meters = orm_sample.a * layer.height_meters;
+        float weight = 1.0;
+        if (index > 0) {
+            // The amount lifts the layer from just below the ground, where nothing shows, to just
+            // above the highest point there can be, where it covers everything.
+            float lift_meters = lerp(
+                -(layer.height_meters + fade_meters),
+                relief_max_below_meters + fade_meters,
+                amounts[index]
+            );
+            float rise_meters = layer_relief_meters + lift_meters - relief_meters;
+            weight = smoothstep(-fade_meters, fade_meters, rise_meters);
+            // Nothing meets where the layer is absent or covers everything.
+            float closeness = saturate(1.0 - abs(rise_meters) / layer_contact_height_meters);
+            float is_partial = saturate(8.0 * amounts[index] * (1.0 - amounts[index]));
+            contact = max(contact * (1.0 - weight), closeness * is_partial);
+        }
+        [unroll]
+        for (uint below = 0; below < index; below++) {
+            weights[below] *= 1.0 - weight;
+        }
+        weights[index] = weight;
+        relief_meters = lerp(relief_meters, layer_relief_meters, weight);
+    }
+
+    // Comes before the other textures, because bumps below the water need no reading.
+    float damp = 0.0;
+    float depth_meters = -1.0;
+    if (layered.water_depth_meters > 0.0 && mask.a > 0.0) {
+        float water_level_meters = lerp(-damp_height_meters, layered.water_depth_meters, mask.a);
+        damp = smoothstep(-damp_height_meters, 0.0, water_level_meters - relief_meters);
+        // Water runs off slopes, and leaves them damp.
+        float level_ground = smoothstep(0.90, 0.98, geometric_normal.y);
+        depth_meters = lerp(-damp_height_meters, water_level_meters, level_ground) - relief_meters;
+    }
+    bool is_under_water = depth_meters > 0.0;
+
+    Surface surface;
+    surface.albedo = float3(0.0, 0.0, 0.0);
+    surface.roughness = 0.0;
+    surface.metallic = 0.0;
+    surface.occlusion = 0.0;
+    surface.emissive = float3(0.0, 0.0, 0.0);
+    surface.hidden_normal_variance = 0.0;
+    float3 tangent_normal = float3(0.0, 0.0, 0.0);
+    float film = 0.0;
+    [unroll]
+    for (uint index = 0; index < material_layer_count; index++) {
+        float weight = weights[index];
+        if (weight <= 0.001) {
+            continue;
+        }
+        GPUMaterialLayer layer = layered.layers[index];
+        GPUMaterial material = materials[layer.material_index];
+        float2 uv_dx = position_dx * layer.repeats_per_meter;
+        float2 uv_dy = position_dy * layer.repeats_per_meter;
+        TileSamples tiles = findTileSamples(
+            position * layer.repeats_per_meter,
+            (material.flags & material_flag_hex_tiling) != 0u
+        );
+        tiles.weights = tile_weights[index];
+        float3 base_color_sample =
+            sampleTiles(material.base_color_texture_index, tiles, uv_dx, uv_dy).rgb;
+        float3 orm_sample = orm_samples[index];
+
+        float3 layer_normal = float3(0.0, 0.0, 1.0);
+        if (material.normal_scale != 0.0 && !is_under_water) {
+            float3 map_sample =
+                sampleTiles(material.normal_texture_index, tiles, uv_dx, uv_dy).rgb * 2.0 - 1.0;
+            layer_normal = float3(map_sample.xy * material.normal_scale, map_sample.z);
+            surface.hidden_normal_variance +=
+                weight * hiddenNormalVariance(length(map_sample), material.normal_scale);
+        }
+        tangent_normal += weight * layer_normal;
+        surface.albedo += weight * material.base_color.rgb * base_color_sample *
+            materialBrightness(material, position * layer.repeats_per_meter);
+        surface.roughness += weight * clamp(material.roughness * orm_sample.g, 0.04, 1.0);
+        surface.metallic += weight * saturate(material.metallic * orm_sample.b);
+        surface.occlusion += weight * lerp(1.0, orm_sample.r, material.occlusion_strength);
+        film += weight * layer.surface_wetness;
+        if (any(material.emissive_factor > 0.0)) {
+            surface.emissive += weight * material.emissive_factor *
+                sampleTiles(material.emissive_texture_index, tiles, uv_dx, uv_dy).rgb;
         }
     }
+    surface.albedo *= lerp(1.0, layer_contact_brightness, contact);
+    surface.occlusion *= lerp(1.0, layer_contact_occlusion, contact);
+
+    damp = max(damp, film);
+    if (damp > 0.0) {
+        // Water fills the pores of rough surfaces, which darkens them, and smooths them over.
+        // Metal and polished stone have no pores.
+        float porosity = saturate((surface.roughness - 0.3) / 0.5) * (1.0 - surface.metallic);
+        surface.albedo *= lerp(1.0, 0.45, porosity * damp);
+        surface.roughness = max(surface.roughness * lerp(1.0, 0.55, damp), 0.04);
+        tangent_normal.xy *= lerp(1.0, wet_film_normal_scale, film);
+        surface.hidden_normal_variance *=
+            lerp(1.0, wet_film_normal_scale * wet_film_normal_scale, film);
+    }
+    // A pixel is either ground or water. One in between would be as flat as water but reflect as
+    // broadly as rough ground, and draw a bright line along every shore.
+    surface.unfiltered_shine = wet_film_shine * film;
+    if (is_under_water) {
+        float murkiness = 1.0 - exp(-layered.water_murkiness_per_meter * depth_meters);
+        surface.albedo = lerp(surface.albedo, puddle_albedo, murkiness);
+        surface.roughness = puddle_roughness;
+        surface.metallic = 0.0;
+        surface.occlusion = 1.0;
+        // The bend at the shore is not part of the water's surface.
+        surface.unfiltered_shine = 1.0;
+    }
+
+    // The textures run along world X and Z, whatever the mesh's own tangents are.
+    float3 tangent = float3(1.0, 0.0, 0.0) - geometric_normal * geometric_normal.x;
+    float tangent_length_sq = dot(tangent, tangent);
+    tangent = tangent_length_sq > 1e-6
+        ? tangent * rsqrt(tangent_length_sq)
+        : float3(0.0, 0.0, 1.0);
+    surface.normal = perturbNormal(geometric_normal, tangent, 1.0, tangent_normal);
+    return surface;
+}
+
+// Lights a surface. `material` supplies its flags, and for a layered one that is the base.
+FragmentOutput shadeSurface(
+    VertexOutput input,
+    GPUMaterial material,
+    Surface surface,
+    float3 geometric_normal,
+    float2 debug_uv
+) {
+    float3 normal = surface.normal;
 
     if (frame.debug_view == 1) {
         // Approximate sRGB-to-linear decode so axis colors stay vivid on the sRGB swapchain.
@@ -525,7 +943,7 @@ FragmentOutput fragmentMain(VertexOutput input) {
     }
 
     if (frame.debug_view == 2) {
-        int2 cell = int2(floor(input.uv * 4.0));
+        int2 cell = int2(floor(debug_uv * 4.0));
         float checker = float((cell.x + cell.y) & 1);
         float uv_shade = lerp(0.55, 1.0, checker);
         return makeDebugOutput(float4(material.base_color.rgb * uv_shade, material.base_color.a));
@@ -551,27 +969,16 @@ FragmentOutput fragmentMain(VertexOutput input) {
         return makeDebugOutput(float4(shade, 1.0));
     }
 
-    // glTF 2.0 metallic-roughness + packed ORM: base_color and emissive are hardware sRGB-decoded;
-    // ORM is linear UNORM with R = ambient occlusion, G = roughness, B = metallic.
-    float4 base_color_sample = bindless_textures[
-        NonUniformResourceIndex(material.base_color_texture_index)
-    ].Sample(material_sampler, input.uv);
-    float4 orm_sample = bindless_textures[
-        NonUniformResourceIndex(material.orm_texture_index)
-    ].Sample(material_sampler, input.uv);
-    float3 emissive_sample = bindless_textures[
-        NonUniformResourceIndex(material.emissive_texture_index)
-    ].Sample(material_sampler, input.uv).rgb;
-    float3 albedo = material.base_color.rgb * base_color_sample.rgb;
+    // `brightness_variation` can lift it above 1, which the G-buffer cannot hold.
+    float3 albedo = saturate(surface.albedo);
     // Derivatives stay valid here: every earlier `return` depends only on uniform `debug_view`.
-    float roughness = filterSpecularRoughness(
-        clamp(material.roughness * orm_sample.g, 0.04, 1.0),
-        normal,
-        length(map_sample),
-        applied_normal_scale
-    );
-    float metallic = saturate(material.metallic * orm_sample.b);
-    float occlusion = lerp(1.0, orm_sample.r, material.occlusion_strength);
+    float roughness =
+        filterSpecularRoughness(surface.roughness, normal, surface.hidden_normal_variance);
+    if (surface.unfiltered_shine > 0.0) {
+        roughness = lerp(roughness, surface.roughness, surface.unfiltered_shine);
+    }
+    float metallic = surface.metallic;
+    float occlusion = surface.occlusion;
 
     float3 view_dir = normalize(frame.camera_position - input.world_position);
     // `Environment3D.assertValid` makes sure that `frame.to_light` is a unit vector.
@@ -652,7 +1059,7 @@ FragmentOutput fragmentMain(VertexOutput input) {
         // Ambient occlusion attenuates indirect ambient only, never direct light or self-emission.
         indirect *= occlusion;
     }
-    float3 emissive = material.emissive_factor * emissive_sample;
+    float3 emissive = surface.emissive;
 
     // Output scene-referred linear HDR radiance into `r16g16b16a16_sfloat` for post-processing,
     // alongside world-space `(normal.xyz, roughness)`, raw `(albedo.rgb, ao)`, and
@@ -680,4 +1087,33 @@ FragmentOutput fragmentMain(VertexOutput input) {
     float emission_share = saturate(dot(emissive, luminance_weights) / radiance_luminance);
     output.metallic_emission = float2(metallic, emission_share);
     return output;
+}
+
+[shader("fragment")]
+FragmentOutput fragmentMain(VertexOutput input) {
+    // TODO(pom): Raymarch the heights in `orm_texture`'s alpha along `view_dir` in tangent space
+    // (`SampleGrad` with precomputed `ddx(uv)`/`ddy(uv)`) to offset `input.uv` before sampling
+    // normal/baseColor/ORM/emissive on flat ARPG floors (keep early-Z intact).
+    GPUMaterial material = materials[input.material_index];
+    // Re-normalize after rasterizer interpolation.
+    float3 geometric_normal = normalize(input.world_normal);
+    Surface surface = evaluateMaterial(material, input, geometric_normal);
+    return shadeSurface(input, material, surface, geometric_normal, input.uv);
+}
+
+// For meshes drawn with a layered material.
+[shader("fragment")]
+FragmentOutput fragmentMainLayered(VertexOutput input) {
+    GPULayeredMaterial layered = layered_materials[input.material_index];
+    GPUMaterialLayer base = layered.layers[0];
+    float3 geometric_normal = normalize(input.world_normal);
+    Surface surface = evaluateLayeredMaterial(layered, input.world_position, geometric_normal);
+    float2 base_uv = input.world_position.xz * base.repeats_per_meter;
+    return shadeSurface(
+        input,
+        materials[base.material_index],
+        surface,
+        geometric_normal,
+        base_uv
+    );
 }

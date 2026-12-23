@@ -1785,6 +1785,7 @@ test "ARPG dungeon camera accepts hero and courtyard torch lights and computes v
     var draws: [4]Renderer.DrawCommand3D = undefined;
     var skinned_draws: [4]Renderer.SkinnedDrawCommand3D = undefined;
     var materials: [4]Renderer.Material = undefined;
+    var layered_materials: [2]Renderer.LayeredMaterial = undefined;
     var joint_matrices: [16]Mat4 = undefined;
     var skin_poses: [4]Renderer.SkinPoseSpan = undefined;
     var unshadowed: [128]PointLightEntry = undefined;
@@ -1798,6 +1799,7 @@ test "ARPG dungeon camera accepts hero and courtyard torch lights and computes v
         .draws = &draws,
         .skinned_draws = &skinned_draws,
         .materials = &materials,
+        .layered_materials = &layered_materials,
         .joint_matrices = &joint_matrices,
         .skin_poses = &skin_poses,
         .unshadowed_point_lights = &unshadowed,
@@ -1870,6 +1872,7 @@ test "The character light keeps out of the point light slots and is submitted on
     var draws: [1]Renderer.DrawCommand3D = undefined;
     var skinned_draws: [1]Renderer.SkinnedDrawCommand3D = undefined;
     var materials: [2]Renderer.Material = undefined;
+    var layered_materials: [2]Renderer.LayeredMaterial = undefined;
     var joint_matrices: [16]Mat4 = undefined;
     var skin_poses: [2]Renderer.SkinPoseSpan = undefined;
     var unshadowed: [1]PointLightEntry = undefined;
@@ -1882,6 +1885,7 @@ test "The character light keeps out of the point light slots and is submitted on
         .draws = &draws,
         .skinned_draws = &skinned_draws,
         .materials = &materials,
+        .layered_materials = &layered_materials,
         .joint_matrices = &joint_matrices,
         .skin_poses = &skin_poses,
         .unshadowed_point_lights = &unshadowed,

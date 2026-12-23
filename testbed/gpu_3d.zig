@@ -840,17 +840,20 @@ pub fn main(init: std.process.Init) !void {
             report.dropped_instance_count > 0 or
             report.dropped_skinned_instance_count > 0 or
             report.dropped_material_count > 0 or
+            report.dropped_layered_material_count > 0 or
             report.dropped_skin_pose_count > 0)
         {
             std.log.warn(
                 "Frame capacity exceeded (quads={d}, text_bytes={d}, instances={d}, " ++
-                    "skinned_instances={d}, materials={d}, skin_poses={d})",
+                    "skinned_instances={d}, materials={d}, layered_materials={d}, " ++
+                    "skin_poses={d})",
                 .{
                     report.dropped_quad_count,
                     report.dropped_text_byte_count,
                     report.dropped_instance_count,
                     report.dropped_skinned_instance_count,
                     report.dropped_material_count,
+                    report.dropped_layered_material_count,
                     report.dropped_skin_pose_count,
                 },
             );

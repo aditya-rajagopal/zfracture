@@ -1162,6 +1162,7 @@ fn submitFrame(self: *Self, payload: FramePayload) Renderer.FrameReport {
                 .dropped_instance_count = commands_3d.dropped_instance_count,
                 .dropped_skinned_instance_count = commands_3d.dropped_skinned_instance_count,
                 .dropped_material_count = commands_3d.dropped_material_count,
+                .dropped_layered_material_count = commands_3d.dropped_layered_material_count,
                 .dropped_skin_pose_count = commands_3d.dropped_skin_pose_count,
                 .dropped_point_light_count = commands_3d.dropped_point_light_count,
             };
